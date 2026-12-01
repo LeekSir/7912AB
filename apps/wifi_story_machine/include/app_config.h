@@ -16,9 +16,10 @@
 #define CONFIG_STORY_BRINGUP                    1
 
 /* 阶段2：音频 bring-up（先验证喇叭），在 bring-up 隔离基础上打开 DAC/功放测试 */
-#ifdef CONFIG_AUDIO_ENABLE
-#define CONFIG_STORY_AUDIO_TEST                 1
-#endif
+/* 接入豆包语音后，MIC/DAC 由 volc_agent 使用，关闭放音/录音自测任务避免抢占 */
+// #ifdef CONFIG_AUDIO_ENABLE
+// #define CONFIG_STORY_AUDIO_TEST              1
+// #endif
 
 /* 阶段3：LCD bring-up（NT1137G0020-V2，240x296，JD9853，4L1P SPI） */
 #define CONFIG_STORY_LCD_TEST                   1
@@ -33,6 +34,16 @@
 
 /* 1 = 自定义滑动 demo / 触摸靶；0 = 原厂 DUI 界面 */
 #define CONFIG_STORY_UI_CUSTOM_DEMO             1
+
+/* 1 = 屏幕配网 UI（WiFi 扫描/密码输入/连接 -> 豆包页） */
+#ifndef CONFIG_STORY_UI_WIFI_CFG
+#define CONFIG_STORY_UI_WIFI_CFG                1
+#endif
+
+/* 1 = 开机自动启动 WiFi（正常产品流程） */
+#ifndef CONFIG_STORY_WIFI_AUTOSTART
+#define CONFIG_STORY_WIFI_AUTOSTART             1
+#endif
 
 /* 1 = 5 点触摸靶子；0 = 向日葵滑动 demo */
 #ifndef CONFIG_STORY_UI_TOUCH_TARGET
@@ -267,7 +278,17 @@
 // #define CONFIG_HTTP_SERVER_ENABLE            //HTTP服务器
 // #define CONFIG_FTP_SERVER_ENABLE             //FTP服务器
 // #define CONFIG_VOLC_LLM_ENABLE               //火山大模型
-// #define CONFIG_VOLC_AGENT_ENABLE             //火山引擎ASR_CHAT_TTS独立模型
+// #define CONFIG_VOLC_AGENT_ENABLE             //火山引擎ASR_CHAT_TTS独立模型（旧方案，已由 realtime agent 替代）
+
+/* 火山 realtime 语音 agent（移植自 WS63 aitoy，豆包页"按住说话"） */
+#ifndef CONFIG_STORY_VOLC_RT_ENABLE
+#define CONFIG_STORY_VOLC_RT_ENABLE             1
+#endif
+
+/* 调试：跳过屏幕配网，开机直接连固定 WiFi；连上后进入豆包页启动火山 agent。
+   不需要固定连接时注释掉下面两行即可恢复配网 UI。 */
+#define CONFIG_STORY_WIFI_FIXED_SSID            "test"
+#define CONFIG_STORY_WIFI_FIXED_PWD             "12345678"
 // #define CONFIG_ONESDK_LLM_ENABLE
 // #define CONFIG_SXY_QYAI_ENABLE
 // #define CONFIG_DUER_LC_DEMO_ENABLE           //小度澜川AI对话DEMO

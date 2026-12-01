@@ -246,7 +246,11 @@ static void ui_demo(void *priv)
         thread_fork("story_ui_cycle", 10, 1024, 0, 0, story_ui_demo_page_cycle, NULL);
     }
 #elif CONFIG_STORY_UI_CUSTOM_DEMO && defined(CONFIG_BOARD_7912AB) && TCFG_LCD_JD9853_ENABLE
-#if CONFIG_STORY_UI_TOUCH_TARGET
+#if CONFIG_STORY_UI_WIFI_CFG
+    /* 7912AB：屏幕配网 UI（WiFi 扫描/密码 -> 豆包占位页） */
+    extern void ui_wifi_cfg_start(void);
+    ui_wifi_cfg_start();
+#elif CONFIG_STORY_UI_TOUCH_TARGET
     /* 7912AB：5 点触摸靶子测试 UI */
     extern void ui_touch_target_start(void);
     ui_touch_target_start();

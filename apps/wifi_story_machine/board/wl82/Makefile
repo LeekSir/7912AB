@@ -425,6 +425,7 @@ c_SRC_FILES := \
 	../../../../apps/common/LLM/volc_agent/main.c \
 	../../../../apps/common/LLM/volc_agent/tts_agent/main.c \
 	../../../../apps/common/LLM/volc_agent/tts_agent/volc_tts.c \
+	../../../../apps/wifi_story_machine/llm/volc_rt.c \
 	../../../../apps/common/asr/aisp/aisp.c \
 	../../../../apps/common/asr/jlkws/jlkws.c \
 	../../../../apps/common/asr/roobo/roobo.c \
@@ -618,6 +619,7 @@ c_SRC_FILES := \
 	../../../../apps/wifi_story_machine/ui/music_ui.c \
 	../../../../apps/wifi_story_machine/ui/ui_demo_slide.c \
 	../../../../apps/wifi_story_machine/ui/ui_touch_target.c \
+	../../../../apps/wifi_story_machine/ui/ui_wifi_cfg.c \
 	../../../../apps/wifi_story_machine/ui/ui_demo_assets.c \
 	../../../../apps/wifi_story_machine/video/camera_lcd_demo.c \
 	../../../../apps/wifi_story_machine/video/get_yuv_data.c \

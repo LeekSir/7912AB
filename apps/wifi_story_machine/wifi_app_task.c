@@ -399,6 +399,15 @@ int is_chinaNet_qlink(void)
 #endif
 
 
+/* 屏幕配网：WiFi 初始化（wifi_on + 射频校准）完整返回后置 1，
+   UI 需要等这个标志再点背光/推屏，避免射频校准期间叠加显示负载 */
+volatile u8 wifi_bringup_on_done;
+
+int wifi_bringup_is_on_done(void)
+{
+    return wifi_bringup_on_done;
+}
+
 static int wifi_event_callback(void *network_ctx, enum WIFI_EVENT event)
 {
     int ret = 0;
@@ -958,6 +967,14 @@ static void wifi_app_task(void *priv)  //主要是create wifi 线程的
     wifi_set_event_callback(wifi_event_callback);
 #if !IP_NAPT_EXT
     wifi_and_network_on();
+    wifi_bringup_on_done = 1;
+#endif
+
+#ifdef CONFIG_STORY_WIFI_FIXED_SSID
+    /* 调试模式：跳过屏幕配网，直接连固定 AP */
+    wifi_sta_connect((char *)CONFIG_STORY_WIFI_FIXED_SSID,
+                     (char *)CONFIG_STORY_WIFI_FIXED_PWD, 0);
+    printf("WIFI: fixed connect [%s]\n", CONFIG_STORY_WIFI_FIXED_SSID);
 #endif
 #if defined CONFIG_BT_ENABLE
     extern void bt_ble_module_init(void);
@@ -971,14 +988,28 @@ static void wifi_app_task(void *priv)  //主要是create wifi 线程的
 }
 
 #ifdef CONFIG_WIFI_ENABLE
+static u8 wifi_task_started;
+
 static int wireless_net_init(void)   //主要是create wifi 线程的
 {
+    if (wifi_task_started) {
+        return 0;
+    }
+    wifi_task_started = 1;
+
     puts("wireless_net_init \n\n");
     return thread_fork("wifi_app_task", 10, 1792, 0, 0, wifi_app_task, NULL);
 }
-#ifndef CONFIG_STORY_BRINGUP
+/* 开机自动启动 WiFi（量产启动点） */
+#if CONFIG_STORY_WIFI_AUTOSTART
 late_initcall(wireless_net_init);
 #endif
+
+int story_wifi_init(void)
+{
+    puts("story_wifi_init \n");
+    return wireless_net_init();
+}
 #endif
 
 #include "asm/power_interface.h"
