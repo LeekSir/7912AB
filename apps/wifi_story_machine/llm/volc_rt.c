@@ -473,6 +473,13 @@ static void vr_ws_recv_cb(u8 *buf, u32 len, u8 type)
     memcpy(vr_rx_text, buf, len);
     vr_rx_text[len] = 0;
 
+    /* 只打印会话/错误事件，方便确认 session.created/updated 是否收到 */
+    if (strstr(vr_rx_text, "\"type\":\"session.") ||
+        strstr(vr_rx_text, "\"type\":\"error\"") ||
+        strstr(vr_rx_text, "server_error")) {
+        printf("%s rx: %.160s\n", VR_TAG, vr_rx_text);
+    }
+
     if (strstr(vr_rx_text, "\"type\":\"response.audio.delta\"")) {
         vr_on_audio_delta(vr_rx_text);
         return;
@@ -518,6 +525,9 @@ static int vr_ws_connect(void)
     vr_ws->ip_or_url = (u8 *)VOLC_RT_WS_URL;
     vr_ws->origin_str = NULL;
     vr_ws->user_agent_str = vr_auth;
+    /* AC79 SDK 里 recv_time_out 同时是收包线程的空闲轮询间隔；
+       保持 1s（与 ASR agent/原平台一致），放大会导致会话帧迟迟不读、
+       关闭时 KILL_WAIT 等很久。 */
     vr_ws->recv_time_out = 1000;
     vr_ws->recv_buf_size = VR_WS_RECV_BUF_SIZE;
     vr_ws->recv_buf = malloc(VR_WS_RECV_BUF_SIZE);
@@ -536,6 +546,10 @@ static int vr_ws_connect(void)
     }
     inited = 1;
 
+    /* 明确清掉线程 id：本工程不启动库心跳，失败路径也不能 kill 野 id */
+    vr_ws->recv_thread_id = 0;
+    vr_ws->ping_thread_id = 0;
+
     printf("%s connecting %s\n", VR_TAG, VOLC_RT_WS_URL);
     if (vr_ws->_handshack(vr_ws) == FALSE) {
         printf("%s websocket handshake fail\n", VR_TAG);
@@ -544,8 +558,10 @@ static int vr_ws_connect(void)
 
     thread_fork("vr_ws_recv", 18, 2048, 0, &vr_ws->recv_thread_id,
                 vr_ws->_recv_thread, vr_ws);
-    thread_fork("vr_ws_heart", 19, 512, 0, &vr_ws->ping_thread_id,
-                vr_ws->_heart_thread, vr_ws);
+
+    /* 不启动 SDK 自带心跳线程：它会周期发 PING，火山网关回 PONG 后
+       SDK 收包解析会直接退出连接。保活改用主循环 20s 的 session.update。 */
+    vr_ws->ping_thread_id = 0;
 
     printf("%s websocket connected\n", VR_TAG);
     return 0;
@@ -569,7 +585,13 @@ static void vr_ws_close(void)
     }
 
     if (vr_ws->recv_thread_id) {
-        thread_kill(&vr_ws->recv_thread_id, KILL_WAIT);
+        if (vr_ws->websocket_valid == ESTABLISHED) {
+            thread_kill(&vr_ws->recv_thread_id, KILL_WAIT);
+        } else {
+            /* 连接断开时 recv 线程已自行退出；再对已死线程 KILL_WAIT
+               会触发 OS "thread can't kill" 死循环，这里只等它跑完退出路径 */
+            msleep(20);
+        }
     }
     if (vr_ws->ping_thread_id) {
         thread_kill(&vr_ws->ping_thread_id, KILL_WAIT);
