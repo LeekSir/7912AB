@@ -91,7 +91,7 @@ enum {
 struct wf_key {
     s16 x, y, w, h;
     char label[8];
-    u8 code;
+    u16 code;       /* 动作码 0x100+ 不能用 u8，否则会被截断 */
 };
 
 static u8 *wf_fb;               /* 296x240 逻辑缓冲 */
@@ -371,7 +371,7 @@ static void wf_draw_list(void)
     wf_flush();
 }
 
-static void wf_key_set(int x, int y, int w, int h, const char *label, u8 code)
+static void wf_key_set(int x, int y, int w, int h, const char *label, u16 code)
 {
     struct wf_key *k = &wf_keys[wf_key_cnt++];
 
@@ -761,7 +761,7 @@ static void wf_conn_poll(void)
 
 static void wf_key_press(const struct wf_key *k)
 {
-    u8 code = k->code;
+    u16 code = k->code;
 
     if (code >= 0x20 && code <= 0x7e) {
         if (wf_pwd_len < (int)sizeof(wf_pwd) - 1) {
