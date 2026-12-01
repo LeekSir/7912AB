@@ -286,9 +286,9 @@
 #endif
 
 /* 调试：跳过屏幕配网，开机直接连固定 WiFi；连上后进入豆包页启动火山 agent。
-   不需要固定连接时注释掉下面两行即可恢复配网 UI。 */
-#define CONFIG_STORY_WIFI_FIXED_SSID            "test"
-#define CONFIG_STORY_WIFI_FIXED_PWD             "12345678"
+   RF 已修好，默认走屏幕配网流程；需要调试固定 AP 时再打开下面两行。 */
+// #define CONFIG_STORY_WIFI_FIXED_SSID         "test"
+// #define CONFIG_STORY_WIFI_FIXED_PWD          "12345678"
 // #define CONFIG_ONESDK_LLM_ENABLE
 // #define CONFIG_SXY_QYAI_ENABLE
 // #define CONFIG_DUER_LC_DEMO_ENABLE           //小度澜川AI对话DEMO
