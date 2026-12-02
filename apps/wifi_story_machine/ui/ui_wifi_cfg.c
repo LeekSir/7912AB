@@ -33,22 +33,34 @@
 #define WF_FB_BYTES             (WF_W * WF_H * 2)
 #define WF_LCD_BYTES            (LCD_W * LCD_H * 2)
 
-#define WF_TITLE_H              22
-#define WF_FONT_H               16
+/* 屏幕四角是圆角，所有文字/控件都要留安全边距，不要贴边 */
+#define WF_SAFE_X               24
+#define WF_TITLE_H              36
+#define WF_FONT_H               24
 
-/* 列表 */
-#define WF_LIST_Y               24
-#define WF_ROW_H                21
-#define WF_MAX_AP               10
+/* 列表：大字号，每页 6 行，可上下滑动，最多保留 20 个 */
+#define WF_LIST_Y               40
+#define WF_ROW_H                32
+#define WF_LIST_ROWS            ((WF_H - WF_LIST_Y) / WF_ROW_H)
+#define WF_MAX_AP               20
 
-/* 键盘 */
-#define WF_KEY_Y0               70
-#define WF_KEY_H                26
-#define WF_CONFIRM_Y            186
-#define WF_CONFIRM_H            30
-#define WF_STATUS_Y             220
+/* 密码页：9 键 T9 */
+#define WF_SSID_Y               40
+#define WF_PWD_BOX_Y            66
+#define WF_PWD_BOX_H            30
+#define WF_T9_X0                16
+#define WF_T9_Y0                100
+#define WF_T9_KEY_W             84
+#define WF_T9_KEY_H             32
+#define WF_T9_GAP_X             2
+#define WF_T9_GAP_Y             2
 
-/* 颜色（逻辑 RGB565，绘制时统一做面板反色/BR 补偿） */
+/* 豆包页 */
+#define WF_DB_BTN_Y             204
+#define WF_DB_BTN_H             28
+#define WF_DB_BTN_W             140
+
+/* 颜色（逻辑 RGB565，直接以大端写入 framebuffer） */
 #define C_BG                    0x18E3
 #define C_TITLE                 0x0A6D
 #define C_ROW                   0x2965
@@ -93,7 +105,7 @@ enum {
 
 struct wf_key {
     s16 x, y, w, h;
-    char label[8];
+    char label[16];
     u16 code;       /* 动作码 0x100+ 不能用 u8，否则会被截断 */
 };
 
@@ -104,12 +116,26 @@ static struct font_info *wf_font;
 static int wf_clip_x0, wf_clip_y0, wf_clip_x1, wf_clip_y1;
 
 static int wf_page;
-static int wf_shift;
-static int wf_sym_mode;
 
 static struct wf_ap wf_aps[WF_MAX_AP];
 static int wf_ap_cnt;
 static struct wf_ap wf_sel;
+
+/* 列表滚动 */
+static int wf_list_top;         /* 当前显示的第一项索引 */
+static int wf_list_drag_y;      /* 滑动锚点 */
+static int wf_list_dragging;
+
+/* 9 键 T9 输入 */
+enum {
+    WF_T9_ABC = 0,
+    WF_T9_ABC_UP,
+    WF_T9_NUM,
+};
+static int wf_t9_mode;
+static int wf_t9_key;           /* 上一次按键的字符键 */
+static int wf_t9_idx;           /* 该键已循环到的字符下标 */
+static u32 wf_t9_time;
 
 static char wf_pwd[65];
 static int wf_pwd_len;
@@ -135,14 +161,8 @@ extern int wifi_bringup_is_on_done(void);
 
 /* ---------------- 基础绘制 ---------------- */
 
-/* 面板实测为反色 + BGR：写入 ~swap_rb(目标色) 才能显示目标色 */
-static u16 wf_panel_color(u16 c)
-{
-    u16 r = (c >> 11) & 0x1F;
-    u16 g = (c >> 5) & 0x3F;
-    u16 b = c & 0x1F;
-    return (u16)~((b << 11) | (g << 5) | r);
-}
+/* 面板通路：大端 RGB565 + JD9853 0x21 Display Inversion ON。
+   与 2026-11-25 验证过的 DUI 资源字节序一致，不做软件反色/交换。 */
 
 static void wf_clip_set(int x0, int y0, int x1, int y1)
 {
@@ -169,10 +189,9 @@ static void wf_px(int x, int y, u16 color)
     if (x < wf_clip_x0 || x >= wf_clip_x1 || y < wf_clip_y0 || y >= wf_clip_y1) {
         return;
     }
-    color = wf_panel_color(color);
     u8 *p = wf_fb + (y * WF_W + x) * 2;
-    p[0] = color & 0xff;
-    p[1] = color >> 8;
+    p[0] = color >> 8;      /* 大端 RGB565：高字节在前 */
+    p[1] = color & 0xff;
 }
 
 static void wf_fill(int x, int y, int w, int h, u16 color)
@@ -270,11 +289,13 @@ static void wf_flush(void)
 
 static void wf_title(const char *title, const char *right)
 {
+    int ty = (WF_TITLE_H - WF_FONT_H) / 2;
+
     wf_fill(0, 0, WF_W, WF_TITLE_H, C_TITLE);
-    wf_text(8, 3, title, C_TEXT, 200);
+    wf_text(WF_SAFE_X, ty, title, C_TEXT, WF_W - WF_SAFE_X * 2);
     if (right && right[0]) {
         int w = wf_text_width(right);
-        wf_text(WF_W - 8 - w, 3, right, C_TEXT, w + 2);
+        wf_text(WF_W - WF_SAFE_X - w, ty, right, C_TEXT, w + 2);
     }
 }
 
@@ -330,7 +351,8 @@ static void wf_draw_boot(const char *msg, int dots)
     wf_fill(0, 0, WF_W, WF_H, C_BG);
     wf_title("WiFi 配网", NULL);
     snprintf(buf, sizeof(buf), "%s%.*s", msg, dots, "...");
-    wf_text_center(10, WF_W - 10, WF_H / 2 - 8, buf, C_TEXT);
+    wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X,
+                   WF_H / 2 - WF_FONT_H / 2, buf, C_TEXT);
     wf_flush();
 }
 
@@ -341,35 +363,73 @@ static void wf_draw_scan(int dots)
     wf_fill(0, 0, WF_W, WF_H, C_BG);
     wf_title("正在扫描 WiFi", NULL);
     snprintf(buf, sizeof(buf), "请稍候%.*s", dots, "...");
-    wf_text_center(10, WF_W - 10, WF_H / 2 - 8, buf, C_TEXT_DIM);
+    wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X,
+                   WF_H / 2 - WF_FONT_H / 2, buf, C_TEXT_DIM);
     wf_flush();
 }
 
 static void wf_draw_list(void)
 {
     char title[48];
+    int rows = WF_LIST_ROWS;
+    int max_top = (wf_ap_cnt > rows) ? (wf_ap_cnt - rows) : 0;
+
+    if (wf_list_top > max_top) {
+        wf_list_top = max_top;
+    }
+    if (wf_list_top < 0) {
+        wf_list_top = 0;
+    }
 
     wf_fill(0, 0, WF_W, WF_H, C_BG);
     snprintf(title, sizeof(title), "选择 WiFi (%d)", wf_ap_cnt);
     wf_title(title, "刷新");
 
     if (wf_ap_cnt == 0) {
-        wf_text_center(10, WF_W - 10, WF_H / 2 - 8,
+        wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X,
+                       WF_H / 2 - WF_FONT_H / 2,
                        wf_status[0] ? wf_status : "未扫描到 WiFi",
                        wf_status[0] ? wf_status_color : C_TEXT_DIM);
-        wf_text_center(10, WF_W - 10, WF_H / 2 + 14, "点右上角刷新", C_TEXT_DIM);
+        wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X,
+                       WF_H / 2 + WF_FONT_H,
+                       "点右上角刷新", C_TEXT_DIM);
+        wf_flush();
+        return;
     }
 
-    for (int i = 0; i < wf_ap_cnt; i++) {
-        int y = WF_LIST_Y + i * WF_ROW_H;
-        u16 bg = (i & 1) ? C_ROW_ALT : C_ROW;
+    for (int r = 0; r < rows; r++) {
+        int i = wf_list_top + r;
+        int y = WF_LIST_Y + r * WF_ROW_H;
+        u16 bg;
 
-        wf_fill(0, y, WF_W, WF_ROW_H - 1, bg);
-        wf_text(8, y + 2, wf_aps[i].ssid, C_TEXT, 218);
-        if (wf_aps[i].auth != WIFI_AUTH_MODE_OPEN) {
-            wf_lock(246, y + 6, C_TEXT_DIM);
+        if (i >= wf_ap_cnt) {
+            break;
         }
-        wf_signal_bars(266, y + 17, wf_rssi_level(wf_aps[i].rssi), C_ACCENT);
+        bg = (i & 1) ? C_ROW_ALT : C_ROW;
+        /* 左右留 16px 安全边距，文字再缩进 8px */
+        wf_fill(16, y, WF_W - 32, WF_ROW_H - 2, bg);
+        wf_text(24, y + (WF_ROW_H - 2 - WF_FONT_H) / 2, wf_aps[i].ssid,
+                C_TEXT, WF_W - 24 - 72);
+        if (wf_aps[i].auth != WIFI_AUTH_MODE_OPEN) {
+            wf_lock(WF_W - 62, y + 8, C_TEXT_DIM);
+        }
+        wf_signal_bars(WF_W - 46, y + WF_ROW_H - 8,
+                       wf_rssi_level(wf_aps[i].rssi), C_ACCENT);
+    }
+
+    /* 右侧滚动条（避开圆角，最右只到 290） */
+    if (wf_ap_cnt > rows) {
+        int track_y = WF_LIST_Y;
+        int track_h = rows * WF_ROW_H - 2;
+        int thumb_h = track_h * rows / wf_ap_cnt;
+        int thumb_y;
+
+        if (thumb_h < 10) {
+            thumb_h = 10;
+        }
+        thumb_y = track_y + (track_h - thumb_h) * wf_list_top / (wf_ap_cnt - rows);
+        wf_fill(WF_W - 8, track_y, 3, track_h, C_ROW_ALT);
+        wf_fill(WF_W - 8, thumb_y, 3, thumb_h, C_ACCENT);
     }
     wf_flush();
 }
@@ -387,105 +447,130 @@ static void wf_key_set(int x, int y, int w, int h, const char *label, u16 code)
     k->code = code;
 }
 
+/* 9 键 T9 字符表（下标 = 按键数字） */
+static const char *wf_t9_letters(int digit)
+{
+    static const char *map[10] = {
+        " ", ".,?!-_@#", "abc", "def", "ghi", "jkl",
+        "mno", "pqrs", "tuv", "wxyz",
+    };
+
+    return (digit >= 0 && digit <= 9) ? map[digit] : "";
+}
+
 static void wf_keys_build(void)
 {
     wf_key_cnt = 0;
 
-    if (wf_sym_mode) {
-        static const char *rows[3] = {
-            "1234567890",
-            "!@#$%^&*()",
-            "-_=+[]{},.",
-        };
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) {
+            int d = r * 3 + c + 1;
+            char label[16];
 
-        for (int r = 0; r < 3; r++) {
-            for (int i = 0; i < 10; i++) {
-                char s[2] = { rows[r][i], 0 };
+            if (wf_t9_mode == WF_T9_NUM) {
+                snprintf(label, sizeof(label), "%d", d);
+            } else if (d == 1) {
+                snprintf(label, sizeof(label), "1符号");
+            } else {
+                const char *s = wf_t9_letters(d);
 
-                wf_key_set(8 + i * 28, WF_KEY_Y0 + r * 28, 26, WF_KEY_H,
-                           s, (u8)rows[r][i]);
+                snprintf(label, sizeof(label), "%d%s", d, s);
+                if (wf_t9_mode == WF_T9_ABC_UP) {
+                    for (char *p = label + 1; *p; p++) {
+                        if (*p >= 'a' && *p <= 'z') {
+                            *p -= 32;
+                        }
+                    }
+                }
             }
+            wf_key_set(WF_T9_X0 + c * (WF_T9_KEY_W + WF_T9_GAP_X),
+                       WF_T9_Y0 + r * (WF_T9_KEY_H + WF_T9_GAP_Y),
+                       WF_T9_KEY_W, WF_T9_KEY_H, label, '0' + d);
         }
-    } else {
-        static const char *r1 = "qwertyuiop";
-        static const char *r2 = "asdfghjkl";
-        static const char *r3 = "zxcvbnm";
-
-        for (int i = 0; i < 10; i++) {
-            char c = r1[i];
-            char s[2] = { wf_shift ? (char)(c - 32) : c, 0 };
-
-            wf_key_set(8 + i * 28, WF_KEY_Y0, 26, WF_KEY_H, s, (u8)s[0]);
-        }
-        for (int i = 0; i < 9; i++) {
-            char c = r2[i];
-            char s[2] = { wf_shift ? (char)(c - 32) : c, 0 };
-
-            wf_key_set(22 + i * 28, WF_KEY_Y0 + 28, 26, WF_KEY_H, s, (u8)s[0]);
-        }
-        /* 左右 shift + 中间 zxcvbnm */
-        wf_key_set(8, WF_KEY_Y0 + 56, 38, WF_KEY_H,
-                   wf_shift ? "aA" : "Aa", WF_KEY_SHIFT);
-        for (int i = 0; i < 7; i++) {
-            char c = r3[i];
-            char s[2] = { wf_shift ? (char)(c - 32) : c, 0 };
-
-            wf_key_set(48 + i * 28, WF_KEY_Y0 + 56, 26, WF_KEY_H, s, (u8)s[0]);
-        }
-        wf_key_set(246, WF_KEY_Y0 + 56, 42, WF_KEY_H,
-                   wf_shift ? "aA" : "Aa", WF_KEY_SHIFT);
     }
 
-    /* 底部功能行：模式 / 空格 / 删除 / 清空 */
-    wf_key_set(8, WF_KEY_Y0 + 84, 50, WF_KEY_H,
-               wf_sym_mode ? "abc" : "123", WF_KEY_MODE);
-    wf_key_set(60, WF_KEY_Y0 + 84, 110, WF_KEY_H, "空格", WF_KEY_SPACE);
-    wf_key_set(172, WF_KEY_Y0 + 84, 54, WF_KEY_H, "删除", WF_KEY_DEL);
-    wf_key_set(228, WF_KEY_Y0 + 84, 54, WF_KEY_H, "清空", WF_KEY_CLEAR);
+    {
+        int y = WF_T9_Y0 + 3 * (WF_T9_KEY_H + WF_T9_GAP_Y);
+        const char *mode = (wf_t9_mode == WF_T9_ABC) ? "abc" :
+                           (wf_t9_mode == WF_T9_ABC_UP) ? "ABC" : "123";
+
+        wf_key_set(WF_T9_X0, y, WF_T9_KEY_W, WF_T9_KEY_H, mode, WF_KEY_MODE);
+        if (wf_t9_mode == WF_T9_NUM) {
+            wf_key_set(WF_T9_X0 + (WF_T9_KEY_W + WF_T9_GAP_X), y,
+                       WF_T9_KEY_W, WF_T9_KEY_H, "0", '0');
+        } else {
+            wf_key_set(WF_T9_X0 + (WF_T9_KEY_W + WF_T9_GAP_X), y,
+                       WF_T9_KEY_W, WF_T9_KEY_H, "0 空格", '0');
+        }
+        wf_key_set(WF_T9_X0 + 2 * (WF_T9_KEY_W + WF_T9_GAP_X), y,
+                   WF_T9_KEY_W, WF_T9_KEY_H, "删除", WF_KEY_DEL);
+    }
 }
 
 static void wf_draw_pass(void)
 {
-    char buf[80];
-    char show[48];
+    char buf[96];
+    char show[80];
+    int ty = (WF_TITLE_H - WF_FONT_H) / 2;
+    int bx = WF_SAFE_X;
+    int bw = WF_W - WF_SAFE_X * 2;
+    int box_text_w = bw - 64;
 
     wf_fill(0, 0, WF_W, WF_H, C_BG);
-    wf_title("输入 WiFi 密码", "返回");
 
-    snprintf(buf, sizeof(buf), "网络: %s", wf_sel.ssid);
-    wf_text(6, 25, buf, C_TEXT_DIM, WF_W - 12);
+    /* 标题栏：左返回 / 中标题 / 右连接 */
+    wf_fill(0, 0, WF_W, WF_TITLE_H, C_TITLE);
+    wf_text(WF_SAFE_X, ty, "返回", C_TEXT, 80);
+    {
+        int w = wf_text_width("连接");
+
+        wf_text(WF_W - WF_SAFE_X - w, ty, "连接",
+                wf_pwd_len ? C_TEXT : C_TEXT_DIM, w + 2);
+    }
+    wf_text_center(90, WF_W - 90, ty, "WiFi 密码", C_TEXT);
+
+    /* SSID / 错误提示 */
+    if (wf_status[0]) {
+        wf_text(WF_SAFE_X, WF_SSID_Y, wf_status,
+                wf_status_color, WF_W - WF_SAFE_X * 2);
+    } else {
+        snprintf(buf, sizeof(buf), "网络: %s", wf_sel.ssid);
+        wf_text(WF_SAFE_X, WF_SSID_Y, buf, C_TEXT_DIM,
+                WF_W - WF_SAFE_X * 2);
+    }
 
     /* 密码框 */
-    wf_fill(6, 42, WF_W - 12, 22, C_BOX);
-    wf_frame(6, 42, WF_W - 12, 22, C_KEY_EDGE);
-    {
+    wf_fill(bx, WF_PWD_BOX_Y, bw, WF_PWD_BOX_H, C_BOX);
+    wf_frame(bx, WF_PWD_BOX_Y, bw, WF_PWD_BOX_H, C_KEY_EDGE);
+
+    if (wf_pwd_len == 0) {
+        wf_text(bx + 8, WF_PWD_BOX_Y + (WF_PWD_BOX_H - WF_FONT_H) / 2,
+                "输入密码", 0x630C, box_text_w);
+    } else {
         int n = wf_pwd_len;
         int start = 0;
 
-        /* 只显示最后 30 个字符，避免超框 */
-        if (n > 30) {
-            start = n - 30;
+        /* 只显示最后 12 个字符，保证 24px 字不超框 */
+        if (n > 12) {
+            start = n - 12;
         }
         memcpy(show, wf_pwd + start, n - start);
         show[n - start] = 0;
-        wf_text(10, 45, show, 0x0000, WF_W - 20);
+        wf_text(bx + 8, WF_PWD_BOX_Y + (WF_PWD_BOX_H - WF_FONT_H) / 2,
+                show, 0x0000, box_text_w);
     }
 
-    /* 键盘 */
+    /* 密码框右侧：清空 */
+    wf_button(WF_W - WF_SAFE_X - 56, WF_PWD_BOX_Y + 3,
+              48, WF_PWD_BOX_H - 6, "清空", C_ROW, C_TEXT_DIM);
+
+    /* 9 键 T9 键盘 */
     for (int i = 0; i < wf_key_cnt; i++) {
         struct wf_key *k = &wf_keys[i];
+
         wf_button(k->x, k->y, k->w, k->h, k->label, C_KEY, C_TEXT);
     }
 
-    /* 连接按钮 */
-    wf_button(6, WF_CONFIRM_Y, WF_W - 12, WF_CONFIRM_H, "连 接", C_TITLE, C_TEXT);
-
-    if (wf_status[0]) {
-        wf_text_center(6, WF_W - 6, WF_STATUS_Y, wf_status, wf_status_color);
-    } else {
-        snprintf(buf, sizeof(buf), "%d 个字符", wf_pwd_len);
-        wf_text_center(6, WF_W - 6, WF_STATUS_Y, buf, C_TEXT_DIM);
-    }
     wf_flush();
 }
 
@@ -497,19 +582,19 @@ static void wf_draw_conn(int dots)
     wf_title("正在连接", NULL);
 
     snprintf(buf, sizeof(buf), "%s", wf_sel.ssid);
-    wf_text_center(10, WF_W - 10, 62, buf, C_TEXT);
+    wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 64, buf, C_TEXT);
 
     snprintf(buf, sizeof(buf), "%.*s", dots, "...");
-    wf_text_center(10, WF_W - 10, 100, "正在连接路由器", C_TEXT_DIM);
-    wf_text_center(10, WF_W - 10, 124, buf, C_ACCENT);
+    wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 108, "正在连接路由器", C_TEXT_DIM);
+    wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 140, buf, C_ACCENT);
 
     if (wf_status[0]) {
-        wf_text_center(10, WF_W - 10, 160, wf_status, wf_status_color);
+        wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 180, wf_status, wf_status_color);
     }
     wf_flush();
 }
 
-/* 豆包虚拟形象占位页 */
+/* 豆包语音页 */
 static void wf_draw_doubao(void)
 {
     char buf[64];
@@ -520,30 +605,46 @@ static void wf_draw_doubao(void)
     volc_rt_init();
 #endif
 
-    /* 背景：上下渐变蓝 */
+    /* 背景：深蓝 -> 紫色渐变 */
     for (int y = 0; y < WF_H; y++) {
-        u16 c = (u16)(0x0841 + ((y * 0x0821) / WF_H));
-        wf_fill(0, y, WF_W, 1, c);
+        int r = 1 + (y * 9) / WF_H;
+        int g = 4 + (y * 5) / WF_H;
+        int b = 1 + (y * 18) / WF_H;
+
+        wf_fill(0, y, WF_W, 1, (u16)((r << 11) | (g << 5) | b));
     }
 
-    /* 头像：圆脸 + 眼睛 + 微笑 */
-    for (int y = -46; y <= 46; y++) {
-        for (int x = -46; x <= 46; x++) {
-            if (x * x + y * y <= 46 * 46) {
-                wf_px(cx + x, 92 + y, 0xEF5D);
+    /* 标题 */
+    wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 8, "豆包", C_TEXT);
+
+    /* 头像：外圈光晕 + 脸 */
+    for (int y = -56; y <= 56; y++) {
+        for (int x = -56; x <= 56; x++) {
+            int d2 = x * x + y * y;
+
+            if (d2 <= 56 * 56 && d2 > 48 * 48) {
+                wf_px(cx + x, 92 + y, 0x2128);
             }
         }
     }
-    wf_fill(cx - 22, 80, 12, 14, 0x18E3);
-    wf_fill(cx + 10, 80, 12, 14, 0x18E3);
-    wf_fill(cx - 9, 110, 18, 4, 0x18E3);
-    wf_fill(cx - 14, 106, 5, 4, 0x18E3);
-    wf_fill(cx + 9, 106, 5, 4, 0x18E3);
+    for (int y = -48; y <= 48; y++) {
+        for (int x = -48; x <= 48; x++) {
+            if (x * x + y * y <= 48 * 48) {
+                wf_px(cx + x, 92 + y, 0xF6BB);
+            }
+        }
+    }
+    /* 眼睛 */
+    wf_fill(cx - 22, 78, 12, 16, 0x3186);
+    wf_fill(cx + 10, 78, 12, 16, 0x3186);
+    /* 笑嘴 */
+    wf_fill(cx - 12, 110, 24, 4, 0x3186);
+    wf_px(cx - 16, 106, 0x3186);
+    wf_px(cx - 15, 107, 0x3186);
+    wf_px(cx + 15, 106, 0x3186);
+    wf_px(cx + 14, 107, 0x3186);
 
-    snprintf(buf, sizeof(buf), "已连接: %s", wf_sel.ssid[0] ? wf_sel.ssid : "WiFi");
-    wf_text_center(10, WF_W - 10, 146, "豆包", C_TEXT);
-    wf_text_center(10, WF_W - 10, 166, buf, C_TEXT_DIM);
-
+    /* 语音 agent 状态 */
 #if CONFIG_STORY_VOLC_RT_ENABLE
     {
         int st = volc_rt_get_state();
@@ -556,13 +657,20 @@ static void wf_draw_doubao(void)
         } else if (st == VOLC_RT_STATE_ERROR) {
             sc = C_ERR;
         }
-        wf_text_center(10, WF_W - 10, 192, volc_rt_state_str(), sc);
+        wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 150,
+                       volc_rt_state_str(), sc);
         wf_rt_state_shown = st;
     }
 #endif
 
-    /* 重新配网按钮 */
-    wf_button(cx - 70, 212, 140, 26, "重新配网", C_ROW, C_TEXT);
+    /* 已连接 WiFi */
+    snprintf(buf, sizeof(buf), "已连接: %s",
+             wf_sel.ssid[0] ? wf_sel.ssid : "WiFi");
+    wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 176, buf, C_TEXT_DIM);
+
+    /* 重新配网 */
+    wf_button(cx - WF_DB_BTN_W / 2, WF_DB_BTN_Y,
+              WF_DB_BTN_W, WF_DB_BTN_H, "重新配网", C_ROW, C_TEXT);
 
     wf_flush();
 }
@@ -803,33 +911,83 @@ static void wf_conn_poll(void)
 
 /* ---------------- 触摸 ---------------- */
 
+static char wf_t9_char(int digit, int idx)
+{
+    const char *chars = wf_t9_letters(digit);
+    char c;
+
+    if (!chars || idx < 0 || !chars[idx]) {
+        return 0;
+    }
+    c = chars[idx];
+    if (wf_t9_mode == WF_T9_ABC_UP && c >= 'a' && c <= 'z') {
+        c -= 32;
+    }
+    return c;
+}
+
 static void wf_key_press(const struct wf_key *k)
 {
     u16 code = k->code;
+    u32 now = timer_get_ms();
 
-    if (code >= 0x20 && code <= 0x7e) {
-        if (wf_pwd_len < (int)sizeof(wf_pwd) - 1) {
-            wf_pwd[wf_pwd_len++] = code;
-            wf_pwd[wf_pwd_len] = 0;
-        }
-    } else if (code == WF_KEY_SPACE) {
-        if (wf_pwd_len < (int)sizeof(wf_pwd) - 1) {
-            wf_pwd[wf_pwd_len++] = ' ';
-            wf_pwd[wf_pwd_len] = 0;
-        }
-    } else if (code == WF_KEY_DEL) {
+    if (code == WF_KEY_MODE) {
+        wf_t9_mode = (wf_t9_mode + 1) % 3;
+        wf_t9_key = 0;
+        wf_keys_build();
+        wf_status[0] = 0;
+        wf_draw_pass();
+        return;
+    }
+    if (code == WF_KEY_DEL) {
         if (wf_pwd_len > 0) {
             wf_pwd[--wf_pwd_len] = 0;
         }
-    } else if (code == WF_KEY_CLEAR) {
+        wf_t9_key = 0;
+        wf_status[0] = 0;
+        wf_draw_pass();
+        return;
+    }
+    if (code == WF_KEY_CLEAR) {
         wf_pwd_len = 0;
         wf_pwd[0] = 0;
-    } else if (code == WF_KEY_SHIFT) {
-        wf_shift = !wf_shift;
-        wf_keys_build();
-    } else if (code == WF_KEY_MODE) {
-        wf_sym_mode = !wf_sym_mode;
-        wf_keys_build();
+        wf_t9_key = 0;
+        wf_status[0] = 0;
+        wf_draw_pass();
+        return;
+    }
+    if (code < '0' || code > '9') {
+        return;
+    }
+
+    if (wf_t9_mode == WF_T9_NUM) {
+        if (wf_pwd_len < (int)sizeof(wf_pwd) - 1) {
+            wf_pwd[wf_pwd_len++] = (char)code;
+            wf_pwd[wf_pwd_len] = 0;
+        }
+        wf_t9_key = 0;
+    } else {
+        int digit = code - '0';
+        const char *chars = wf_t9_letters(digit);
+        int len = strlen(chars);
+
+        if (len == 0) {
+            return;
+        }
+        if (wf_t9_key == digit && (now - wf_t9_time) < 900) {
+            wf_t9_idx = (wf_t9_idx + 1) % len;
+            if (wf_pwd_len > 0) {
+                wf_pwd[wf_pwd_len - 1] = wf_t9_char(digit, wf_t9_idx);
+            }
+        } else {
+            wf_t9_key = digit;
+            wf_t9_idx = 0;
+            if (wf_pwd_len < (int)sizeof(wf_pwd) - 1) {
+                wf_pwd[wf_pwd_len++] = wf_t9_char(digit, 0);
+                wf_pwd[wf_pwd_len] = 0;
+            }
+        }
+        wf_t9_time = now;
     }
     wf_status[0] = 0;
     wf_draw_pass();
@@ -839,19 +997,21 @@ static void wf_on_tap(int x, int y)
 {
     switch (wf_page) {
     case WF_PAGE_LIST:
-        if (y < WF_TITLE_H && x > 240) {
+        if (y < WF_TITLE_H && x > WF_W - 100) {
+            wf_list_top = 0;
             wf_enter_scan();
             return;
         }
-        if (y >= WF_LIST_Y) {
-            int idx = (y - WF_LIST_Y) / WF_ROW_H;
+        if (y >= WF_LIST_Y && y < WF_LIST_Y + WF_LIST_ROWS * WF_ROW_H) {
+            int row = (y - WF_LIST_Y) / WF_ROW_H;
+            int idx = wf_list_top + row;
 
             if (idx >= 0 && idx < wf_ap_cnt) {
                 wf_sel = wf_aps[idx];
                 wf_pwd[0] = 0;
                 wf_pwd_len = 0;
-                wf_shift = 0;
-                wf_sym_mode = 0;
+                wf_t9_mode = WF_T9_ABC;
+                wf_t9_key = 0;
                 wf_status[0] = 0;
                 if (wf_sel.auth == WIFI_AUTH_MODE_OPEN) {
                     wf_start_connect();
@@ -866,16 +1026,23 @@ static void wf_on_tap(int x, int y)
 
     case WF_PAGE_PASS:
         if (y < WF_TITLE_H) {
-            if (x > 240) {
+            if (x < 90) {
                 wf_page = WF_PAGE_LIST;
                 wf_draw_list();
+            } else if (x > WF_W - 90) {
+                if (wf_pwd_len > 0) {
+                    wf_start_connect();
+                }
             }
             return;
         }
-        if (y >= WF_CONFIRM_Y && y < WF_CONFIRM_Y + WF_CONFIRM_H) {
-            if (wf_pwd_len > 0) {
-                wf_start_connect();
-            }
+        if (y >= WF_PWD_BOX_Y && y < WF_PWD_BOX_Y + WF_PWD_BOX_H &&
+            x >= WF_W - WF_SAFE_X - 56) {
+            wf_pwd_len = 0;
+            wf_pwd[0] = 0;
+            wf_t9_key = 0;
+            wf_status[0] = 0;
+            wf_draw_pass();
             return;
         }
         for (int i = 0; i < wf_key_cnt; i++) {
@@ -889,9 +1056,11 @@ static void wf_on_tap(int x, int y)
         break;
 
     case WF_PAGE_DOUBAO:
-        /* 只有"重新配网"按钮响应点击；其他区域是按住说话 */
-        if (y >= 212 && y < 238 && x >= WF_W / 2 - 70 && x < WF_W / 2 + 70) {
+        if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H &&
+            x >= WF_W / 2 - WF_DB_BTN_W / 2 &&
+            x < WF_W / 2 + WF_DB_BTN_W / 2) {
             wf_reconfig = 1;
+            wf_list_top = 0;
             wf_enter_scan();
         }
         break;
@@ -919,16 +1088,50 @@ static void wf_touch_poll(void)
         press_x = x;
         press_y = y;
         tap_armed = 1;
+        wf_list_dragging = 0;
+        wf_list_drag_y = y;
 #if CONFIG_STORY_VOLC_RT_ENABLE
         if (wf_page == WF_PAGE_DOUBAO) {
-            int on_btn = (y >= 212 && y < 238 &&
-                          x >= WF_W / 2 - 70 && x < WF_W / 2 + 70);
+            int on_btn = (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H &&
+                          x >= WF_W / 2 - WF_DB_BTN_W / 2 &&
+                          x < WF_W / 2 + WF_DB_BTN_W / 2);
             if (!on_btn && volc_rt_start_talk() == 0) {
                 wf_talk_press = 1;
             }
         }
 #endif
     }
+
+    /* 列表页：按住上下拖动，按行滚动 */
+    if (down && last_down && tap_armed && wf_page == WF_PAGE_LIST) {
+        int dy = y - wf_list_drag_y;
+
+        if (abs(y - press_y) > 12) {
+            wf_list_dragging = 1;
+        }
+        if (wf_list_dragging && abs(dy) >= WF_ROW_H / 2) {
+            int step = -dy / (WF_ROW_H / 2);   /* 拖动 16px = 1 行，快速滑动可多行 */
+            int old = wf_list_top;
+
+            if (step == 0) {
+                step = (dy < 0) ? 1 : -1;
+            }
+            int max_top = (wf_ap_cnt > WF_LIST_ROWS) ? (wf_ap_cnt - WF_LIST_ROWS) : 0;
+
+            wf_list_top += step;
+            if (wf_list_top < 0) {
+                wf_list_top = 0;
+            }
+            if (wf_list_top > max_top) {
+                wf_list_top = max_top;
+            }
+            wf_list_drag_y = y;
+            if (wf_list_top != old) {
+                wf_draw_list();
+            }
+        }
+    }
+
     if (!down && last_down && tap_armed) {
         tap_armed = 0;
 #if CONFIG_STORY_VOLC_RT_ENABLE
@@ -937,7 +1140,11 @@ static void wf_touch_poll(void)
             volc_rt_stop_talk();
         }
 #endif
-        if (abs(x - press_x) < 24 && abs(y - press_y) < 24) {
+        if (wf_page == WF_PAGE_LIST) {
+            if (!wf_list_dragging) {
+                wf_on_tap(press_x, press_y);
+            }
+        } else if (abs(x - press_x) < 24 && abs(y - press_y) < 24) {
             wf_on_tap(press_x, press_y);
         }
     }
