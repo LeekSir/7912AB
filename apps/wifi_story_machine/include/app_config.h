@@ -290,12 +290,14 @@
 // #define CONFIG_VOLC_LLM_ENABLE               //火山大模型
 // #define CONFIG_VOLC_AGENT_ENABLE             //火山引擎ASR_CHAT_TTS独立模型（旧方案，已由 realtime agent 替代）
 
-/* ===== 语音 agent 二选一（必须且只能打开一个） =====
+/* ===== 语音 agent 三选一（必须且只能打开一个） =====
  * 豆包：CONFIG_STORY_VOLC_RT_ENABLE
  * 京东：CONFIG_STORY_JD_VOICE_ENABLE
- * 两个同时打开 / 都不打开都会编译报错；未选中的实现不参与编译。 */
-#define CONFIG_STORY_VOLC_RT_ENABLE          1   /* 豆包/火山 realtime */
+ * 千问：CONFIG_STORY_QWEN_RT_ENABLE
+ * 同时打开 / 都不打开都会编译报错；未选中的实现不参与编译。 */
+// #define CONFIG_STORY_VOLC_RT_ENABLE          1   /* 豆包/火山 realtime */
 // #define CONFIG_STORY_JD_VOICE_ENABLE            1   /* 京东 JoyInside */
+#define CONFIG_STORY_QWEN_RT_ENABLE             1   /* 千问 Qwen Omni Realtime */
 
 #ifndef CONFIG_STORY_VOLC_RT_ENABLE
 #define CONFIG_STORY_VOLC_RT_ENABLE             0
@@ -303,11 +305,11 @@
 #ifndef CONFIG_STORY_JD_VOICE_ENABLE
 #define CONFIG_STORY_JD_VOICE_ENABLE            0
 #endif
-#if (CONFIG_STORY_VOLC_RT_ENABLE && CONFIG_STORY_JD_VOICE_ENABLE)
-#error "CONFIG_STORY_VOLC_RT_ENABLE and CONFIG_STORY_JD_VOICE_ENABLE are mutually exclusive"
+#ifndef CONFIG_STORY_QWEN_RT_ENABLE
+#define CONFIG_STORY_QWEN_RT_ENABLE             0
 #endif
-#if (!CONFIG_STORY_VOLC_RT_ENABLE && !CONFIG_STORY_JD_VOICE_ENABLE)
-#error "Select one voice agent: CONFIG_STORY_VOLC_RT_ENABLE or CONFIG_STORY_JD_VOICE_ENABLE"
+#if ((CONFIG_STORY_VOLC_RT_ENABLE != 0) + (CONFIG_STORY_JD_VOICE_ENABLE != 0) + (CONFIG_STORY_QWEN_RT_ENABLE != 0)) != 1
+#error "Select exactly one voice agent: CONFIG_STORY_VOLC_RT_ENABLE / CONFIG_STORY_JD_VOICE_ENABLE / CONFIG_STORY_QWEN_RT_ENABLE"
 #endif
 
 /* 调试：跳过屏幕配网，开机直接连固定 WiFi；连上后进入豆包页启动火山 agent。
@@ -363,6 +365,9 @@
 #define CONFIG_STORY_WAKE_WORD_ENABLE           1
 #if CONFIG_STORY_WAKE_WORD_ENABLE
 #define CONFIG_ASR_ALGORITHM                    JLKWS_ALGORITHM
+/* KWS 唤醒峰值门限（0~32767，取最近 1s 窗口峰值）：
+ * 越大越不灵敏、误唤醒越少；远场唤醒差可降到 400/300。 */
+#define CONFIG_STORY_KWS_PEAK_GATE              600
 #endif
 
 #ifdef CONFIG_ASR_ALGORITHM
