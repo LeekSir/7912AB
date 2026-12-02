@@ -426,6 +426,7 @@ c_SRC_FILES := \
 	../../../../apps/common/LLM/volc_agent/tts_agent/main.c \
 	../../../../apps/common/LLM/volc_agent/tts_agent/volc_tts.c \
 	../../../../apps/wifi_story_machine/llm/volc_rt.c \
+	../../../../apps/wifi_story_machine/llm/jd_voice.c \
 	../../../../apps/common/asr/aisp/aisp.c \
 	../../../../apps/common/asr/jlkws/jlkws.c \
 	../../../../apps/common/asr/roobo/roobo.c \

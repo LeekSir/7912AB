@@ -24,7 +24,7 @@
 #ifdef CONFIG_ASSIGN_MACADDR_ENABLE
 #include "net/assign_macaddr.h"
 #endif
-#include "../llm/volc_rt.h"
+#include "../llm/story_voice.h"
 
 #if defined(CONFIG_BOARD_7912AB) && TCFG_LCD_JD9853_ENABLE && CONFIG_STORY_UI_WIFI_CFG
 
@@ -626,8 +626,8 @@ static void wf_draw_doubao(void)
     int cx = WF_W / 2;
 
     /* 进入豆包页即启动 realtime agent（联网后才会真正连云端） */
-#if CONFIG_STORY_VOLC_RT_ENABLE
-    volc_rt_init();
+#if STORY_VOICE_ENABLE
+    story_voice_init();
 #endif
 
     /* 背景：深蓝 -> 紫色渐变 */
@@ -640,7 +640,7 @@ static void wf_draw_doubao(void)
     }
 
     /* 标题 */
-    wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 8, "豆包", C_TEXT);
+    wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 8, STORY_VOICE_NAME, C_TEXT);
 
     /* 头像：外圈光晕 + 脸 */
     for (int y = -56; y <= 56; y++) {
@@ -670,20 +670,20 @@ static void wf_draw_doubao(void)
     wf_px(cx + 14, 107, 0x3186);
 
     /* 语音 agent 状态 */
-#if CONFIG_STORY_VOLC_RT_ENABLE
+#if STORY_VOICE_ENABLE
     {
-        int st = volc_rt_get_state();
+        int st = story_voice_get_state();
         u16 sc = C_TEXT_DIM;
 
-        if (st == VOLC_RT_STATE_READY) {
+        if (st == STORY_VOICE_STATE_READY) {
             sc = C_OK;
-        } else if (st == VOLC_RT_STATE_LISTEN || st == VOLC_RT_STATE_SPEAKING) {
+        } else if (st == STORY_VOICE_STATE_LISTEN || st == STORY_VOICE_STATE_SPEAKING) {
             sc = C_ACCENT;
-        } else if (st == VOLC_RT_STATE_ERROR) {
+        } else if (st == STORY_VOICE_STATE_ERROR) {
             sc = C_ERR;
         }
         wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 150,
-                       volc_rt_state_str(), sc);
+                       story_voice_state_str(), sc);
         wf_rt_state_shown = st;
     }
 #endif
@@ -1236,12 +1236,12 @@ static void wf_touch_poll(void)
         wf_list_dragging = 0;
         wf_list_drag_y = y;
         wf_press_begin(x, y);   /* 按下立即高亮 */
-#if CONFIG_STORY_VOLC_RT_ENABLE
+#if STORY_VOICE_ENABLE
         if (wf_page == WF_PAGE_DOUBAO) {
             int on_btn = (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H &&
                           x >= WF_W / 2 - WF_DB_BTN_W / 2 &&
                           x < WF_W / 2 + WF_DB_BTN_W / 2);
-            if (!on_btn && volc_rt_start_talk() == 0) {
+            if (!on_btn && story_voice_start_talk() == 0) {
                 wf_talk_press = 1;
             }
         }
@@ -1285,10 +1285,10 @@ static void wf_touch_poll(void)
 
     if (!down && last_down && tap_armed) {
         tap_armed = 0;
-#if CONFIG_STORY_VOLC_RT_ENABLE
+#if STORY_VOICE_ENABLE
         if (wf_talk_press) {
             wf_talk_press = 0;
-            volc_rt_stop_talk();
+            story_voice_stop_talk();
         }
 #endif
         {
@@ -1475,10 +1475,10 @@ static void wf_task(void *p)
                 wf_draw_doubao();
             }
         }
-#if CONFIG_STORY_VOLC_RT_ENABLE
+#if STORY_VOICE_ENABLE
         /* 豆包页状态变化时重绘（连接中/聆听/思考/回答） */
         if (wf_page == WF_PAGE_DOUBAO &&
-            volc_rt_get_state() != wf_rt_state_shown) {
+            story_voice_get_state() != wf_rt_state_shown) {
             wf_draw_doubao();
         }
 #endif
