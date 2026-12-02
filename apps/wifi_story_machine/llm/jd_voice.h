@@ -17,6 +17,7 @@ int jd_voice_init(void);
 int jd_voice_start_talk(void);
 int jd_voice_stop_talk(void);
 int jd_voice_get_state(void);
+int jd_voice_is_playing(void);
 const char *jd_voice_state_str(void);
 
 #endif /* __JD_VOICE_H__ */

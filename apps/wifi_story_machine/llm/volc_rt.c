@@ -329,6 +329,15 @@ static u32 vr_mic_bytes;
 static u32 vr_mic_cb_cnt;
 static u32 vr_mic_peak;
 
+/* 静音自动收麦：说话后 1s 静音上传；唤醒后 5s 没说话结束；单次最长 10s */
+#define VR_VAD_PEAK                 800
+#define VR_VAD_SILENCE_MS           1000
+#define VR_VAD_NO_SPEECH_MS         5000
+#define VR_VAD_MAX_MS               10000
+static u32 vr_talk_start_ms;
+static u32 vr_last_voice_ms;
+static u8 vr_voice_seen;
+
 static int vr_mic_fwrite(void *file, void *data, u32 len)
 {
     cbuffer_t *cbuf = (cbuffer_t *)file;
@@ -346,6 +355,21 @@ static int vr_mic_fwrite(void *file, void *data, u32 len)
     }
     if (peak > vr_mic_peak) {
         vr_mic_peak = peak;
+    }
+    if (peak > VR_VAD_PEAK) {
+        vr_voice_seen = 1;
+        vr_last_voice_ms = timer_get_ms();
+    }
+    if (vr_state == VOLC_RT_STATE_LISTEN) {
+        u32 now = timer_get_ms();
+
+        if (vr_voice_seen && now - vr_last_voice_ms > VR_VAD_SILENCE_MS) {
+            vr_talk_req = -1;
+        } else if (!vr_voice_seen && now - vr_talk_start_ms > VR_VAD_NO_SPEECH_MS) {
+            vr_talk_req = -1;
+        } else if (now - vr_talk_start_ms > VR_VAD_MAX_MS) {
+            vr_talk_req = -1;
+        }
     }
 
     vr_mic_cb_cnt++;
@@ -818,6 +842,9 @@ static void vr_run_loop(void)
                     vr_mic_cb_cnt = 0;
                     vr_mic_bytes = 0;
                     vr_mic_peak = 0;
+                    vr_talk_start_ms = timer_get_ms();
+                    vr_last_voice_ms = vr_talk_start_ms;
+                    vr_voice_seen = 0;
                     vr_rx_audio_pkts = 0;
                     vr_resp_started = 0;
                     vr_state = VOLC_RT_STATE_LISTEN;
@@ -978,6 +1005,11 @@ int volc_rt_stop_talk(void)
        也能把排队中的开始请求覆盖掉，不会出现"按下后一直收音" */
     vr_talk_req = -1;
     return 0;
+}
+
+int volc_rt_is_playing(void)
+{
+    return (vr_pcm && cbuf_get_data_size(&vr_pcm->cbuf) > 0);
 }
 
 int volc_rt_get_state(void)

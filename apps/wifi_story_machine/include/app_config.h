@@ -353,7 +353,17 @@
 #define ROOBO_ALGORITHM 	2 //ROOBO 单/双MIC唤醒 ROOBO_DUAL_MIC_ALGORITHM ,,,测试版本只支持运行10分钟
 #define WANSON_ALGORITHM 	3 //华镇算法,测试版只能够正确识别1000次
 #define JLKWS_ALGORITHM 	4 //杰理算法,现阶段仅用于测试效果
-// #define CONFIG_ASR_ALGORITHM  AISP_ALGORITHM    //本地打断唤醒算法选择
+
+/* 语音唤醒：杰理 JLKWS（模型唤醒词：小杰小杰 / 小杰同学）。
+ * 打开后无需按屏幕，唤醒词触发后自动聆听：
+ *   - 说话后静音 1s 自动上传
+ *   - 唤醒后 5s 没说话自动结束
+ *   - 单次最长 10s
+ * 设为 0 则恢复纯按键/触摸。 */
+#define CONFIG_STORY_WAKE_WORD_ENABLE           1
+#if CONFIG_STORY_WAKE_WORD_ENABLE
+#define CONFIG_ASR_ALGORITHM                    JLKWS_ALGORITHM
+#endif
 
 #ifdef CONFIG_ASR_ALGORITHM
 #define WIFI_PCM_STREAN_SOCKET_ENABLE           //打开打断唤醒pcm音频流局域网传输工具

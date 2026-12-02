@@ -173,6 +173,26 @@ extern int spt5113c_get_touch(int *x, int *y, int *down);
 extern void wifi_sta_connect(char *ssid, char *pwd, char save);
 extern int wifi_bringup_is_on_done(void);
 
+#if CONFIG_STORY_WAKE_WORD_ENABLE
+extern int aisp_open(u16 sample_rate);
+extern void aisp_suspend(void);
+extern void aisp_resume(void);
+
+static volatile int wf_wake_req;
+static int wf_kws_started;
+static int wf_kws_ok;
+static int wf_wake_session;
+static int wf_wake_resume_pending;
+static u32 wf_wake_resume_ms;
+
+/* JLKWS 唤醒词回调（运行在 KWS 任务里） */
+void app_wake_word_detected(int ret)
+{
+    (void)ret;
+    wf_wake_req = 1;
+}
+#endif
+
 /* ---------------- 基础绘制 ---------------- */
 
 /* 面板通路：大端 RGB565 + JD9853 0x21 Display Inversion ON。
@@ -626,6 +646,17 @@ static void wf_draw_doubao(void)
     int cx = WF_W / 2;
 
     /* 进入豆包页即启动 realtime agent（联网后才会真正连云端） */
+#if CONFIG_STORY_WAKE_WORD_ENABLE
+    /* 先起 KWS，模型堆先分配，避免和 TLS 抢内存 */
+    if (!wf_kws_started) {
+        int r;
+
+        wf_kws_started = 1;
+        r = aisp_open(16000);
+        wf_kws_ok = (r >= 0);
+        printf("WIFI_CFG: kws open %d\n", r);
+    }
+#endif
 #if STORY_VOICE_ENABLE
     story_voice_init();
 #endif
@@ -682,8 +713,16 @@ static void wf_draw_doubao(void)
         } else if (st == STORY_VOICE_STATE_ERROR) {
             sc = C_ERR;
         }
-        wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 150,
-                       story_voice_state_str(), sc);
+#if CONFIG_STORY_WAKE_WORD_ENABLE
+        if (st == STORY_VOICE_STATE_READY && wf_kws_ok) {
+            wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 150,
+                           "说小杰小杰或按住说话", sc);
+        } else
+#endif
+        {
+            wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 150,
+                           story_voice_state_str(), sc);
+        }
         wf_rt_state_shown = st;
     }
 #endif
@@ -773,6 +812,14 @@ static void wf_enter_scan(void)
 {
     int dots = 0;
     int i;
+
+#if CONFIG_STORY_WAKE_WORD_ENABLE
+    if (wf_kws_ok) {
+        aisp_suspend();
+    }
+    wf_wake_session = 0;
+    wf_wake_resume_pending = 0;
+#endif
 
     wf_page = WF_PAGE_SCAN;
     wf_status[0] = 0;
@@ -1241,8 +1288,25 @@ static void wf_touch_poll(void)
             int on_btn = (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H &&
                           x >= WF_W / 2 - WF_DB_BTN_W / 2 &&
                           x < WF_W / 2 + WF_DB_BTN_W / 2);
-            if (!on_btn && story_voice_start_talk() == 0) {
-                wf_talk_press = 1;
+            if (!on_btn) {
+#if CONFIG_STORY_WAKE_WORD_ENABLE
+                if (wf_kws_ok) {
+                    aisp_suspend();
+                }
+#endif
+                if (story_voice_start_talk() == 0) {
+                    wf_talk_press = 1;
+#if CONFIG_STORY_WAKE_WORD_ENABLE
+                    wf_wake_session = 1;
+                    wf_wake_resume_pending = 0;
+#endif
+                } else {
+#if CONFIG_STORY_WAKE_WORD_ENABLE
+                    if (wf_kws_ok && !wf_wake_session) {
+                        aisp_resume();
+                    }
+#endif
+                }
             }
         }
 #endif
@@ -1407,6 +1471,61 @@ static void wf_fixed_connect(void)
 }
 #endif
 
+#if CONFIG_STORY_WAKE_WORD_ENABLE
+static void wf_wake_poll(void)
+{
+    int st;
+
+    if (wf_page != WF_PAGE_DOUBAO) {
+        return;
+    }
+
+    if (wf_wake_req) {
+        wf_wake_req = 0;
+        if (wf_wake_session) {
+            return;     /* 已经在会话里，忽略残留唤醒请求 */
+        }
+        if (story_voice_get_state() == STORY_VOICE_STATE_READY &&
+            story_voice_start_talk() == 0) {
+            wf_wake_session = 1;
+            wf_wake_resume_pending = 0;
+            printf("WIFI_CFG: wake word -> listen\n");
+        } else {
+            aisp_resume();
+        }
+    }
+
+    if (!wf_wake_session) {
+        /* 空闲时保持 KWS 运行（aisp_resume 幂等） */
+        if (wf_kws_ok &&
+            story_voice_get_state() == STORY_VOICE_STATE_READY &&
+            !story_voice_is_playing()) {
+            aisp_resume();
+        }
+        return;
+    }
+
+    st = story_voice_get_state();
+    if ((st == STORY_VOICE_STATE_READY && !story_voice_is_playing()) ||
+        st == STORY_VOICE_STATE_ERROR || st == STORY_VOICE_STATE_IDLE) {
+        u32 now = timer_get_ms();
+        u32 wait_ms = (st == STORY_VOICE_STATE_READY) ? 500 : 2000;
+
+        if (!wf_wake_resume_pending) {
+            wf_wake_resume_pending = 1;
+            wf_wake_resume_ms = now;
+        } else if (now - wf_wake_resume_ms > wait_ms) {
+            wf_wake_session = 0;
+            wf_wake_resume_pending = 0;
+            aisp_resume();
+            printf("WIFI_CFG: wake kws resume\n");
+        }
+    } else {
+        wf_wake_resume_pending = 0;
+    }
+}
+#endif
+
 static void wf_task(void *p)
 {
 #if CONFIG_STORY_UI_BOOT_CAROUSEL
@@ -1457,6 +1576,9 @@ static void wf_task(void *p)
 
     while (1) {
         wf_touch_poll();
+#if CONFIG_STORY_WAKE_WORD_ENABLE
+        wf_wake_poll();
+#endif
 
         if (wf_page == WF_PAGE_CONN) {
             wf_conn_poll();

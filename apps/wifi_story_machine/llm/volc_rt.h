@@ -24,6 +24,7 @@ int volc_rt_init(void);
 int volc_rt_start_talk(void);
 int volc_rt_stop_talk(void);
 int volc_rt_get_state(void);
+int volc_rt_is_playing(void);
 const char *volc_rt_state_str(void);
 
 #endif /* __VOLC_RT_H__ */

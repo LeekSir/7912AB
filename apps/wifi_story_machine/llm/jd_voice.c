@@ -257,6 +257,15 @@ static u32 jd_mic_bytes;
 static u32 jd_mic_cb_cnt;
 static u32 jd_mic_peak;
 
+/* 静音自动收麦：说话后 1s 静音上传；唤醒后 5s 没说话结束；单次最长 10s */
+#define JD_VAD_PEAK                 800
+#define JD_VAD_SILENCE_MS           1000
+#define JD_VAD_NO_SPEECH_MS         5000
+#define JD_VAD_MAX_MS               10000
+static u32 jd_talk_start_ms;
+static u32 jd_last_voice_ms;
+static u8 jd_voice_seen;
+
 static int jd_mic_fwrite(void *file, void *data, u32 len)
 {
     cbuffer_t *cbuf = (cbuffer_t *)file;
@@ -274,6 +283,21 @@ static int jd_mic_fwrite(void *file, void *data, u32 len)
     }
     if (peak > jd_mic_peak) {
         jd_mic_peak = peak;
+    }
+    if (peak > JD_VAD_PEAK) {
+        jd_voice_seen = 1;
+        jd_last_voice_ms = timer_get_ms();
+    }
+    if (jd_state == JD_VOICE_STATE_LISTEN) {
+        u32 now = timer_get_ms();
+
+        if (jd_voice_seen && now - jd_last_voice_ms > JD_VAD_SILENCE_MS) {
+            jd_talk_req = -1;
+        } else if (!jd_voice_seen && now - jd_talk_start_ms > JD_VAD_NO_SPEECH_MS) {
+            jd_talk_req = -1;
+        } else if (now - jd_talk_start_ms > JD_VAD_MAX_MS) {
+            jd_talk_req = -1;
+        }
     }
 
     jd_mic_cb_cnt++;
@@ -1057,6 +1081,9 @@ static void jd_run_loop(void)
                     jd_mic_cb_cnt = 0;
                     jd_mic_bytes = 0;
                     jd_mic_peak = 0;
+                    jd_talk_start_ms = timer_get_ms();
+                    jd_last_voice_ms = jd_talk_start_ms;
+                    jd_voice_seen = 0;
                     jd_rx_audio_pkts = 0;
                     jd_resp_started = 0;
                     jd_state = JD_VOICE_STATE_LISTEN;
@@ -1220,6 +1247,11 @@ int jd_voice_stop_talk(void)
        也能把排队中的开始请求覆盖掉，不会出现"按下后一直收音" */
     jd_talk_req = -1;
     return 0;
+}
+
+int jd_voice_is_playing(void)
+{
+    return (jd_pcm && cbuf_get_data_size(&jd_pcm->cbuf) > 0);
 }
 
 int jd_voice_get_state(void)

@@ -28,6 +28,7 @@ enum {
 #define story_voice_start_talk  jd_voice_start_talk
 #define story_voice_stop_talk   jd_voice_stop_talk
 #define story_voice_get_state   jd_voice_get_state
+#define story_voice_is_playing  jd_voice_is_playing
 #define story_voice_state_str   jd_voice_state_str
 #define STORY_VOICE_NAME        "京东"
 #else
@@ -36,6 +37,7 @@ enum {
 #define story_voice_start_talk  volc_rt_start_talk
 #define story_voice_stop_talk   volc_rt_stop_talk
 #define story_voice_get_state   volc_rt_get_state
+#define story_voice_is_playing  volc_rt_is_playing
 #define story_voice_state_str   volc_rt_state_str
 #define STORY_VOICE_NAME        "豆包"
 #endif

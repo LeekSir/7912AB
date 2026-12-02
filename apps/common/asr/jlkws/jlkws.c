@@ -11,6 +11,11 @@
 #if (defined CONFIG_ASR_ALGORITHM) && (CONFIG_ASR_ALGORITHM == JLKWS_ALGORITHM)
 const int CONFIG_KWS_RAM_USE_ENABLE = 1;
 
+int aisp_open(u16 sample_rate);
+void aisp_suspend(void);
+void aisp_resume(void);
+extern void app_wake_word_detected(int ret) __attribute__((weak));
+
 extern void aisp_resume(void);
 
 #define ONCE_SR_POINTS	160//256
@@ -197,19 +202,24 @@ static void aisp_task(void *priv)
     int online = 0;
 
     jl_far_kws_model_get_heap_size(model, &model_size, &private_heap_size, &share_heap_size);
+    printf("[KWS] model=%d size=%d private=%d share=%d\n",
+           model, model_size, private_heap_size, share_heap_size);
 
     private_heap = zalloc(private_heap_size);
     if (!private_heap) {
+        printf("[KWS] private heap alloc fail\n");
         goto __exit;
     }
 
     share_heap	 = zalloc(share_heap_size);
     if (!share_heap) {
+        printf("[KWS] share heap alloc fail\n");
         goto __exit;
     }
 
     kws = jl_far_kws_model_init(model, private_heap, private_heap_size, share_heap, share_heap_size, model_size, confidence, online);
     if (!kws) {
+        printf("[KWS] model init fail\n");
         goto __exit;
     }
 
@@ -263,6 +273,32 @@ static void aisp_task(void *priv)
 
         time = timer_get_ms();
         ret = jl_far_kws_model_process(kws, model, (u8 *)near_data_buf, sizeof(near_data_buf));
+
+        /* 0/1 是唤醒词（小杰小杰 / 小杰同学）。用峰值过滤静音，
+           避免模型把"未检测到"返回 0 时误触发。 */
+        if (ret >= 0 && ret <= 2) {
+            int peak = 0;
+
+            for (int i = 0; i < ONCE_SR_POINTS; i++) {
+                int v = near_data_buf[i];
+                if (v < 0) {
+                    v = -v;
+                }
+                if (v > peak) {
+                    peak = v;
+                }
+            }
+            if (peak > 600) {
+                printf("[KWS] wake word ret=%d peak=%d\n", ret, peak);
+                aisp_suspend();
+                if (app_wake_word_detected) {
+                    app_wake_word_detected(ret);
+                }
+                jl_far_kws_model_reset(kws);
+                continue;
+            }
+        }
+
         if (ret > 1) {
             printf("++++++++++++++++++ %d ++++++++++++++++++\n", ret);
 #if AEC_DATA_TO_SD
