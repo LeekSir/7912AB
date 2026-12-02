@@ -550,7 +550,9 @@ static void no_Te_sned_post(u8 id)
 static void te_send_task(void)
 {
     u8 *out_buf_addr;
+#ifndef CONFIG_STORY_LCD_BL_DELAY
     static u8 time = 0;
+#endif
     while (1) {
         os_sem_pend(&__this.te_ready_sem, 0);
         switch (__this.data_mode) {
@@ -574,6 +576,7 @@ static void te_send_task(void)
         case UI_QR:
             break;
         }
+#ifndef CONFIG_STORY_LCD_BL_DELAY
         if (time == 2) { //显示第二帧才开背光
             lcd_bl_pinstate(__this.lcd_bk_on);
         } else {
@@ -581,6 +584,7 @@ static void te_send_task(void)
                 time++;
             }
         }
+#endif
 #if (USE_LCD_TE == 0)
         Calculation_frame_no_te();
 #else
@@ -782,7 +786,12 @@ void picture_compose_task_init(void)
         printf("port_wakeup_reg fail.\n");
     }
 #else
+#ifdef CONFIG_STORY_LCD_BL_DELAY
+    /* 背光延迟到第一帧 UI 推屏后再由上层打开，避免开机黑屏期先亮背光 */
+    lcd_bl_pinstate(!__this.lcd_bk_on);
+#else
     lcd_bl_pinstate(__this.lcd_bk_on);
+#endif
 #endif
     os_sem_create(&__this.te_ready_sem, 0);
     for (u8 i = 0; i < 2; i++) {

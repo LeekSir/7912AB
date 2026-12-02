@@ -40,6 +40,16 @@
 #define CONFIG_STORY_UI_WIFI_CFG                1
 #endif
 
+/* 1 = 开机先轮播官方故事机 UI 图片（蓝牙/SD/豆包），每张 2s，再进配网 */
+#ifndef CONFIG_STORY_UI_BOOT_CAROUSEL
+#define CONFIG_STORY_UI_BOOT_CAROUSEL           1
+#endif
+
+/* 1 = 背光延迟到第一张 UI 图片推屏后再打开（避免开机黑屏期亮背光） */
+#ifndef CONFIG_STORY_LCD_BL_DELAY
+#define CONFIG_STORY_LCD_BL_DELAY               1
+#endif
+
 /* 1 = 开机自动启动 WiFi（正常产品流程） */
 #ifndef CONFIG_STORY_WIFI_AUTOSTART
 #define CONFIG_STORY_WIFI_AUTOSTART             1

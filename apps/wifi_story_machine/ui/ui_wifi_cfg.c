@@ -1052,6 +1052,13 @@ static void wf_fixed_connect(void)
 
 static void wf_task(void *p)
 {
+#if CONFIG_STORY_UI_BOOT_CAROUSEL
+    /* 开机先轮播官方故事机 UI 三页图片（每张 2s），第一张推屏后开背光，
+       之后再进入 WiFi 配网/自动连接流程。WiFi 在后台并行启动。 */
+    extern void ui_demo_boot_carousel(void);
+    ui_demo_boot_carousel();
+#endif
+
     wf_fb = malloc(WF_FB_BYTES);
     wf_lcd = malloc(WF_LCD_BYTES);
     if (!wf_fb || !wf_lcd) {

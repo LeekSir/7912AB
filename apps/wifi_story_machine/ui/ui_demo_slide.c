@@ -10,6 +10,7 @@
 #include "lcd_drive.h"
 #include "lcd_data_driver.h"
 #include "ui_demo_assets.h"
+#include "ui_boot_assets.h"
 
 #if defined(CONFIG_BOARD_7912AB) && TCFG_LCD_JD9853_ENABLE
 
@@ -385,6 +386,44 @@ static void demo_task(void *p)
 
         os_time_dly(2);
     }
+}
+
+/* 开机轮播：ui_project/4.ui_demo_wifi_story 项目原图
+ *   古装 (config/图片/back.png) -> 山景 (2021-06-21 01.png) -> 沙滩 (4fbbf05c...png)
+ * 每张 2s；只申请 fb + lcd 两块 buffer，第一张图推屏后再开背光。 */
+void ui_demo_boot_carousel(void)
+{
+    dp_fb = malloc(DP_FB_SIZE);
+    dp_lcd = malloc(DP_LCD_SIZE);
+    if (!dp_fb || !dp_lcd) {
+        printf("UI_BOOT: malloc fail\n");
+        free(dp_fb);
+        free(dp_lcd);
+        dp_fb = dp_lcd = NULL;
+        lcd_bl_pinstate(1);     /* 兜底：别让屏幕一直黑 */
+        return;
+    }
+
+    for (int i = 0; i < UI_BOOT_IMG_NUM; i++) {
+        memcpy(dp_fb, ui_boot_imgs[i], DP_FB_SIZE);
+        dp_flush();
+
+        if (i == 0) {
+            /* 等第一帧真正推上屏再开背光（全屏 SPI 一帧约 57ms，留 200ms 余量） */
+            os_time_dly(20);
+            lcd_bl_pinstate(1);
+            printf("UI_BOOT: image %d, backlight on\n", i);
+            os_time_dly(180);
+        } else {
+            printf("UI_BOOT: image %d\n", i);
+            os_time_dly(200);
+        }
+    }
+
+    free(dp_fb);
+    free(dp_lcd);
+    dp_fb = dp_lcd = NULL;
+    printf("UI_BOOT: carousel done\n");
 }
 
 void ui_demo_slide_start(void)
