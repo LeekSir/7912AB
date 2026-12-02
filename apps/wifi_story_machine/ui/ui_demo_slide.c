@@ -391,8 +391,13 @@ static void demo_task(void *p)
 /* 开机轮播：ui_project/4.ui_demo_wifi_story 项目原图
  *   古装 (config/图片/back.png) -> 山景 (2021-06-21 01.png) -> 沙滩 (4fbbf05c...png)
  * 每张 2s；只申请 fb + lcd 两块 buffer，第一张图推屏后再开背光。 */
-void ui_demo_boot_carousel(void)
+/* 开机/空闲图片轮播：ui_project/4.ui_demo_wifi_story 原图
+ *   古装 -> 山景 -> 沙滩，每张 2s 循环，直到触摸屏被按下并松开。
+ * 返回 1 表示触摸退出轮播，0 表示图片分配失败。 */
+int ui_demo_boot_carousel(void)
 {
+    int last_down = 0;
+
     dp_fb = malloc(DP_FB_SIZE);
     dp_lcd = malloc(DP_LCD_SIZE);
     if (!dp_fb || !dp_lcd) {
@@ -401,29 +406,42 @@ void ui_demo_boot_carousel(void)
         free(dp_lcd);
         dp_fb = dp_lcd = NULL;
         lcd_bl_pinstate(1);     /* 兜底：别让屏幕一直黑 */
-        return;
+        return 0;
     }
 
-    for (int i = 0; i < UI_BOOT_IMG_NUM; i++) {
-        memcpy(dp_fb, ui_boot_imgs[i], DP_FB_SIZE);
-        dp_flush();
+    while (1) {
+        for (int i = 0; i < UI_BOOT_IMG_NUM; i++) {
+            memcpy(dp_fb, ui_boot_imgs[i], DP_FB_SIZE);
+            dp_flush();
 
-        if (i == 0) {
-            /* 等第一帧真正推上屏再开背光（全屏 SPI 一帧约 57ms，留 200ms 余量） */
-            os_time_dly(20);
-            lcd_bl_pinstate(1);
-            printf("UI_BOOT: image %d, backlight on\n", i);
-            os_time_dly(180);
-        } else {
-            printf("UI_BOOT: image %d\n", i);
-            os_time_dly(200);
+            if (i == 0) {
+                /* 第一帧推上屏后再开背光 */
+                os_time_dly(20);
+                lcd_bl_pinstate(1);
+                printf("UI_BOOT: image %d, backlight on\n", i);
+            } else {
+                printf("UI_BOOT: image %d\n", i);
+            }
+
+            /* 每张显示约 2s；期间轮询触摸，松开后返回 */
+            for (int t = 0; t < 100; t++) {
+                int rx = 0, ry = 0, down = 0;
+
+                if (spt5113c_get_touch(&rx, &ry, &down)) {
+                    if (down) {
+                        last_down = 1;
+                    } else if (last_down) {
+                        free(dp_fb);
+                        free(dp_lcd);
+                        dp_fb = dp_lcd = NULL;
+                        printf("UI_BOOT: touch, exit carousel\n");
+                        return 1;
+                    }
+                }
+                os_time_dly(2);     /* 20ms x 100 = 2s */
+            }
         }
     }
-
-    free(dp_fb);
-    free(dp_lcd);
-    dp_fb = dp_lcd = NULL;
-    printf("UI_BOOT: carousel done\n");
 }
 
 void ui_demo_slide_start(void)

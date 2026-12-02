@@ -58,7 +58,7 @@
 /* 豆包页 */
 #define WF_DB_BTN_Y             204
 #define WF_DB_BTN_H             28
-#define WF_DB_BTN_W             140
+#define WF_DB_BTN_W             112
 
 /* 颜色（逻辑 RGB565，直接以大端写入 framebuffer） */
 #define C_BG                    0x18E3
@@ -145,6 +145,7 @@ enum {
     WF_BTN_CONNECT,
     WF_BTN_CLEAR,
     WF_BTN_RECONFIG,
+    WF_BTN_BACK_CAROUSEL,
 };
 static int wf_press_key = -1;   /* 密码页按下的键下标 */
 static int wf_press_row = -1;   /* 列表页按下的 WiFi 索引 */
@@ -168,6 +169,7 @@ static u32 wf_last_draw;
 static int wf_conn_done;
 static u32 wf_conn_succ_ms;
 static int wf_reconfig;         /* 用户主动重新配网，不要被后台连接拉回豆包页 */
+static int wf_back_carousel;    /* 豆包页点“返回”后回到图片轮播 */
 
 extern int spt5113c_get_touch(int *x, int *y, int *down);
 extern void wifi_sta_connect(char *ssid, char *pwd, char save);
@@ -732,8 +734,10 @@ static void wf_draw_doubao(void)
              wf_sel.ssid[0] ? wf_sel.ssid : "WiFi");
     wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 176, buf, C_TEXT_DIM);
 
-    /* 重新配网 */
-    wf_button(cx - WF_DB_BTN_W / 2, WF_DB_BTN_Y,
+    /* 返回图片轮播 / 重新配网 */
+    wf_button(WF_SAFE_X, WF_DB_BTN_Y, WF_DB_BTN_W, WF_DB_BTN_H, "返回",
+              wf_press_btn == WF_BTN_BACK_CAROUSEL ? C_ROW_SEL : C_ROW, C_TEXT);
+    wf_button(WF_W - WF_SAFE_X - WF_DB_BTN_W, WF_DB_BTN_Y,
               WF_DB_BTN_W, WF_DB_BTN_H, "重新配网",
               wf_press_btn == WF_BTN_RECONFIG ? C_ROW_SEL : C_ROW, C_TEXT);
 
@@ -1129,12 +1133,16 @@ static void wf_on_tap(int x, int y)
         break;
 
     case WF_PAGE_DOUBAO:
-        if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H &&
-            x >= WF_W / 2 - WF_DB_BTN_W / 2 &&
-            x < WF_W / 2 + WF_DB_BTN_W / 2) {
-            wf_reconfig = 1;
-            wf_list_top = 0;
-            wf_enter_scan();
+        if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H) {
+            if (x >= WF_SAFE_X && x < WF_SAFE_X + WF_DB_BTN_W) {
+                wf_back_carousel = 1;
+                printf("WIFI_CFG: exit voice page to carousel\n");
+            } else if (x >= WF_W - WF_SAFE_X - WF_DB_BTN_W &&
+                       x < WF_W - WF_SAFE_X) {
+                wf_reconfig = 1;
+                wf_list_top = 0;
+                wf_enter_scan();
+            }
         }
         break;
 
@@ -1205,11 +1213,15 @@ static void wf_press_begin(int x, int y)
         break;
 
     case WF_PAGE_DOUBAO:
-        if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H &&
-            x >= WF_W / 2 - WF_DB_BTN_W / 2 &&
-            x < WF_W / 2 + WF_DB_BTN_W / 2) {
-            wf_press_btn = WF_BTN_RECONFIG;
-            wf_draw_doubao();
+        if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H) {
+            if (x >= WF_SAFE_X && x < WF_SAFE_X + WF_DB_BTN_W) {
+                wf_press_btn = WF_BTN_BACK_CAROUSEL;
+                wf_draw_doubao();
+            } else if (x >= WF_W - WF_SAFE_X - WF_DB_BTN_W &&
+                       x < WF_W - WF_SAFE_X) {
+                wf_press_btn = WF_BTN_RECONFIG;
+                wf_draw_doubao();
+            }
         }
         break;
 
@@ -1286,8 +1298,9 @@ static void wf_touch_poll(void)
 #if STORY_VOICE_ENABLE
         if (wf_page == WF_PAGE_DOUBAO) {
             int on_btn = (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H &&
-                          x >= WF_W / 2 - WF_DB_BTN_W / 2 &&
-                          x < WF_W / 2 + WF_DB_BTN_W / 2);
+                          ((x >= WF_SAFE_X && x < WF_SAFE_X + WF_DB_BTN_W) ||
+                           (x >= WF_W - WF_SAFE_X - WF_DB_BTN_W &&
+                            x < WF_W - WF_SAFE_X)));
             if (!on_btn) {
 #if CONFIG_STORY_WAKE_WORD_ENABLE
                 if (wf_kws_ok) {
@@ -1526,85 +1539,111 @@ static void wf_wake_poll(void)
 }
 #endif
 
+static int wf_has_stored_wifi(void)
+{
+    struct wifi_stored_sta_info stored[NETWORK_SSID_INFO_CNT];
+
+    return wifi_get_stored_sta_info(stored) > 0;
+}
+
 static void wf_task(void *p)
 {
-#if CONFIG_STORY_UI_BOOT_CAROUSEL
-    /* 开机先轮播官方故事机 UI 三页图片（每张 2s），第一张推屏后开背光，
-       之后再进入 WiFi 配网/自动连接流程。WiFi 在后台并行启动。 */
-    extern void ui_demo_boot_carousel(void);
-    ui_demo_boot_carousel();
-#endif
-
-    wf_fb = malloc(WF_FB_BYTES);
-    wf_lcd = malloc(WF_LCD_BYTES);
-    if (!wf_fb || !wf_lcd) {
-        printf("WIFI_CFG: malloc fail\n");
-        free(wf_fb);
-        free(wf_lcd);
-        wf_fb = wf_lcd = NULL;
-        return;
-    }
-    wf_clip_set(0, 0, WF_W, WF_H);
-
-    wf_font = font_open(NULL, Chinese_Simplified);
-    if (wf_font) {
-        wf_font->flags = FONT_SHOW_PIXEL;
-        wf_font->putchar = wf_font_putchar;
-        wf_font->text_height = WF_FONT_H;
-        printf("WIFI_CFG: font ok, %dx%d\n", wf_text_width("WiFi"), WF_FONT_H);
-    } else {
-        printf("WIFI_CFG: font open fail\n");
-    }
-
-    wf_keys_build();
-
-    /* WiFi 已由 late_initcall 启动：等初始化完成后进入配网/自动连接流程 */
-    wf_page = WF_PAGE_SCAN;
-    wf_draw_scan(0);
-    for (int i = 0; i < 300 && !wifi_bringup_is_on_done(); i++) {
-        if ((i % 5) == 4) {
-            wf_draw_scan(i / 5);
-        }
-        os_time_dly(10);
-    }
-
-#ifdef CONFIG_STORY_WIFI_FIXED_SSID
-    wf_fixed_connect();
-#else
-    wf_boot();
-#endif
+    int ui_inited = 0;
 
     while (1) {
-        wf_touch_poll();
-#if CONFIG_STORY_WAKE_WORD_ENABLE
-        wf_wake_poll();
+#if CONFIG_STORY_UI_BOOT_CAROUSEL
+        /* 图片轮播：三张 2s 循环，触摸松开后按配网状态进入对应页面 */
+        extern int ui_demo_boot_carousel(void);
+        ui_demo_boot_carousel();
 #endif
 
-        if (wf_page == WF_PAGE_CONN) {
-            wf_conn_poll();
-        } else if (!wf_reconfig && (wf_page == WF_PAGE_LIST || wf_page == WF_PAGE_PASS)) {
-            /* 后台自动连接晚于 UI 超时的情况：网络真正就绪后直接进豆包页 */
-            if (wf_net_ready()) {
-                struct wifi_mode_info mi = {0};
+        if (!ui_inited) {
+            wf_fb = malloc(WF_FB_BYTES);
+            wf_lcd = malloc(WF_LCD_BYTES);
+            if (!wf_fb || !wf_lcd) {
+                printf("WIFI_CFG: malloc fail\n");
+                free(wf_fb);
+                free(wf_lcd);
+                wf_fb = wf_lcd = NULL;
+                return;
+            }
+            wf_clip_set(0, 0, WF_W, WF_H);
 
-                mi.mode = STA_MODE;
-                wifi_get_mode_cur_info(&mi);
-                if (mi.ssid && mi.ssid[0]) {
-                    strncpy(wf_sel.ssid, mi.ssid, sizeof(wf_sel.ssid) - 1);
+            wf_font = font_open(NULL, Chinese_Simplified);
+            if (wf_font) {
+                wf_font->flags = FONT_SHOW_PIXEL;
+                wf_font->putchar = wf_font_putchar;
+                wf_font->text_height = WF_FONT_H;
+                printf("WIFI_CFG: font ok, %dx%d\n",
+                       wf_text_width("WiFi"), WF_FONT_H);
+            } else {
+                printf("WIFI_CFG: font open fail\n");
+            }
+            wf_keys_build();
+            ui_inited = 1;
+        }
+
+        /* 等 WiFi 初始化完成（最多 3s），再判断有没有配过网 */
+        for (int i = 0; i < 300 && !wifi_bringup_is_on_done(); i++) {
+            os_time_dly(10);
+        }
+
+        if (wf_has_stored_wifi()) {
+            printf("WIFI_CFG: provisioned, enter voice page\n");
+            wf_page = WF_PAGE_DOUBAO;
+            wf_draw_doubao();
+        } else {
+            printf("WIFI_CFG: not provisioned, enter scan\n");
+            wf_enter_scan();
+        }
+
+        wf_back_carousel = 0;
+        while (!wf_back_carousel) {
+            wf_touch_poll();
+#if CONFIG_STORY_WAKE_WORD_ENABLE
+            wf_wake_poll();
+#endif
+
+            if (wf_page == WF_PAGE_CONN) {
+                wf_conn_poll();
+            } else if (!wf_reconfig &&
+                       (wf_page == WF_PAGE_LIST || wf_page == WF_PAGE_PASS)) {
+                /* 后台自动连接晚于 UI 超时的情况：网络真正就绪后直接进豆包页 */
+                if (wf_net_ready()) {
+                    struct wifi_mode_info mi = {0};
+
+                    mi.mode = STA_MODE;
+                    wifi_get_mode_cur_info(&mi);
+                    if (mi.ssid && mi.ssid[0]) {
+                        strncpy(wf_sel.ssid, mi.ssid, sizeof(wf_sel.ssid) - 1);
+                    }
+                    printf("WIFI_CFG: background connected [%s]\n", wf_sel.ssid);
+                    wf_page = WF_PAGE_DOUBAO;
+                    wf_draw_doubao();
                 }
-                printf("WIFI_CFG: background connected [%s]\n", wf_sel.ssid);
-                wf_page = WF_PAGE_DOUBAO;
+            }
+#if STORY_VOICE_ENABLE
+            /* 豆包页状态变化时重绘（连接中/聆听/思考/回答） */
+            if (wf_page == WF_PAGE_DOUBAO &&
+                story_voice_get_state() != wf_rt_state_shown) {
                 wf_draw_doubao();
             }
-        }
-#if STORY_VOICE_ENABLE
-        /* 豆包页状态变化时重绘（连接中/聆听/思考/回答） */
-        if (wf_page == WF_PAGE_DOUBAO &&
-            story_voice_get_state() != wf_rt_state_shown) {
-            wf_draw_doubao();
-        }
 #endif
-        os_time_dly(2);     /* 20ms */
+            os_time_dly(2);     /* 20ms */
+        }
+
+        /* 豆包页点“返回”：结束本轮收音/暂停唤醒，回到图片轮播 */
+        printf("WIFI_CFG: back to carousel\n");
+        story_voice_stop_talk();
+#if CONFIG_STORY_WAKE_WORD_ENABLE
+        if (wf_kws_ok) {
+            aisp_suspend();
+        }
+        wf_wake_req = 0;
+        wf_wake_session = 0;
+        wf_wake_resume_pending = 0;
+#endif
+        os_time_dly(2);
     }
 }
 

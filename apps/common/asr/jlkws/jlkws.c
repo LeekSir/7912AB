@@ -399,6 +399,7 @@ __exit:
 #endif
 }
 
+#if defined(CONFIG_SXY_QYAI_ENABLE)
 static void enc_server_event_handler(void *priv, int argc, int *argv)
 {
     switch (argv[0]) {
@@ -417,6 +418,7 @@ static void enc_server_event_handler(void *priv, int argc, int *argv)
         break;
     }
 }
+#endif
 
 static int aisp_vfs_fwrite(void *file, void *data, u32 len)
 {
@@ -447,7 +449,9 @@ int aisp_open(u16 sample_rate)
 {
     __this->exit_flag = 0;
     __this->mic_enc = server_open("audio_server", "enc");
+#if defined(CONFIG_SXY_QYAI_ENABLE)
     server_register_event_handler(__this->mic_enc, NULL, enc_server_event_handler);
+#endif
     cbuf_init(&__this->mic_cbuf, __this->mic_buf, sizeof(__this->mic_buf));
     os_sem_create(&__this->sem, 0);
     __this->sample_rate = sample_rate;
