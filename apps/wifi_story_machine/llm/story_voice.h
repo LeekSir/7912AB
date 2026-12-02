@@ -33,7 +33,7 @@ enum {
 #include "jd_voice.h"
 #define story_voice_init        jd_voice_init
 #define story_voice_start_talk  jd_voice_start_talk
-#define story_voice_start_talk_beep jd_voice_start_talk
+#define story_voice_start_talk_beep jd_voice_start_talk_beep
 #define story_voice_stop_talk   jd_voice_stop_talk
 #define story_voice_get_state   jd_voice_get_state
 #define story_voice_is_playing  jd_voice_is_playing
@@ -43,7 +43,7 @@ enum {
 #include "volc_rt.h"
 #define story_voice_init        volc_rt_init
 #define story_voice_start_talk  volc_rt_start_talk
-#define story_voice_start_talk_beep volc_rt_start_talk
+#define story_voice_start_talk_beep volc_rt_start_talk_beep
 #define story_voice_stop_talk   volc_rt_stop_talk
 #define story_voice_get_state   volc_rt_get_state
 #define story_voice_is_playing  volc_rt_is_playing

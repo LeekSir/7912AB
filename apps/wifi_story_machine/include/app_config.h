@@ -295,9 +295,9 @@
  * 京东：CONFIG_STORY_JD_VOICE_ENABLE
  * 千问：CONFIG_STORY_QWEN_RT_ENABLE
  * 同时打开 / 都不打开都会编译报错；未选中的实现不参与编译。 */
-// #define CONFIG_STORY_VOLC_RT_ENABLE          1   /* 豆包/火山 realtime */
+#define CONFIG_STORY_VOLC_RT_ENABLE          1   /* 豆包/火山 realtime */
 // #define CONFIG_STORY_JD_VOICE_ENABLE            1   /* 京东 JoyInside */
-#define CONFIG_STORY_QWEN_RT_ENABLE             1   /* 千问 Qwen Omni Realtime */
+// #define CONFIG_STORY_QWEN_RT_ENABLE             1   /* 千问 Qwen Omni Realtime */
 
 #ifndef CONFIG_STORY_VOLC_RT_ENABLE
 #define CONFIG_STORY_VOLC_RT_ENABLE             0

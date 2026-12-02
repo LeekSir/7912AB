@@ -15,6 +15,8 @@ enum {
 
 int jd_voice_init(void);
 int jd_voice_start_talk(void);
+/* 唤醒用：先播一声本地提示音，再开麦收音 */
+int jd_voice_start_talk_beep(void);
 int jd_voice_stop_talk(void);
 int jd_voice_get_state(void);
 int jd_voice_is_playing(void);

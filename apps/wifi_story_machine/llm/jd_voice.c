@@ -63,6 +63,7 @@ static volatile int jd_inited;
 static volatile int jd_talk_req;        /* 1=开始说话，-1=结束说话 */
 static volatile int jd_session_ok;
 static volatile int jd_resp_started;    /* 本轮已收到响应事件/二进制音频 */
+static volatile int jd_beeping;         /* 正在播唤醒提示音 */
 static int jd_rx_audio_pkts;
 static int jd_tx_frames;
 static int jd_tx_bytes;
@@ -249,6 +250,40 @@ static int jd_pcm_write(jd_pcm_t *h, const u8 *data, u32 size)
         os_sem_pend(&h->w_sem, 0);
     }
     return 0;
+}
+
+/* ---------------- 唤醒提示音 ----------------
+ * 唤醒后先播一声本地合成的“叮咚”，再开麦收音（播放器必须先关掉，
+ * 否则 MIC ADC 会采到全零）。不依赖任何音频资源文件。 */
+
+#define JD_BEEP_MS                  120
+static s16 jd_beep_buf[JD_SAMPLE_RATE / 1000 * JD_BEEP_MS];
+
+static void jd_beep_gen(void)
+{
+    int n = (int)(sizeof(jd_beep_buf) / sizeof(jd_beep_buf[0]));
+
+    /* 前 60ms 880Hz、后 60ms 1320Hz 的三角波，线性淡出 */
+    for (int i = 0; i < n; i++) {
+        int period = (i < n / 2) ? (JD_SAMPLE_RATE / 880) : (JD_SAMPLE_RATE / 1320);
+        int ph = i % period;
+        int tri = (ph < period / 2) ? ph * 2 : (period - ph) * 2;
+        int env = (n - i) * 64 / n;
+
+        jd_beep_buf[i] = (s16)((tri - period / 2) * 16000 / period * env / 64);
+    }
+}
+
+static void jd_play_beep(void)
+{
+    if (!jd_pcm) {
+        return;
+    }
+    jd_beep_gen();
+    jd_pcm_write(jd_pcm, (const u8 *)jd_beep_buf, sizeof(jd_beep_buf));
+    /* 解码器会先把 PCM 取进内部缓冲，cbuf 很快就空；
+       按提示音时长等够，确保完整播完再关播放器开麦 */
+    msleep(JD_BEEP_MS + 80);
 }
 
 /* ---------------- 麦克风采集 ---------------- */
@@ -1062,9 +1097,18 @@ static void jd_run_loop(void)
             return;
         }
 
-        if (jd_talk_req == 1) {
+        if (jd_talk_req == 1 || jd_talk_req == 2) {
+            int with_beep = (jd_talk_req == 2);
+
             jd_talk_req = 0;
             if (jd_state == JD_VOICE_STATE_READY) {
+                /* 唤醒路径先播提示音；播放器必须先于开麦关掉，
+                   所以等提示音播完（jd_play_beep 内部等待）再进收音流程 */
+                if (with_beep && jd_pcm) {
+                    jd_beeping = 1;
+                    jd_play_beep();
+                    jd_beeping = 0;
+                }
                 /* 收音期间先关 PCM 解码器，避免 MIC ADC 采到全零 */
                 if (jd_pcm) {
                     jd_pcm_t *old = jd_pcm;
@@ -1238,6 +1282,18 @@ int jd_voice_start_talk(void)
     return 0;
 }
 
+int jd_voice_start_talk_beep(void)
+{
+    if (!jd_inited || jd_state != JD_VOICE_STATE_READY) {
+        return -1;
+    }
+    if (jd_pcm && cbuf_get_data_size(&jd_pcm->cbuf) > 0) {
+        return -1;
+    }
+    jd_talk_req = 2;    /* 2 = 先播提示音再收音 */
+    return 0;
+}
+
 int jd_voice_stop_talk(void)
 {
     if (!jd_inited) {
@@ -1251,17 +1307,25 @@ int jd_voice_stop_talk(void)
 
 int jd_voice_is_playing(void)
 {
-    return (jd_pcm && cbuf_get_data_size(&jd_pcm->cbuf) > 0);
+    return jd_beeping || (jd_pcm && cbuf_get_data_size(&jd_pcm->cbuf) > 0);
 }
 
 int jd_voice_get_state(void)
 {
+    /* response.done 到达时播放缓存里可能还有没播完的音频。
+       对外保持 SPEAKING 直到播完，避免 UI 提前回 READY、
+       最后一次重绘和音频播放抢总线导致状态停在“思考中” */
+    if (jd_beeping ||
+        (jd_state == JD_VOICE_STATE_READY && jd_pcm &&
+         cbuf_get_data_size(&jd_pcm->cbuf) > 0)) {
+        return JD_VOICE_STATE_SPEAKING;
+    }
     return jd_state;
 }
 
 const char *jd_voice_state_str(void)
 {
-    switch (jd_state) {
+    switch (jd_voice_get_state()) {
     case JD_VOICE_STATE_CONNECTING:
         return "连接中...";
     case JD_VOICE_STATE_READY:
