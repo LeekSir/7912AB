@@ -21,6 +21,9 @@
 #include "font/language_list.h"
 #include "wifi/wifi_connect.h"
 #include "syscfg/syscfg_id.h"
+#ifdef CONFIG_ASSIGN_MACADDR_ENABLE
+#include "net/assign_macaddr.h"
+#endif
 #include "../llm/volc_rt.h"
 
 #if defined(CONFIG_BOARD_7912AB) && TCFG_LCD_JD9853_ENABLE && CONFIG_STORY_UI_WIFI_CFG
@@ -709,12 +712,44 @@ static void wf_start_connect(void)
     wf_last_draw = timer_get_ms();
 }
 
+/* 网络是否真正就绪：
+ * 首次开机 DHCP 成功后，杰理服务器分配 MAC 完成会重启 STA（wifi_return_sta_mode），
+ * 必须等 is_server_assign_macaddr_ok() 为真再进豆包页，否则 volc_rt 先连上云会被
+ * STA 重启踢掉，表现为“连上一次又断开重连”。
+ * 服务器不可达时不能无限等，20s 后放行。 */
+static bool wf_net_ready(void)
+{
+    u32 now = timer_get_ms();
+
+    if (wifi_get_sta_connect_state() != WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
+        return false;
+    }
+#ifdef CONFIG_ASSIGN_MACADDR_ENABLE
+    if (!is_server_assign_macaddr_ok()) {
+        static u32 wait_start;
+        static u8 wait_logged;
+
+        if (!wait_start) {
+            wait_start = now;
+        }
+        if (now - wait_start < 20000) {
+            return false;
+        }
+        if (!wait_logged) {
+            wait_logged = 1;
+            printf("WIFI_CFG: server assign macaddr timeout, continue\n");
+        }
+    }
+#endif
+    return true;
+}
+
 static void wf_conn_poll(void)
 {
     u32 now = timer_get_ms();
     enum wifi_sta_connect_state state = wifi_get_sta_connect_state();
 
-    if (state == WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
+    if (wf_net_ready()) {
         if (!wf_conn_done) {
             wf_conn_done = 1;
             wf_conn_succ_ms = now;
@@ -725,6 +760,15 @@ static void wf_conn_poll(void)
         if (now - wf_conn_succ_ms >= 1200) {
             wf_page = WF_PAGE_DOUBAO;
             wf_draw_doubao();
+        }
+        return;
+    }
+
+    if (state == WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
+        /* 已拿到 IP，正在等服务器分配 MAC，别走 25s 连接失败逻辑 */
+        if (now - wf_last_draw >= 400) {
+            wf_last_draw = now;
+            wf_draw_conn(((now / 400) % 3));
         }
         return;
     }
@@ -950,9 +994,9 @@ static void wf_boot(void)
         }
         printf("WIFI_CFG: stored ssid [%s], wait connect\n", wf_sel.ssid);
 
-        /* 等自动连接 + DHCP，最多 10s */
-        for (int i = 0; i < 100; i++) {
-            if (wifi_get_sta_connect_state() == WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
+        /* 等自动连接 + DHCP（首次开机还要等服务器分配 MAC 后重启 STA），最多 20s */
+        for (int i = 0; i < 200; i++) {
+            if (wf_net_ready()) {
                 mi.mode = STA_MODE;
                 mi.ssid = NULL;
                 wifi_get_mode_cur_info(&mi);
@@ -983,7 +1027,7 @@ static void wf_fixed_connect(void)
     wf_draw_boot("正在连接网络", 0);
 
     for (int i = 0; i < 300; i++) {
-        if (wifi_get_sta_connect_state() == WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
+        if (wf_net_ready()) {
             strncpy(wf_sel.ssid, CONFIG_STORY_WIFI_FIXED_SSID,
                     sizeof(wf_sel.ssid) - 1);
             printf("WIFI_CFG: fixed ssid [%s] connected\n", wf_sel.ssid);
@@ -1053,8 +1097,8 @@ static void wf_task(void *p)
         if (wf_page == WF_PAGE_CONN) {
             wf_conn_poll();
         } else if (!wf_reconfig && (wf_page == WF_PAGE_LIST || wf_page == WF_PAGE_PASS)) {
-            /* 后台自动连接晚于 UI 超时的情况：连上了就直接进豆包页 */
-            if (wifi_get_sta_connect_state() == WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
+            /* 后台自动连接晚于 UI 超时的情况：网络真正就绪后直接进豆包页 */
+            if (wf_net_ready()) {
                 struct wifi_mode_info mi = {0};
 
                 mi.mode = STA_MODE;

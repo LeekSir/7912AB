@@ -47,7 +47,6 @@
 #define VR_TX_BUF_SIZE              (VR_B64_BUF_SIZE + 128)
 #define VR_PCM_CACHE_SIZE           (VR_SAMPLE_RATE * 2)    /* 0.5s mono PCM16 */
 #define VR_DAC_VOLUME               70
-#define VR_KEEPALIVE_MS             20000
 #define VR_RESPONSE_TIMEOUT_MS      20000
 
 /* ---------------- 状态 ---------------- */
@@ -56,6 +55,11 @@ static volatile int vr_state = VOLC_RT_STATE_IDLE;
 static volatile int vr_inited;
 static volatile int vr_talk_req;        /* 1=开始说话，-1=结束说话 */
 static volatile int vr_session_ok;
+static volatile int vr_resp_started;    /* 本轮已收到 response.created / audio.delta */
+static int vr_rx_audio_pkts;
+static int vr_tx_frames;
+static int vr_tx_bytes;
+static int vr_tx_fail;
 
 /* ---------------- WebSocket ---------------- */
 
@@ -321,9 +325,38 @@ static int vr_pcm_write(vr_pcm_t *h, const u8 *data, u32 size)
 
 /* ---------------- 麦克风采集 ---------------- */
 
+static u32 vr_mic_bytes;
+static u32 vr_mic_cb_cnt;
+static u32 vr_mic_peak;
+
 static int vr_mic_fwrite(void *file, void *data, u32 len)
 {
     cbuffer_t *cbuf = (cbuffer_t *)file;
+    s16 *pcm = (s16 *)data;
+    u32 peak = 0;
+
+    for (u32 i = 0; i < len / 2; i++) {
+        s32 v = pcm[i];     /* s32：避免 -32768 取负溢出 */
+        if (v < 0) {
+            v = -v;
+        }
+        if (v > peak) {
+            peak = v;
+        }
+    }
+    if (peak > vr_mic_peak) {
+        vr_mic_peak = peak;
+    }
+
+    vr_mic_cb_cnt++;
+    vr_mic_bytes += len;
+    if (vr_mic_cb_cnt == 1) {
+        printf("%s mic first frame: %u bytes, peak %u\n", VR_TAG, len, peak);
+    } else if ((vr_mic_cb_cnt % 50) == 0) {
+        printf("%s mic %u frames, %u bytes, peak %u\n",
+               VR_TAG, vr_mic_cb_cnt, vr_mic_bytes, vr_mic_peak);
+        vr_mic_peak = 0;
+    }
 
     if (cbuf_write(cbuf, data, len) == 0) {
         cbuf_clear(cbuf);
@@ -335,7 +368,8 @@ static const struct audio_vfs_ops vr_mic_vfs_ops = {
     .fwrite = vr_mic_fwrite,
 };
 
-static void vr_mic_close(void)
+/* 停编码器（保留 cbuffer，先把剩余音频 flush 出去再释放） */
+static void vr_mic_stop(void)
 {
     union audio_req req = {0};
 
@@ -348,10 +382,20 @@ static void vr_mic_close(void)
         server_close(vr_enc_server);
         vr_enc_server = NULL;
     }
+}
+
+static void vr_mic_free(void)
+{
     if (vr_mic_pool) {
         free(vr_mic_pool);
         vr_mic_pool = NULL;
     }
+}
+
+static void vr_mic_close(void)
+{
+    vr_mic_stop();
+    vr_mic_free();
 }
 
 static int vr_mic_open(void)
@@ -391,12 +435,22 @@ static int vr_mic_open(void)
     req.enc.vfs_ops = &vr_mic_vfs_ops;
     req.enc.file = (FILE *)&vr_mic_cbuf;
 
+#ifdef CONFIG_ALL_ADC_CHANNEL_OPEN_ENABLE
+    /* 四路 ADC 全开时，原厂 ASR/DUI 路径都会先显式设置 MIC 通道模拟增益，
+       不设置时 ADC 可能采到全零（自测固件无此问题是因为初始化顺序不同） */
+    extern void adc_multiplex_set_gain(const char *source, u8 channel_bit_map, u8 gain);
+    adc_multiplex_set_gain("mic", BIT(VR_MIC_ADC_CH), VR_MIC_GAIN);
+#endif
+
     if (server_request(vr_enc_server, AUDIO_REQ_ENC, &req)) {
         printf("%s enc open fail\n", VR_TAG);
         vr_mic_close();
         return -1;
     }
     vr_enc_opened = 1;
+    printf("%s enc open ok: %dHz/%dch frame=%d gain=%d map=0x%02x\n",
+           VR_TAG, VR_SAMPLE_RATE, VR_CHANNELS, VR_MIC_FRAME_BYTES,
+           VR_MIC_GAIN, (unsigned)BIT(VR_MIC_ADC_CH));
     return 0;
 }
 
@@ -464,7 +518,9 @@ static void vr_on_audio_delta(const char *text)
 /* 运行在 websocket recv 线程 */
 static void vr_ws_recv_cb(u8 *buf, u32 len, u8 type)
 {
-    if (type != WCT_TXTDATA) {
+    /* SDK 的 recv 回调 type 是 websocket 首字节（0x81=text / 0x82=binary），
+       不能直接和 WCT_TXTDATA(0x01) 比较；只取低 4 位 opcode 判断 */
+    if ((type & 0x0f) != WCT_TXTDATA) {
         return;
     }
     if (len > VR_RX_TEXT_MAX) {
@@ -473,23 +529,29 @@ static void vr_ws_recv_cb(u8 *buf, u32 len, u8 type)
     memcpy(vr_rx_text, buf, len);
     vr_rx_text[len] = 0;
 
-    /* 只打印会话/错误事件，方便确认 session.created/updated 是否收到 */
-    if (strstr(vr_rx_text, "\"type\":\"session.") ||
-        strstr(vr_rx_text, "\"type\":\"error\"") ||
-        strstr(vr_rx_text, "server_error")) {
-        printf("%s rx: %.160s\n", VR_TAG, vr_rx_text);
-    }
-
+    /* 音频 delta 是 base64，单独打摘要；其余事件（session/transcript/done/error）
+       全部打印出来，方便确认服务端到底回了什么 */
     if (strstr(vr_rx_text, "\"type\":\"response.audio.delta\"")) {
+        vr_rx_audio_pkts++;
+        if (vr_rx_audio_pkts == 1 || (vr_rx_audio_pkts % 20) == 0) {
+            printf("%s rx audio.delta #%d (%d bytes)\n",
+                   VR_TAG, vr_rx_audio_pkts, (int)len);
+        }
+        vr_resp_started = 1;
         vr_on_audio_delta(vr_rx_text);
         return;
     }
+
+    printf("%s rx: %.300s\n", VR_TAG, vr_rx_text);
+
     if (strstr(vr_rx_text, "\"type\":\"response.created\"")) {
+        vr_resp_started = 1;
         vr_state = VOLC_RT_STATE_THINKING;
         return;
     }
     if (strstr(vr_rx_text, "\"type\":\"response.done\"") ||
         strstr(vr_rx_text, "\"type\":\"response.audio.done\"")) {
+        vr_resp_started = 0;
         if (vr_state != VOLC_RT_STATE_LISTEN) {
             vr_state = VOLC_RT_STATE_READY;
         }
@@ -500,11 +562,8 @@ static void vr_ws_recv_cb(u8 *buf, u32 len, u8 type)
         vr_session_ok = 1;
         return;
     }
-    if (strstr(vr_rx_text, "\"type\":\"input_audio_buffer.committed\"")) {
-        return;
-    }
     if (strstr(vr_rx_text, "server_error") || strstr(vr_rx_text, "\"type\":\"error\"")) {
-        printf("%s server error: %.160s\n", VR_TAG, vr_rx_text);
+        printf("%s server error\n", VR_TAG);
         vr_state = VOLC_RT_STATE_READY;
         return;
     }
@@ -656,7 +715,22 @@ static int vr_send_audio_frame(const u8 *data, int len)
     if (n <= 0 || n >= (int)sizeof(vr_tx_buf)) {
         return -1;
     }
-    return vr_ws_send_text(vr_tx_buf);
+
+    n = vr_ws_send_text(vr_tx_buf);
+    if (n == 0) {
+        vr_tx_frames++;
+        vr_tx_bytes += len;
+        if (vr_tx_frames == 1 || (vr_tx_frames % 20) == 0) {
+            printf("%s tx %d frames (%d bytes)\n", VR_TAG, vr_tx_frames, vr_tx_bytes);
+        }
+    } else {
+        vr_tx_fail++;
+        if (vr_tx_fail == 1 || (vr_tx_fail % 20) == 0) {
+            printf("%s tx FAIL #%d (append %d bytes, ret %d)\n",
+                   VR_TAG, vr_tx_fail, len, n);
+        }
+    }
+    return n;
 }
 
 /* 凑满一帧（60ms）就发；剩余数据在 stop 时 flush */
@@ -714,8 +788,8 @@ static void vr_mic_flush(void)
 
 static void vr_run_loop(void)
 {
-    u32 keepalive = timer_get_ms();
     u32 think_start = 0;
+    int resp_retries = 0;
 
     while (vr_ws) {
         if (vr_ws->websocket_valid != ESTABLISHED) {
@@ -726,9 +800,26 @@ static void vr_run_loop(void)
         if (vr_talk_req == 1) {
             vr_talk_req = 0;
             if (vr_state == VOLC_RT_STATE_READY) {
+                /* 原厂录音流程会先停掉播放（app_music_ai_listen_start 先 dec_stop），
+                   这里如果 DAC 解码器还在跑，MIC ADC 会采到全零。收音期间先关解码器，
+                   停止说话后再重新打开。 */
+                if (vr_pcm) {
+                    vr_pcm_t *old = vr_pcm;
+                    vr_pcm = NULL;      /* 先摘指针，避免 recv 线程写已关闭的句柄 */
+                    vr_pcm_close(old);
+                    printf("%s pcm out closed for mic\n", VR_TAG);
+                }
                 if (vr_mic_open() == 0) {
                     vr_mic_frame_len = 0;
                     vr_mic_last_send = timer_get_ms();
+                    vr_tx_frames = 0;
+                    vr_tx_bytes = 0;
+                    vr_tx_fail = 0;
+                    vr_mic_cb_cnt = 0;
+                    vr_mic_bytes = 0;
+                    vr_mic_peak = 0;
+                    vr_rx_audio_pkts = 0;
+                    vr_resp_started = 0;
                     vr_state = VOLC_RT_STATE_LISTEN;
                     printf("%s listen start\n", VR_TAG);
                 }
@@ -736,12 +827,34 @@ static void vr_run_loop(void)
         } else if (vr_talk_req == -1) {
             vr_talk_req = 0;
             if (vr_state == VOLC_RT_STATE_LISTEN) {
-                vr_mic_close();
+                /* 先停编码器（保留 cbuffer）→ flush 剩余 PCM → 再释放，
+                   不能在 vr_mic_close() 之后再 flush，那是 use-after-free */
+                vr_mic_stop();
                 vr_mic_flush();
-                vr_ws_send_text("{\"type\":\"input_audio_buffer.commit\"}");
-                vr_ws_send_text("{\"type\":\"response.create\"}");
+                vr_mic_free();
+                /* 收音结束，重新打开 PCM 播放器（必须在 response.audio.delta 之前就绪） */
+                if (!vr_pcm) {
+                    vr_pcm = vr_pcm_open();
+                    if (!vr_pcm) {
+                        printf("%s pcm out reopen fail\n", VR_TAG);
+                    }
+                }
+                printf("%s commit (%d frames, %d bytes, mic %d frames/%d bytes, peak %d)\n",
+                       VR_TAG, vr_tx_frames, vr_tx_bytes,
+                       vr_mic_cb_cnt, vr_mic_bytes, vr_mic_peak);
+                {
+                    int commit_ret = vr_ws_send_text("{\"type\":\"input_audio_buffer.commit\"}");
+                    /* 火山 agent 必须带 response.modalities，否则不会生成回答 */
+                    int resp_ret = vr_ws_send_text("{\"type\":\"response.create\","
+                                                   "\"response\":{\"modalities\":[\"text\",\"audio\"]}}");
+                    printf("%s commit send=%d, response.create send=%d\n",
+                           VR_TAG, commit_ret, resp_ret);
+                }
                 vr_state = VOLC_RT_STATE_THINKING;
                 think_start = timer_get_ms();
+                resp_retries = 0;
+                vr_resp_started = 0;
+                vr_rx_audio_pkts = 0;
                 printf("%s talk end, wait response\n", VR_TAG);
             }
         }
@@ -750,19 +863,30 @@ static void vr_run_loop(void)
             vr_mic_pump();
         } else if (vr_enc_server) {
             /* 服务端 VAD 可能先起响应把状态改成 THINKING/SPEAKING，
-               此时必须把还开着的麦克风关掉 */
+               此时必须把还开着的麦克风关掉，并恢复播放器 */
             vr_mic_close();
+            if (!vr_pcm) {
+                vr_pcm = vr_pcm_open();
+            }
         }
 
-        if (vr_state == VOLC_RT_STATE_THINKING &&
-            timer_get_ms() - think_start > VR_RESPONSE_TIMEOUT_MS) {
-            printf("%s response timeout\n", VR_TAG);
-            vr_state = VOLC_RT_STATE_READY;
-        }
+        if (vr_state == VOLC_RT_STATE_THINKING) {
+            u32 now = timer_get_ms();
 
-        if (timer_get_ms() - keepalive > VR_KEEPALIVE_MS) {
-            keepalive = timer_get_ms();
-            vr_ws_send_text("{\"type\":\"session.update\",\"session\":{}}");
+            /* 服务端在 8s 内没有任何响应事件 → 重发 response.create（最多 2 次）。
+               3s 太激进：日志里服务端 response.created 曾晚到 3s 以上，
+               重发会生成两个 response，容易触发 server_error 后掉线。 */
+            if (!vr_resp_started && now - think_start > 8000 && resp_retries < 2) {
+                resp_retries++;
+                printf("%s no response, retry response.create (%d/2)\n",
+                       VR_TAG, resp_retries);
+                vr_ws_send_text("{\"type\":\"response.create\","
+                                "\"response\":{\"modalities\":[\"text\",\"audio\"]}}");
+                think_start = now;
+            } else if (!vr_resp_started && now - think_start > VR_RESPONSE_TIMEOUT_MS) {
+                printf("%s response timeout\n", VR_TAG);
+                vr_state = VOLC_RT_STATE_READY;
+            }
         }
 
         os_time_dly(1);     /* 10ms */

@@ -1140,10 +1140,10 @@ void board_power_hold_init(void)
 
 void board_early_init()
 {
-#if !defined(CONFIG_STORY_BRINGUP) || defined(CONFIG_STORY_AUDIO_TEST)
 #ifdef CONFIG_AUDIO_ENABLE
+    /* 原厂 SDK 默认无条件执行；bring-up 阶段曾跳过，导致 MIC ADC 在
+       DAC 解码器先打开的场景下采到全零。音频已启用，恢复早期初始化。 */
     dac_early_init(0, dac_data.differ_output ? (dac_data.ch_num > 1 ? 0xf : 0x3): dac_data.hw_channel, 1000);
-#endif
 #endif
     devices_init();
 }
