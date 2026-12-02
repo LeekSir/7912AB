@@ -137,6 +137,20 @@ static int wf_t9_key;           /* 上一次按键的字符键 */
 static int wf_t9_idx;           /* 该键已循环到的字符下标 */
 static u32 wf_t9_time;
 
+/* 按下反馈：手指按下立即高亮，松手执行动作并恢复 */
+enum {
+    WF_BTN_NONE = 0,
+    WF_BTN_REFRESH,
+    WF_BTN_BACK,
+    WF_BTN_CONNECT,
+    WF_BTN_CLEAR,
+    WF_BTN_RECONFIG,
+};
+static int wf_press_key = -1;   /* 密码页按下的键下标 */
+static int wf_press_row = -1;   /* 列表页按下的 WiFi 索引 */
+static int wf_press_btn = WF_BTN_NONE;
+static int wf_action_down;      /* 密码键已在按下时执行，松手不再重复 */
+
 static char wf_pwd[65];
 static int wf_pwd_len;
 
@@ -287,7 +301,7 @@ static void wf_flush(void)
 
 /* ---------------- 通用控件 ---------------- */
 
-static void wf_title(const char *title, const char *right)
+static void wf_title_ex(const char *title, const char *right, u16 right_color)
 {
     int ty = (WF_TITLE_H - WF_FONT_H) / 2;
 
@@ -295,8 +309,13 @@ static void wf_title(const char *title, const char *right)
     wf_text(WF_SAFE_X, ty, title, C_TEXT, WF_W - WF_SAFE_X * 2);
     if (right && right[0]) {
         int w = wf_text_width(right);
-        wf_text(WF_W - WF_SAFE_X - w, ty, right, C_TEXT, w + 2);
+        wf_text(WF_W - WF_SAFE_X - w, ty, right, right_color, w + 2);
     }
+}
+
+static void wf_title(const char *title, const char *right)
+{
+    wf_title_ex(title, right, C_TEXT);
 }
 
 static void wf_signal_bars(int x, int base_y, int level, u16 on)
@@ -383,7 +402,8 @@ static void wf_draw_list(void)
 
     wf_fill(0, 0, WF_W, WF_H, C_BG);
     snprintf(title, sizeof(title), "选择 WiFi (%d)", wf_ap_cnt);
-    wf_title(title, "刷新");
+    wf_title_ex(title, "刷新",
+                wf_press_btn == WF_BTN_REFRESH ? C_ACCENT : C_TEXT);
 
     if (wf_ap_cnt == 0) {
         wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X,
@@ -405,7 +425,8 @@ static void wf_draw_list(void)
         if (i >= wf_ap_cnt) {
             break;
         }
-        bg = (i & 1) ? C_ROW_ALT : C_ROW;
+        bg = (i == wf_press_row) ? C_ROW_SEL :
+             ((i & 1) ? C_ROW_ALT : C_ROW);
         /* 左右留 16px 安全边距，文字再缩进 8px */
         wf_fill(16, y, WF_W - 32, WF_ROW_H - 2, bg);
         wf_text(24, y + (WF_ROW_H - 2 - WF_FONT_H) / 2, wf_aps[i].ssid,
@@ -520,12 +541,14 @@ static void wf_draw_pass(void)
 
     /* 标题栏：左返回 / 中标题 / 右连接 */
     wf_fill(0, 0, WF_W, WF_TITLE_H, C_TITLE);
-    wf_text(WF_SAFE_X, ty, "返回", C_TEXT, 80);
+    wf_text(WF_SAFE_X, ty, "返回",
+            wf_press_btn == WF_BTN_BACK ? C_ACCENT : C_TEXT, 80);
     {
         int w = wf_text_width("连接");
+        u16 c = wf_press_btn == WF_BTN_CONNECT ? C_ACCENT :
+                (wf_pwd_len ? C_TEXT : C_TEXT_DIM);
 
-        wf_text(WF_W - WF_SAFE_X - w, ty, "连接",
-                wf_pwd_len ? C_TEXT : C_TEXT_DIM, w + 2);
+        wf_text(WF_W - WF_SAFE_X - w, ty, "连接", c, w + 2);
     }
     wf_text_center(90, WF_W - 90, ty, "WiFi 密码", C_TEXT);
 
@@ -562,13 +585,15 @@ static void wf_draw_pass(void)
 
     /* 密码框右侧：清空 */
     wf_button(WF_W - WF_SAFE_X - 56, WF_PWD_BOX_Y + 3,
-              48, WF_PWD_BOX_H - 6, "清空", C_ROW, C_TEXT_DIM);
+              48, WF_PWD_BOX_H - 6, "清空",
+              wf_press_btn == WF_BTN_CLEAR ? C_ROW_SEL : C_ROW, C_TEXT_DIM);
 
     /* 9 键 T9 键盘 */
     for (int i = 0; i < wf_key_cnt; i++) {
         struct wf_key *k = &wf_keys[i];
 
-        wf_button(k->x, k->y, k->w, k->h, k->label, C_KEY, C_TEXT);
+        wf_button(k->x, k->y, k->w, k->h, k->label,
+                  (i == wf_press_key) ? C_ROW_SEL : C_KEY, C_TEXT);
     }
 
     wf_flush();
@@ -670,7 +695,8 @@ static void wf_draw_doubao(void)
 
     /* 重新配网 */
     wf_button(cx - WF_DB_BTN_W / 2, WF_DB_BTN_Y,
-              WF_DB_BTN_W, WF_DB_BTN_H, "重新配网", C_ROW, C_TEXT);
+              WF_DB_BTN_W, WF_DB_BTN_H, "重新配网",
+              wf_press_btn == WF_BTN_RECONFIG ? C_ROW_SEL : C_ROW, C_TEXT);
 
     wf_flush();
 }
@@ -1070,6 +1096,125 @@ static void wf_on_tap(int x, int y)
     }
 }
 
+/* 按下时立即高亮，松手执行动作 */
+static void wf_press_clear(void)
+{
+    wf_press_key = -1;
+    wf_press_row = -1;
+    wf_press_btn = WF_BTN_NONE;
+    wf_action_down = 0;
+}
+
+static void wf_press_begin(int x, int y)
+{
+    wf_press_clear();
+
+    switch (wf_page) {
+    case WF_PAGE_LIST:
+        if (y < WF_TITLE_H && x > WF_W - 100) {
+            wf_press_btn = WF_BTN_REFRESH;
+            wf_draw_list();
+        } else if (y >= WF_LIST_Y &&
+                   y < WF_LIST_Y + WF_LIST_ROWS * WF_ROW_H) {
+            int row = (y - WF_LIST_Y) / WF_ROW_H;
+            int idx = wf_list_top + row;
+
+            if (idx >= 0 && idx < wf_ap_cnt) {
+                wf_press_row = idx;
+                wf_draw_list();
+            }
+        }
+        break;
+
+    case WF_PAGE_PASS:
+        if (y < WF_TITLE_H) {
+            if (x < 90) {
+                wf_press_btn = WF_BTN_BACK;
+            } else if (x > WF_W - 90) {
+                wf_press_btn = WF_BTN_CONNECT;
+            }
+            if (wf_press_btn) {
+                wf_draw_pass();
+            }
+        } else if (y >= WF_PWD_BOX_Y &&
+                   y < WF_PWD_BOX_Y + WF_PWD_BOX_H &&
+                   x >= WF_W - WF_SAFE_X - 56) {
+            wf_press_btn = WF_BTN_CLEAR;
+            wf_draw_pass();
+        } else {
+            for (int i = 0; i < wf_key_cnt; i++) {
+                struct wf_key *k = &wf_keys[i];
+
+                if (x >= k->x && x < k->x + k->w &&
+                    y >= k->y && y < k->y + k->h) {
+                    wf_press_key = i;
+                    wf_action_down = 1;
+                    /* 密码键按下立即出字，并在重绘中高亮该键 */
+                    wf_key_press(k);
+                    break;
+                }
+            }
+        }
+        break;
+
+    case WF_PAGE_DOUBAO:
+        if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H &&
+            x >= WF_W / 2 - WF_DB_BTN_W / 2 &&
+            x < WF_W / 2 + WF_DB_BTN_W / 2) {
+            wf_press_btn = WF_BTN_RECONFIG;
+            wf_draw_doubao();
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+static void wf_press_end(int x, int y, int moved)
+{
+    int btn = wf_press_btn;
+    int row = wf_press_row;
+    int action_down = wf_action_down;
+    int page_before = wf_page;
+
+    wf_press_clear();
+
+    if (action_down) {
+        /* 密码键已在按下时执行，松手只清除高亮 */
+        if (wf_page == WF_PAGE_PASS) {
+            wf_draw_pass();
+        }
+        return;
+    }
+    if (btn == WF_BTN_NONE && row < 0) {
+        return;
+    }
+    if (moved) {
+        if (wf_page == WF_PAGE_LIST) {
+            wf_draw_list();
+        } else if (wf_page == WF_PAGE_PASS) {
+            wf_draw_pass();
+        } else if (wf_page == WF_PAGE_DOUBAO) {
+            wf_draw_doubao();
+        }
+        return;
+    }
+
+    wf_on_tap(x, y);
+
+    /* 动作没有切页/重绘时，清掉按下高亮 */
+    if (wf_page == page_before) {
+        if (wf_page == WF_PAGE_LIST) {
+            wf_draw_list();
+        } else if (wf_page == WF_PAGE_PASS) {
+            wf_draw_pass();
+        } else if (wf_page == WF_PAGE_DOUBAO) {
+            wf_draw_doubao();
+        }
+    }
+}
+
 static void wf_touch_poll(void)
 {
     static int last_down;
@@ -1090,6 +1235,7 @@ static void wf_touch_poll(void)
         tap_armed = 1;
         wf_list_dragging = 0;
         wf_list_drag_y = y;
+        wf_press_begin(x, y);   /* 按下立即高亮 */
 #if CONFIG_STORY_VOLC_RT_ENABLE
         if (wf_page == WF_PAGE_DOUBAO) {
             int on_btn = (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H &&
@@ -1107,7 +1253,12 @@ static void wf_touch_poll(void)
         int dy = y - wf_list_drag_y;
 
         if (abs(y - press_y) > 12) {
-            wf_list_dragging = 1;
+            if (!wf_list_dragging) {
+                wf_list_dragging = 1;
+                wf_press_row = -1;
+                wf_press_btn = WF_BTN_NONE;
+                wf_draw_list();     /* 去掉按下行的高亮 */
+            }
         }
         if (wf_list_dragging && abs(dy) >= WF_ROW_H / 2) {
             int step = -dy / (WF_ROW_H / 2);   /* 拖动 16px = 1 行，快速滑动可多行 */
@@ -1140,12 +1291,11 @@ static void wf_touch_poll(void)
             volc_rt_stop_talk();
         }
 #endif
-        if (wf_page == WF_PAGE_LIST) {
-            if (!wf_list_dragging) {
-                wf_on_tap(press_x, press_y);
-            }
-        } else if (abs(x - press_x) < 24 && abs(y - press_y) < 24) {
-            wf_on_tap(press_x, press_y);
+        {
+            int moved = (wf_page == WF_PAGE_LIST) ? wf_list_dragging :
+                        (abs(x - press_x) >= 24 || abs(y - press_y) >= 24);
+
+            wf_press_end(press_x, press_y, moved);
         }
     }
     last_down = down;
