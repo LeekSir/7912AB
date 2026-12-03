@@ -245,6 +245,10 @@ static void ui_demo(void *priv)
         extern void story_ui_demo_page_cycle(void *p);
         thread_fork("story_ui_cycle", 10, 1024, 0, 0, story_ui_demo_page_cycle, NULL);
     }
+#elif CONFIG_STORY_UI_LVGL_DEMO && defined(CONFIG_BOARD_7912AB) && TCFG_LCD_JD9853_ENABLE
+    /* 7912AB：LVGL v8 基线 demo（lv_demo_widgets） */
+    extern void lvgl_story_demo_init(void);
+    lvgl_story_demo_init();
 #elif CONFIG_STORY_UI_CUSTOM_DEMO && defined(CONFIG_BOARD_7912AB) && TCFG_LCD_JD9853_ENABLE
 #if CONFIG_STORY_UI_WIFI_CFG
     /* 7912AB：屏幕配网 UI（WiFi 扫描/密码 -> 豆包占位页） */

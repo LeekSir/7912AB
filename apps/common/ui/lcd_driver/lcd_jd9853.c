@@ -225,6 +225,28 @@ static int JD9853_init(void)
 }
 
 
+/* LVGL 推屏：坐标按面板原生竖屏 (X 0..LCD_W-1, Y 0..LCD_H-1) */
+static void JD9853_lvgl_Fill(u16 xs, u16 xe, u16 ys, u16 ye, char *img)
+{
+    u32 len;
+
+    lcd_interface_non_block_wait();
+    len = (u32)(xe + 1 - xs) * (ye + 1 - ys) * 2;
+
+    WriteCOM(0x2A);
+    WriteDAT_8(xs >> 8);
+    WriteDAT_8(xs);
+    WriteDAT_8(xe >> 8);
+    WriteDAT_8(xe);
+    WriteCOM(0x2B);
+    WriteDAT_8(ys >> 8);
+    WriteDAT_8(ys);
+    WriteDAT_8(ye >> 8);
+    WriteDAT_8(ye);
+    WriteCOM(0x2c);
+    WriteDAT_DMA(img, len);
+}
+
 REGISTER_LCD_DEV(LCD_JD9853) = {
     .name              = "JD9853",
     .lcd_width         = LCD_W,
@@ -237,6 +259,7 @@ REGISTER_LCD_DEV(LCD_JD9853) = {
     .LCD_Draw          = JD9853_draw,
     .LCD_Draw_1        = JD9853_draw_1,
     .LCD_DrawToDev     = JD9853_Fill,//应用层直接到设备接口层，需要做好缓冲区共用互斥，慎用！
+    .LCD_Lvgl_Full     = JD9853_lvgl_Fill,//LVGL发送数据接口
     .LCD_ClearScreen   = JD9853_clear_screen,
     .Reset             = JD9853_reset,
     .BackLightCtrl     = JD9853_led_ctrl,

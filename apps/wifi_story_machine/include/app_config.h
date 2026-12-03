@@ -35,6 +35,11 @@
 /* 1 = 自定义滑动 demo / 触摸靶；0 = 原厂 DUI 界面 */
 #define CONFIG_STORY_UI_CUSTOM_DEMO             1
 
+/* 1 = LVGL v8 基线 demo（先跑 SDK 现成的 lv_demo_widgets，验证 JD9853 + SPT5113C） */
+#ifndef CONFIG_STORY_UI_LVGL_DEMO
+#define CONFIG_STORY_UI_LVGL_DEMO               1
+#endif
+
 /* 1 = 屏幕配网 UI（WiFi 扫描/密码输入/连接 -> 豆包页） */
 #ifndef CONFIG_STORY_UI_WIFI_CFG
 #define CONFIG_STORY_UI_WIFI_CFG                1
