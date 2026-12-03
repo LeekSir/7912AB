@@ -247,6 +247,7 @@ INCLUDES := \
 	-I../../../../apps/common/example/third_party/lvgl_v8 \
 	-I../../../../apps/common/example/third_party/lvgl_v8/examples/porting \
 	-I../../../../apps/common/example/third_party/lvgl_v8/demos/widgets \
+	-I../../../../apps/wifi_story_machine/ui/talk_ui/generated \
 
 
 # 需要编译的 .c 文件
@@ -864,6 +865,17 @@ c_SRC_FILES := \
 	../../../../apps/common/example/third_party/lvgl_v8/src/widgets/lv_table.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/widgets/lv_textarea.c \
 	../../../../apps/wifi_story_machine/ui/lvgl_story_demo.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/generated/gui_guider.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/generated/setup_scr_screen.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/generated/setup_scr_screen_2.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/generated/widgets_init.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/generated/events_init.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/generated/custom.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/generated/guider_fonts/lv_font_montserratMedium_12.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/generated/guider_fonts/lv_font_montserratMedium_16.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/generated/guider_fonts/lv_font_simsun_12.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/generated/guider_fonts/lv_font_simsun_14.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/generated/guider_fonts/lv_font_simsun_16.c \
 
 
 # 需要编译的 .S 文件
