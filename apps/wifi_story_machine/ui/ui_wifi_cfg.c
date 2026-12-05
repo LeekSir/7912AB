@@ -764,11 +764,24 @@ static void wf_draw_doubao(void)
 /* 豆包页"升级"：检查 SD 卡里的 update.ufw 并启动升级 */
 static void wf_sd_update_start(void)
 {
+    static int sd_mgr_inited;
     struct __dev *dev;
     u16 r;
 
     wf_status[0] = 0;
     wf_status_color = C_TEXT_DIM;
+
+    /* 开机不再挂载 SD：首次点“升级”时按需初始化存储管理 */
+    if (!sd_mgr_inited) {
+        extern void dev_manager_init(void);
+
+        sd_mgr_inited = 1;
+        snprintf(wf_status, sizeof(wf_status), "正在挂载SD卡...");
+        wf_status_color = C_TEXT_DIM;
+        wf_draw_doubao();
+        printf("WIFI_CFG: init dev_manager on demand\n");
+        dev_manager_init();
+    }
 
     dev = dev_manager_find_spec("sd0", 0);
     if (!dev) {
