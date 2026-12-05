@@ -24,6 +24,20 @@
 #define TCFG_DAC_MUTE_VALUE     1
 #undef PORT_VCC33_CTRL_IO
 
+/* SD0 组修正：本板 SD0 接 PA5..PA10，按 SDK 组表属于 B 组
+     cmd=PA7  clk=PA8  dat0=PA9  dat1=PA10  dat2=PA5  dat3=PA6
+   原理图确认 PA9=SD0_DAT0；D 组(PC5..PC10)是开发板/摄像头参考板的接法，
+   本板未接，之前选 D 导致 CMD1/CMD8/CMD55 全部无响应。
+   1 线模式只用 CMD/CLK/DAT0 = PA7/PA8/PA9。 */
+#undef TCFG_SD_PORTS
+#define TCFG_SD_PORTS           'B'
+/* 卡检测改用命令检测：本板 SD 座没有把卡检测开关接到 CLK，用 SD_CLK_DECT
+   时 CLK(PA8) 读为低，probe 还没发命令就判“无卡”(sd add fail)。
+   SD_CMD_DECT 恒为“有卡”，靠 CMD0/CMD8/ACMD41 的应答判断，和已验证的
+   wifi_camera DEVELOP 板一致。 */
+#undef TCFG_SD_DET_MODE
+#define TCFG_SD_DET_MODE        SD_CMD_DECT
+
 /* 板上 MIC：MIC0 差分（PA1/PA2）为主 mic；MIC1 差分（PH8/PH9）是功放回采 AEC，
    没有 MIC2。阶段2 mic 调试先只开 MIC0。 */
 #undef TCFG_MIC_CHANNEL_MAP

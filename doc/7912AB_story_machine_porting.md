@@ -17,9 +17,22 @@
 摄像头参考板已确认的外设：
 
 - LCD ILI9481 + EMI 接口
-- SD0 D 组
+- SD0 D 组（PC5~PC10，**仅参考板**）
 - audio DAC + mic
 - camera / IIC（故事机不需要）
+
+**注意：故事机板（WB-AC79-01）的 SD0 不是 D 组。** 原理图确认
+PA9 = SD0_DAT0，按 SDK 组表（见 `board_develop_cfg.h` 注释）属于
+**B 组：cmd=PA7, clk=PA8, dat0=PA9, dat1=PA10, dat2=PA5, dat3=PA6**。
+选 D 组时 `sd0_port_init` 正常打印，但 CMD1/CMD8/CMD55 全部无响应
+（`sd add fail`）。已在 `board_7912AB_cfg.h` 覆盖 `TCFG_SD_PORTS 'B'`。
+1 线模式只占 PA7/PA8/PA9；PA10 功放 mute 已改 PB5、PA9 的 VCC33
+控制已 `#undef`，无冲突。
+
+另外卡检测必须用 **`SD_CMD_DECT`**：本板 SD 座没把卡检测开关接 CLK，
+`SD_CLK_DECT` 会读 CLK(PA8) 为低，probe 在发命令前就判“无卡”
+（日志只有 `sd add fail`，连 `sd0_port_init` 都没有）。已在
+`board_7912AB_cfg.h` 一并覆盖，和已验证的 wifi_camera DEVELOP 板一致。
 
 已验证固件：
 
