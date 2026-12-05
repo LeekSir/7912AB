@@ -25,6 +25,9 @@
 #include "net/assign_macaddr.h"
 #endif
 #include "../llm/story_voice.h"
+#include "dev_manager.h"
+#include "dev_update.h"
+#include "update/update.h"
 
 #if defined(CONFIG_BOARD_7912AB) && TCFG_LCD_JD9853_ENABLE && CONFIG_STORY_UI_WIFI_CFG
 
@@ -59,6 +62,11 @@
 #define WF_DB_BTN_Y             204
 #define WF_DB_BTN_H             28
 #define WF_DB_BTN_W             112
+/* 豆包页右上角"升级"按钮（SD 卡升级入口） */
+#define WF_DB_UPG_X             (WF_W - WF_SAFE_X - 64)
+#define WF_DB_UPG_Y             6
+#define WF_DB_UPG_W             64
+#define WF_DB_UPG_H             24
 
 /* 颜色（逻辑 RGB565，直接以大端写入 framebuffer） */
 #define C_BG                    0x18E3
@@ -146,6 +154,7 @@ enum {
     WF_BTN_CLEAR,
     WF_BTN_RECONFIG,
     WF_BTN_BACK_CAROUSEL,
+    WF_BTN_UPGRADE,
 };
 static int wf_press_key = -1;   /* 密码页按下的键下标 */
 static int wf_press_row = -1;   /* 列表页按下的 WiFi 索引 */
@@ -729,10 +738,18 @@ static void wf_draw_doubao(void)
     }
 #endif
 
-    /* 已连接 WiFi */
-    snprintf(buf, sizeof(buf), "已连接: %s",
-             wf_sel.ssid[0] ? wf_sel.ssid : "WiFi");
-    wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 176, buf, C_TEXT_DIM);
+    /* 升级状态优先显示，否则显示已连接 WiFi */
+    if (wf_status[0]) {
+        wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 176, wf_status, wf_status_color);
+    } else {
+        snprintf(buf, sizeof(buf), "已连接: %s",
+                 wf_sel.ssid[0] ? wf_sel.ssid : "WiFi");
+        wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 176, buf, C_TEXT_DIM);
+    }
+
+    /* 右上角：SD 卡升级入口 */
+    wf_button(WF_DB_UPG_X, WF_DB_UPG_Y, WF_DB_UPG_W, WF_DB_UPG_H, "升级",
+              wf_press_btn == WF_BTN_UPGRADE ? C_ROW_SEL : C_ROW, C_TEXT);
 
     /* 返回图片轮播 / 重新配网 */
     wf_button(WF_SAFE_X, WF_DB_BTN_Y, WF_DB_BTN_W, WF_DB_BTN_H, "返回",
@@ -742,6 +759,45 @@ static void wf_draw_doubao(void)
               wf_press_btn == WF_BTN_RECONFIG ? C_ROW_SEL : C_ROW, C_TEXT);
 
     wf_flush();
+}
+
+/* 豆包页"升级"：检查 SD 卡里的 update.ufw 并启动升级 */
+static void wf_sd_update_start(void)
+{
+    struct __dev *dev;
+    u16 r;
+
+    wf_status[0] = 0;
+    wf_status_color = C_TEXT_DIM;
+
+    dev = dev_manager_find_spec("sd0", 0);
+    if (!dev) {
+        snprintf(wf_status, sizeof(wf_status), "SD卡未挂载");
+        wf_status_color = C_ERR;
+        printf("WIFI_CFG: SD card not mounted\n");
+        wf_draw_doubao();
+        return;
+    }
+
+    printf("WIFI_CFG: SD update start\n");
+    r = dev_update_check("sd0");
+    if (r == UPDATA_READY) {
+        snprintf(wf_status, sizeof(wf_status), "正在升级，请勿断电");
+        wf_status_color = C_OK;
+    } else if (r == UPDATA_NON || r == UPDATA_SUCC) {
+        snprintf(wf_status, sizeof(wf_status), "已是最新版本");
+        wf_status_color = C_OK;
+    } else if (r == UPDATA_DEV_ERR) {
+        snprintf(wf_status, sizeof(wf_status), "未找到 update.ufw");
+        wf_status_color = C_ERR;
+    } else if (r == UPDATA_PARM_ERR) {
+        snprintf(wf_status, sizeof(wf_status), "升级参数错误");
+        wf_status_color = C_ERR;
+    } else {
+        snprintf(wf_status, sizeof(wf_status), "升级失败(%d)", r);
+        wf_status_color = C_ERR;
+    }
+    wf_draw_doubao();
 }
 
 /* ---------------- 扫描 / 连接逻辑 ---------------- */
@@ -1133,6 +1189,11 @@ static void wf_on_tap(int x, int y)
         break;
 
     case WF_PAGE_DOUBAO:
+        if (y >= WF_DB_UPG_Y && y < WF_DB_UPG_Y + WF_DB_UPG_H &&
+            x >= WF_DB_UPG_X && x < WF_DB_UPG_X + WF_DB_UPG_W) {
+            wf_sd_update_start();
+            break;
+        }
         if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H) {
             if (x >= WF_SAFE_X && x < WF_SAFE_X + WF_DB_BTN_W) {
                 wf_back_carousel = 1;
@@ -1213,7 +1274,11 @@ static void wf_press_begin(int x, int y)
         break;
 
     case WF_PAGE_DOUBAO:
-        if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H) {
+        if (y >= WF_DB_UPG_Y && y < WF_DB_UPG_Y + WF_DB_UPG_H &&
+            x >= WF_DB_UPG_X && x < WF_DB_UPG_X + WF_DB_UPG_W) {
+            wf_press_btn = WF_BTN_UPGRADE;
+            wf_draw_doubao();
+        } else if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H) {
             if (x >= WF_SAFE_X && x < WF_SAFE_X + WF_DB_BTN_W) {
                 wf_press_btn = WF_BTN_BACK_CAROUSEL;
                 wf_draw_doubao();

@@ -518,6 +518,8 @@
 
 #define CONFIG_DOUBLE_BANK_ENABLE           0//1: 双备份方式升级 0:单备份方式升级
 
+/* SD 卡升级：豆包页"升级"按钮 -> dev_update 打开 storage/sd0/C/update.ufw */
+#define CONFIG_SD_UPDATE_ENABLE             1
 #define CONFIG_UPGRADE_FILE_NAME            "update.ufw"
 #define CONFIG_UPGRADE_PATH                 CONFIG_ROOT_PATH\
 											CONFIG_UPGRADE_FILE_NAME	//备份方式升级

@@ -605,6 +605,7 @@ c_SRC_FILES := \
 	../../../../apps/common/usb/usb_host_config.c \
 	../../../../apps/common/dev_manager/dev_manager.c \
 	../../../../apps/common/dev_manager/dev_reg.c \
+	../../../../apps/common/dev_manager/dev_update.c \
 	../../../../apps/wifi_story_machine/app_main.c \
 	../../../../apps/wifi_story_machine/app_music.c \
 	../../../../apps/wifi_story_machine/app_music_dui.c \
