@@ -13,7 +13,7 @@
 #define TCFG_DAC_MUTE_VALUE                 0
 #define PORT_VCC33_CTRL_IO                  IO_PORTA_09
 
-#define TCFG_SD_POWER_ENABLE                0
+#define TCFG_SD_POWER_ENABLE                1
 #define TCFG_SD_PORTS                       'D'			//SD0/SD1的ABCD组(默认为开发板SD0-D),注意:IO占用问题
 #define TCFG_SD_DAT_WIDTH                   1			//1:单线模式, 4:四线模式
 #define TCFG_SD_DET_MODE                    SD_CLK_DECT	//检测模式:命令检测，时钟检测，IO检测
