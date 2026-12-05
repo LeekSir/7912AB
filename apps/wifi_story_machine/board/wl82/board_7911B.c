@@ -330,7 +330,7 @@ static const struct dac_platform_data dac_data = {
     .hw_channel = 0x03,
     .ch_num = 2,
     .vcm_init_delay_ms = 1000,
-    .mute_delay_ms = 200,
+    .mute_delay_ms = 30,    /* 原 200ms：每轮问答重开播放器会吃掉开头 ~200ms 语音 */
 #ifdef CONFIG_DEC_ANALOG_VOLUME_ENABLE
     .fade_enable = 1,
     .fade_delay_ms = 10,
