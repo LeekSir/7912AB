@@ -468,6 +468,9 @@
 //*********************************************************************************//
 //                                  路径配置                                       //
 //*********************************************************************************//
+/* SD 卡兼容：允许操作 MMC/老 SD 卡（CMD8/CMD55 不响应时 SDK 会提示打开） */
+#define TCFG_SDX_CAN_OPERATE_MMC_CARD        1
+
 #if TCFG_SD0_ENABLE
 #define CONFIG_STORAGE_PATH 	"storage/sd0"  //定义对应SD0的路径
 #define SDX_DEV					"sd0"
@@ -723,6 +726,9 @@
 #define TUYA_DEMO_EN              			0
 #else
 #define RCSP_MODE				            0 //RCSP_MODE_OFF
+/* 非 RCSP 配置也启用存储管理，用于 SD 卡挂载/SD 升级 */
+#define TCFG_DEV_MANAGER_ENABLE             1
+#define TCFG_SD_ALWAY_ONLINE_ENABLE         1
 #define	ANCS_CLIENT_EN			 			0
 #define	BLE_CLIENT_EN 			 			0
 #define AI_APP_PROTOCOL           			0

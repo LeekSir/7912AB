@@ -185,6 +185,7 @@ INCLUDES := \
 	-I../../../../apps/common/ui/include \
 	-I../../../../apps/common/config/include \
 	-I../../../../apps/common/system \
+	-I../../../../apps/common/dev_manager \
 	-I../../../../include_lib/utils/ui \
 	-I../../../../include_lib/driver/device/video \
 	-I../../../../include_lib/net \
@@ -602,6 +603,8 @@ c_SRC_FILES := \
 	../../../../apps/common/usb/usb_config.c \
 	../../../../apps/common/usb/usb_epbuf_manager.c \
 	../../../../apps/common/usb/usb_host_config.c \
+	../../../../apps/common/dev_manager/dev_manager.c \
+	../../../../apps/common/dev_manager/dev_reg.c \
 	../../../../apps/wifi_story_machine/app_main.c \
 	../../../../apps/wifi_story_machine/app_music.c \
 	../../../../apps/wifi_story_machine/app_music_dui.c \

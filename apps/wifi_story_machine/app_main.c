@@ -94,8 +94,10 @@ const struct task_info task_info_table[] = {
     {"uac_record1",         26,      512,   0     },
 #if (RCSP_MODE)
     {"rcsp",            	4,       768,   128  },
-    {"dev_mg",              3,       512,   512  },
 #endif//RCSP_MODE
+#if (TCFG_DEV_MANAGER_ENABLE)
+    {"dev_mg",              3,       512,   512  },
+#endif
 #if (TCFG_DEV_MANAGER_ENABLE)
     {"file_bs",              1,       768,   0  },
     {"ftran_back",           1,       512,   0  },
@@ -512,6 +514,9 @@ void app_main()
 {
 #ifdef CONFIG_STORY_BRINGUP
     puts("------------- wifi_story_machine app main (STAGE1 BRINGUP) -------------\n");
+    /* 存储管理：TCFG_SD_ALWAY_ONLINE_ENABLE 下开机挂载 sd0，供 SD 升级/文件访问 */
+    extern void dev_manager_init(void);
+    dev_manager_init();
     os_task_create(story_bringup_hb, NULL, 10, 1024, 0, "story_bringup_hb");
 #ifdef CONFIG_STORY_AUDIO_TEST
     os_task_create(story_mic_test_task, NULL, 11, 2048, 0, "story_mic_test");
