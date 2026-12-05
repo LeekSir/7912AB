@@ -1148,6 +1148,7 @@ void board_early_init()
     /* SD 卡电源 PW_EN = PA4，高电平使能；早于 SD 驱动初始化，保证上电时序 */
     gpio_direction_output(IO_PORTA_04, 1);
     mdelay(10);
+    printf("SD: PW_EN PA4=%d\n", gpio_read(IO_PORTA_04));
     devices_init();
 }
 

@@ -13,7 +13,7 @@
 #define TCFG_DAC_MUTE_VALUE                 0
 #define PORT_VCC33_CTRL_IO                  IO_PORTA_09
 
-#define TCFG_SD_POWER_ENABLE                1
+#define TCFG_SD_POWER_ENABLE                0
 #define TCFG_SD_PORTS                       'A'			//SD0/SD1的ABCD组; 7912AB 实际接 PA10~PA5 (DAT1/DAT0/CLK/CMD/DAT3/DAT2)
 #define TCFG_SD_DAT_WIDTH                   1			//1:单线模式, 4:四线模式
 #define TCFG_SD_DET_MODE                    SD_CLK_DECT	//检测模式:命令检测，时钟检测，IO检测
