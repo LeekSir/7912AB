@@ -13,7 +13,7 @@
 #define TCFG_DAC_MUTE_VALUE                 0
 #define PORT_VCC33_CTRL_IO                  IO_PORTA_09
 
-#define SD_PW_EN_LEVEL                      0	/* SD PW_EN(PA4) 极性：0=低有效，1=高有效（排除测试） */
+#define SD_PW_EN_LEVEL                      1	/* PA4 必须高：低电平会关板子电源 */
 #define TCFG_SD_POWER_ENABLE                0
 #define TCFG_SD_PORTS                       'D'  /* SD0 group D (verified DEVELOP config) */
 #define TCFG_SD_DAT_WIDTH                   1			//1:单线模式, 4:四线模式
