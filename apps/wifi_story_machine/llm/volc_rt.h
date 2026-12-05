@@ -22,8 +22,6 @@ enum {
 
 int volc_rt_init(void);
 int volc_rt_start_talk(void);
-/* 唤醒用：先播一声本地提示音，再开麦收音 */
-int volc_rt_start_talk_beep(void);
 int volc_rt_stop_talk(void);
 int volc_rt_get_state(void);
 int volc_rt_is_playing(void);

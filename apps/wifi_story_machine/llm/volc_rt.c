@@ -56,7 +56,6 @@ static volatile int vr_inited;
 static volatile int vr_talk_req;        /* 1=开始说话，-1=结束说话 */
 static volatile int vr_session_ok;
 static volatile int vr_resp_started;    /* 本轮已收到 response.created / audio.delta */
-static volatile int vr_beeping;         /* 正在播唤醒提示音 */
 static int vr_rx_audio_pkts;
 static int vr_tx_frames;
 static int vr_tx_bytes;
@@ -322,40 +321,6 @@ static int vr_pcm_write(vr_pcm_t *h, const u8 *data, u32 size)
         os_sem_pend(&h->w_sem, 0);
     }
     return 0;
-}
-
-/* ---------------- 唤醒提示音 ----------------
- * 唤醒后先播一声本地合成的“叮咚”，再开麦收音（播放器必须先关掉，
- * 否则 MIC ADC 会采到全零）。不依赖任何音频资源文件。 */
-
-#define VR_BEEP_MS                  120
-static s16 vr_beep_buf[VR_SAMPLE_RATE / 1000 * VR_BEEP_MS];
-
-static void vr_beep_gen(void)
-{
-    int n = (int)(sizeof(vr_beep_buf) / sizeof(vr_beep_buf[0]));
-
-    /* 前 60ms 880Hz、后 60ms 1320Hz 的三角波，线性淡出 */
-    for (int i = 0; i < n; i++) {
-        int period = (i < n / 2) ? (VR_SAMPLE_RATE / 880) : (VR_SAMPLE_RATE / 1320);
-        int ph = i % period;
-        int tri = (ph < period / 2) ? ph * 2 : (period - ph) * 2;
-        int env = (n - i) * 64 / n;
-
-        vr_beep_buf[i] = (s16)((tri - period / 2) * 16000 / period * env / 64);
-    }
-}
-
-static void vr_play_beep(void)
-{
-    if (!vr_pcm) {
-        return;
-    }
-    vr_beep_gen();
-    vr_pcm_write(vr_pcm, (const u8 *)vr_beep_buf, sizeof(vr_beep_buf));
-    /* 解码器会先把 PCM 取进内部缓冲，cbuf 很快就空；
-       按提示音时长等够，确保完整播完再关播放器开麦 */
-    msleep(VR_BEEP_MS + 80);
 }
 
 /* ---------------- 麦克风采集 ---------------- */
@@ -856,18 +821,9 @@ static void vr_run_loop(void)
             return;
         }
 
-        if (vr_talk_req == 1 || vr_talk_req == 2) {
-            int with_beep = (vr_talk_req == 2);
-
+        if (vr_talk_req == 1) {
             vr_talk_req = 0;
             if (vr_state == VOLC_RT_STATE_READY) {
-                /* 唤醒路径先播提示音；播放器必须先于开麦关掉，
-                   所以等提示音播完（vr_play_beep 内部等待）再进收音流程 */
-                if (with_beep && vr_pcm) {
-                    vr_beeping = 1;
-                    vr_play_beep();
-                    vr_beeping = 0;
-                }
                 /* 原厂录音流程会先停掉播放（app_music_ai_listen_start 先 dec_stop），
                    这里如果 DAC 解码器还在跑，MIC ADC 会采到全零。收音期间先关解码器，
                    停止说话后再重新打开。 */
@@ -1040,18 +996,6 @@ int volc_rt_start_talk(void)
     return 0;
 }
 
-int volc_rt_start_talk_beep(void)
-{
-    if (!vr_inited || vr_state != VOLC_RT_STATE_READY) {
-        return -1;
-    }
-    if (vr_pcm && cbuf_get_data_size(&vr_pcm->cbuf) > 0) {
-        return -1;
-    }
-    vr_talk_req = 2;    /* 2 = 先播提示音再收音 */
-    return 0;
-}
-
 int volc_rt_stop_talk(void)
 {
     if (!vr_inited) {
@@ -1065,25 +1009,17 @@ int volc_rt_stop_talk(void)
 
 int volc_rt_is_playing(void)
 {
-    return vr_beeping || (vr_pcm && cbuf_get_data_size(&vr_pcm->cbuf) > 0);
+    return (vr_pcm && cbuf_get_data_size(&vr_pcm->cbuf) > 0);
 }
 
 int volc_rt_get_state(void)
 {
-    /* response.done 到达时播放缓存里可能还有没播完的音频。
-       对外保持 SPEAKING 直到播完，避免 UI 提前回 READY、
-       最后一次重绘和音频播放抢总线导致状态停在“思考中” */
-    if (vr_beeping ||
-        (vr_state == VOLC_RT_STATE_READY && vr_pcm &&
-         cbuf_get_data_size(&vr_pcm->cbuf) > 0)) {
-        return VOLC_RT_STATE_SPEAKING;
-    }
     return vr_state;
 }
 
 const char *volc_rt_state_str(void)
 {
-    switch (volc_rt_get_state()) {
+    switch (vr_state) {
     case VOLC_RT_STATE_CONNECTING:
         return "连接中...";
     case VOLC_RT_STATE_READY:

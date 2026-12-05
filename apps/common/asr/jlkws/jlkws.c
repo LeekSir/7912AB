@@ -28,27 +28,6 @@ extern void aisp_resume(void);
 #endif
 #define MIC_SR_LEN		(ONCE_SR_POINTS * 2)
 
-/* 唤醒灵敏度调参：
- * 模型命中时只取那一帧 10ms 的峰值做静音过滤，远场很容易刚好落在
- * 字间弱音节上被误杀；改成最近 1s 的窗口峰值后再比较门限。
- * CONFIG_STORY_KWS_PEAK_GATE 越大越不灵敏（误唤醒越少）。 */
-#ifndef CONFIG_STORY_KWS_PEAK_GATE
-#define CONFIG_STORY_KWS_PEAK_GATE  600
-#endif
-#define KWS_PEAK_WIN_FRAMES         100     /* 100 * 10ms = 1s */
-static u16 kws_peak_win[KWS_PEAK_WIN_FRAMES];
-static int kws_peak_win_idx;
-
-/* 10s 打印一次最大单帧峰值，用于判断远场是信号太小还是模型没识别：
- * 正常说话应明显高于环境底噪（静音一般 <200）。 */
-#ifndef CONFIG_STORY_KWS_LEVEL_LOG
-#define CONFIG_STORY_KWS_LEVEL_LOG  1
-#endif
-#if CONFIG_STORY_KWS_LEVEL_LOG
-static u32 kws_meter_cnt;
-static u32 kws_meter_peak;
-#endif
-
 #ifdef CONFIG_AEC_ENC_ENABLE
 
 /*aec module enable bit define*/
@@ -295,11 +274,10 @@ static void aisp_task(void *priv)
         time = timer_get_ms();
         ret = jl_far_kws_model_process(kws, model, (u8 *)near_data_buf, sizeof(near_data_buf));
 
-        /* 每帧记录峰值，唤醒判定用最近 1s 的最大值：模型命中帧可能
-           正好落在字间弱音节，单帧峰值做门限会把远场唤醒误杀。 */
-        {
+        /* 0/1 是唤醒词（小杰小杰 / 小杰同学）。用峰值过滤静音，
+           避免模型把"未检测到"返回 0 时误触发。 */
+        if (ret >= 0 && ret <= 2) {
             int peak = 0;
-            u32 win_peak = 0;
 
             for (int i = 0; i < ONCE_SR_POINTS; i++) {
                 int v = near_data_buf[i];
@@ -310,37 +288,14 @@ static void aisp_task(void *priv)
                     peak = v;
                 }
             }
-            kws_peak_win[kws_peak_win_idx] = (u16)peak;
-            kws_peak_win_idx = (kws_peak_win_idx + 1) % KWS_PEAK_WIN_FRAMES;
-#if CONFIG_STORY_KWS_LEVEL_LOG
-            if ((u32)peak > kws_meter_peak) {
-                kws_meter_peak = peak;
-            }
-            if (++kws_meter_cnt >= 1000) {
-                printf("[KWS] 10s peak=%u\n", kws_meter_peak);
-                kws_meter_cnt = 0;
-                kws_meter_peak = 0;
-            }
-#endif
-
-            /* 0/1 是唤醒词（小杰小杰 / 小杰同学）。用窗口峰值过滤静音，
-               避免模型把"未检测到"返回 0 时误触发。 */
-            if (ret >= 0 && ret <= 2) {
-                for (int i = 0; i < KWS_PEAK_WIN_FRAMES; i++) {
-                    if (kws_peak_win[i] > win_peak) {
-                        win_peak = kws_peak_win[i];
-                    }
+            if (peak > 600) {
+                printf("[KWS] wake word ret=%d peak=%d\n", ret, peak);
+                aisp_suspend();
+                if (app_wake_word_detected) {
+                    app_wake_word_detected(ret);
                 }
-                if (win_peak > CONFIG_STORY_KWS_PEAK_GATE) {
-                    printf("[KWS] wake word ret=%d peak=%d win_peak=%u\n",
-                           ret, peak, win_peak);
-                    aisp_suspend();
-                    if (app_wake_word_detected) {
-                        app_wake_word_detected(ret);
-                    }
-                    jl_far_kws_model_reset(kws);
-                    continue;
-                }
+                jl_far_kws_model_reset(kws);
+                continue;
             }
         }
 
@@ -526,13 +481,6 @@ void aisp_resume(void)
     if (__this->run_flag) {
         return;
     }
-    /* 重新开麦时清掉上一轮的峰值窗口，避免用旧声音通过门限 */
-    memset(kws_peak_win, 0, sizeof(kws_peak_win));
-    kws_peak_win_idx = 0;
-#if CONFIG_STORY_KWS_LEVEL_LOG
-    kws_meter_cnt = 0;
-    kws_meter_peak = 0;
-#endif
     __this->run_flag = 1;
     os_sem_set(&__this->sem, 0);
     os_sem_post(&__this->sem);
@@ -619,14 +567,6 @@ void aisp_resume(void)
     }
 #endif
 
-#ifdef CONFIG_ALL_ADC_CHANNEL_OPEN_ENABLE
-    /* 四路 ADC 全开时，各通道模拟增益需要显式设置；KWS 原来只有
-       enc.volume（ADC 增益）=100，MIC0 模拟增益一直是默认值，远场偏小。 */
-    {
-        extern void adc_multiplex_set_gain(const char *source, u8 channel_bit_map, u8 gain);
-        adc_multiplex_set_gain("mic", BIT(CONFIG_AISP_MIC0_ADC_CHANNEL), CONFIG_AISP_MIC_ADC_GAIN);
-    }
-#endif
     server_request(__this->mic_enc, AUDIO_REQ_ENC, &req);
 
 #ifndef CONFIG_SXY_QYAI_ENABLE

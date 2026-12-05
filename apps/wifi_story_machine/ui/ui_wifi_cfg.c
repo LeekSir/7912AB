@@ -1499,7 +1499,7 @@ static void wf_wake_poll(void)
             return;     /* 已经在会话里，忽略残留唤醒请求 */
         }
         if (story_voice_get_state() == STORY_VOICE_STATE_READY &&
-            story_voice_start_talk_beep() == 0) {
+            story_voice_start_talk() == 0) {
             wf_wake_session = 1;
             wf_wake_resume_pending = 0;
             printf("WIFI_CFG: wake word -> listen\n");
@@ -1530,9 +1530,6 @@ static void wf_wake_poll(void)
         } else if (now - wf_wake_resume_ms > wait_ms) {
             wf_wake_session = 0;
             wf_wake_resume_pending = 0;
-            /* 强制再刷一次豆包页状态：回答结束的下一次重绘可能和音频播放
-               抢总线被丢掉，避免屏幕停在"思考中" */
-            wf_rt_state_shown = -1;
             aisp_resume();
             printf("WIFI_CFG: wake kws resume\n");
         }
