@@ -1145,10 +1145,13 @@ void board_early_init()
        DAC 解码器先打开的场景下采到全零。音频已启用，恢复早期初始化。 */
     dac_early_init(0, dac_data.differ_output ? (dac_data.ch_num > 1 ? 0xf : 0x3): dac_data.hw_channel, 1000);
 #endif
-    /* SD 卡电源 PW_EN = PA4，高电平使能；早于 SD 驱动初始化，保证上电时序 */
-    gpio_direction_output(IO_PORTA_04, 1);
+#ifndef SD_PW_EN_LEVEL
+#define SD_PW_EN_LEVEL 1
+#endif
+    /* SD 卡电源 PW_EN = PA4；极性可用 SD_PW_EN_LEVEL 覆盖做排除测试 */
+    gpio_direction_output(IO_PORTA_04, SD_PW_EN_LEVEL);
     mdelay(10);
-    printf("SD: PW_EN PA4=%d\n", gpio_read(IO_PORTA_04));
+    printf("SD: PW_EN PA4=%d (level=%d)\n", gpio_read(IO_PORTA_04), SD_PW_EN_LEVEL);
     devices_init();
 }
 

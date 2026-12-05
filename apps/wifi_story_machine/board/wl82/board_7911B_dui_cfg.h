@@ -13,8 +13,9 @@
 #define TCFG_DAC_MUTE_VALUE                 0
 #define PORT_VCC33_CTRL_IO                  IO_PORTA_09
 
+#define SD_PW_EN_LEVEL                      0	/* SD PW_EN(PA4) 极性：0=低有效，1=高有效（排除测试） */
 #define TCFG_SD_POWER_ENABLE                0
-#define TCFG_SD_PORTS                       'D'			//SD0/SD1的ABCD组; 7912AB PA10~PA5 属于 D 组(与已验证 DEVELOP 配置一致)
+#define TCFG_SD_PORTS                       'D'  /* SD0 group D (verified DEVELOP config) */
 #define TCFG_SD_DAT_WIDTH                   1			//1:单线模式, 4:四线模式
 #define TCFG_SD_DET_MODE                    SD_CLK_DECT	//检测模式:命令检测，时钟检测，IO检测
 #define TCFG_SD_DET_IO                      IO_PORTA_01	//SD_DET_MODE为SD_IO_DECT时有效
