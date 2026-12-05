@@ -257,6 +257,15 @@ static void story_bringup_hb(void *p)
         os_time_dly(100);
     }
 }
+
+/* SD 挂载放后台：无卡时 CMD1 会重试 ~10s，不能卡住开机/电源键确认流程 */
+static void sd_mount_task(void *p)
+{
+    (void)p;
+    os_time_dly(300);   /* 3s：等电源键长按确认开机 */
+    extern void dev_manager_init(void);
+    dev_manager_init();
+}
 #endif
 
 #ifdef CONFIG_STORY_AUDIO_TEST
@@ -514,9 +523,8 @@ void app_main()
 {
 #ifdef CONFIG_STORY_BRINGUP
     puts("------------- wifi_story_machine app main (STAGE1 BRINGUP) -------------\n");
-    /* 存储管理：TCFG_SD_ALWAY_ONLINE_ENABLE 下开机挂载 sd0，供 SD 升级/文件访问 */
-    extern void dev_manager_init(void);
-    dev_manager_init();
+    /* SD 挂载放后台，避免 SD 超时阻塞开机和电源键 */
+    thread_fork("sd_mount", 20, 1024, 0, 0, sd_mount_task, NULL);
     os_task_create(story_bringup_hb, NULL, 10, 1024, 0, "story_bringup_hb");
 #ifdef CONFIG_STORY_AUDIO_TEST
     os_task_create(story_mic_test_task, NULL, 11, 2048, 0, "story_mic_test");
