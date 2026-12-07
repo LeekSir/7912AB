@@ -474,6 +474,9 @@
 //*********************************************************************************//
 //                                  路径配置                                       //
 //*********************************************************************************//
+/* SD 卡兼容：允许操作 MMC/老 SD 卡（CMD8/CMD55 不响应时 SDK 会提示打开） */
+#define TCFG_SDX_CAN_OPERATE_MMC_CARD        1
+
 #if TCFG_SD0_ENABLE
 #define CONFIG_STORAGE_PATH 	"storage/sd0"  //定义对应SD0的路径
 #define SDX_DEV					"sd0"
@@ -521,6 +524,18 @@
 
 #define CONFIG_DOUBLE_BANK_ENABLE           0//1: 双备份方式升级 0:单备份方式升级
 
+/* 网络 OTA：豆包页"升级"按钮直接从 URL 拉 update.ufw 并升级（单备份）。
+   CONFIG_OTA_FW_URL 填服务端 UFW 直链；空字符串时按钮提示“未配置升级地址”。
+   传输用 http_ops（支持 http/https + Range），升级走 NET_UFW_UPDATA。 */
+#ifndef CONFIG_OTA_NET_UPDATE
+#define CONFIG_OTA_NET_UPDATE               1
+#endif
+#ifndef CONFIG_OTA_FW_URL
+#define CONFIG_OTA_FW_URL                   ""
+#endif
+
+/* SD 卡升级：豆包页"升级"按钮 -> dev_update 打开 storage/sd0/C/update.ufw */
+#define CONFIG_SD_UPDATE_ENABLE             1
 #define CONFIG_UPGRADE_FILE_NAME            "update.ufw"
 #define CONFIG_UPGRADE_PATH                 CONFIG_ROOT_PATH\
 											CONFIG_UPGRADE_FILE_NAME	//备份方式升级
@@ -729,6 +744,9 @@
 #define TUYA_DEMO_EN              			0
 #else
 #define RCSP_MODE				            0 //RCSP_MODE_OFF
+/* 非 RCSP 配置也启用存储管理，用于 SD 卡挂载/SD 升级 */
+#define TCFG_DEV_MANAGER_ENABLE             1
+#define TCFG_SD_ALWAY_ONLINE_ENABLE         1
 #define	ANCS_CLIENT_EN			 			0
 #define	BLE_CLIENT_EN 			 			0
 #define AI_APP_PROTOCOL           			0

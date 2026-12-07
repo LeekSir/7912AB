@@ -94,8 +94,10 @@ const struct task_info task_info_table[] = {
     {"uac_record1",         26,      512,   0     },
 #if (RCSP_MODE)
     {"rcsp",            	4,       768,   128  },
-    {"dev_mg",              3,       512,   512  },
 #endif//RCSP_MODE
+#if (TCFG_DEV_MANAGER_ENABLE)
+    {"dev_mg",              3,       512,   512  },
+#endif
 #if (TCFG_DEV_MANAGER_ENABLE)
     {"file_bs",              1,       768,   0  },
     {"ftran_back",           1,       512,   0  },
@@ -512,6 +514,7 @@ void app_main()
 {
 #ifdef CONFIG_STORY_BRINGUP
     puts("------------- wifi_story_machine app main (STAGE1 BRINGUP) -------------\n");
+    /* SD 不在开机时挂载：卡异常会拖住启动/电源键，改为豆包页“升级”按需初始化 */
     os_task_create(story_bringup_hb, NULL, 10, 1024, 0, "story_bringup_hb");
 #ifdef CONFIG_STORY_AUDIO_TEST
     os_task_create(story_mic_test_task, NULL, 11, 2048, 0, "story_mic_test");

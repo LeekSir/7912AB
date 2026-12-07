@@ -185,6 +185,7 @@ INCLUDES := \
 	-I../../../../apps/common/ui/include \
 	-I../../../../apps/common/config/include \
 	-I../../../../apps/common/system \
+	-I../../../../apps/common/dev_manager \
 	-I../../../../include_lib/utils/ui \
 	-I../../../../include_lib/driver/device/video \
 	-I../../../../include_lib/net \
@@ -609,6 +610,9 @@ c_SRC_FILES := \
 	../../../../apps/common/usb/usb_config.c \
 	../../../../apps/common/usb/usb_epbuf_manager.c \
 	../../../../apps/common/usb/usb_host_config.c \
+	../../../../apps/common/dev_manager/dev_manager.c \
+	../../../../apps/common/dev_manager/dev_reg.c \
+	../../../../apps/common/dev_manager/dev_update.c \
 	../../../../apps/wifi_story_machine/app_main.c \
 	../../../../apps/wifi_story_machine/app_music.c \
 	../../../../apps/wifi_story_machine/app_music_dui.c \
@@ -628,6 +632,7 @@ c_SRC_FILES := \
 	../../../../apps/wifi_story_machine/ui/ui_demo_slide.c \
 	../../../../apps/wifi_story_machine/ui/ui_touch_target.c \
 	../../../../apps/wifi_story_machine/ui/ui_wifi_cfg.c \
+	../../../../apps/wifi_story_machine/ota/net_ota_update.c \
 	../../../../apps/wifi_story_machine/ui/ui_demo_assets.c \
 	../../../../apps/wifi_story_machine/ui/ui_boot_assets.c \
 	../../../../apps/wifi_story_machine/video/camera_lcd_demo.c \
