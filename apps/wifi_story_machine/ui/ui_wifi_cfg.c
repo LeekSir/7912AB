@@ -28,6 +28,7 @@
 #include "dev_manager.h"
 #include "dev_update.h"
 #include "update/update.h"
+#include "../ota/net_ota_update.h"
 
 #if defined(CONFIG_BOARD_7912AB) && TCFG_LCD_JD9853_ENABLE && CONFIG_STORY_UI_WIFI_CFG
 
@@ -166,6 +167,11 @@ static int wf_pwd_len;
 
 static char wf_status[64];
 static u16 wf_status_color;
+
+#if CONFIG_OTA_NET_UPDATE
+static int wf_ota_state_shown = -1; /* 豆包页当前显示的网络升级状态 */
+static int wf_ota_pct_shown = -1;   /* 当前显示的下载百分比 */
+#endif
 
 static int wf_rt_state_shown = -1;  /* 豆包页当前显示的语音 agent 状态 */
 static int wf_talk_press;           /* 豆包页按住说话中 */
@@ -747,7 +753,7 @@ static void wf_draw_doubao(void)
         wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 176, buf, C_TEXT_DIM);
     }
 
-    /* 右上角：SD 卡升级入口 */
+    /* 右上角：网络 / SD 卡升级入口 */
     wf_button(WF_DB_UPG_X, WF_DB_UPG_Y, WF_DB_UPG_W, WF_DB_UPG_H, "升级",
               wf_press_btn == WF_BTN_UPGRADE ? C_ROW_SEL : C_ROW, C_TEXT);
 
@@ -998,6 +1004,53 @@ static bool wf_net_ready(void)
     return true;
 }
 
+#if CONFIG_OTA_NET_UPDATE
+/* 豆包页"升级"：从服务端直链拉 update.ufw，走单备份网络升级 */
+static void wf_net_update_start(void)
+{
+    int ret;
+
+    wf_status[0] = 0;
+    wf_status_color = C_TEXT_DIM;
+
+    if (!CONFIG_OTA_FW_URL[0]) {
+        snprintf(wf_status, sizeof(wf_status), "未配置升级地址");
+        wf_status_color = C_ERR;
+        wf_draw_doubao();
+        return;
+    }
+
+    if (!wf_net_ready()) {
+        snprintf(wf_status, sizeof(wf_status), "请先连接WiFi");
+        wf_status_color = C_ERR;
+        wf_draw_doubao();
+        return;
+    }
+
+    /* 升级期间不要唤醒/放音，避免抢 CPU 和网络 */
+    story_voice_stop_talk();
+    if (wf_kws_ok) {
+        aisp_suspend();
+    }
+
+    wf_ota_state_shown = -1;
+    wf_ota_pct_shown = -1;
+    snprintf(wf_status, sizeof(wf_status), "正在连接升级服务器...");
+    wf_status_color = C_TEXT_DIM;
+    wf_draw_doubao();
+
+    ret = net_ota_update_start(CONFIG_OTA_FW_URL);
+    if (ret) {
+        snprintf(wf_status, sizeof(wf_status), "升级启动失败(%d)", ret);
+        wf_status_color = C_ERR;
+        printf("WIFI_CFG: net ota start fail %d\n", ret);
+        wf_draw_doubao();
+    } else {
+        printf("WIFI_CFG: net ota start\n");
+    }
+}
+#endif /* CONFIG_OTA_NET_UPDATE */
+
 static void wf_conn_poll(void)
 {
     u32 now = timer_get_ms();
@@ -1204,7 +1257,11 @@ static void wf_on_tap(int x, int y)
     case WF_PAGE_DOUBAO:
         if (y >= WF_DB_UPG_Y && y < WF_DB_UPG_Y + WF_DB_UPG_H &&
             x >= WF_DB_UPG_X && x < WF_DB_UPG_X + WF_DB_UPG_W) {
+#if CONFIG_OTA_NET_UPDATE
+            wf_net_update_start();
+#else
             wf_sd_update_start();
+#endif
             break;
         }
         if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H) {
@@ -1705,6 +1762,36 @@ static void wf_task(void *p)
             if (wf_page == WF_PAGE_DOUBAO &&
                 story_voice_get_state() != wf_rt_state_shown) {
                 wf_draw_doubao();
+            }
+#endif
+#if CONFIG_OTA_NET_UPDATE
+            /* 网络升级进度（只在百分比变化时重绘，避免刷屏） */
+            if (wf_page == WF_PAGE_DOUBAO) {
+                u8 ota_st = NET_OTA_STATE_IDLE;
+                u8 ota_pct = 0;
+                int ota_err = 0;
+
+                net_ota_update_get_status(&ota_st, &ota_pct, &ota_err);
+                if (ota_st != wf_ota_state_shown ||
+                    (ota_st == NET_OTA_STATE_DOWNLOADING && ota_pct != wf_ota_pct_shown)) {
+                    wf_ota_state_shown = ota_st;
+                    wf_ota_pct_shown = ota_pct;
+                    if (ota_st == NET_OTA_STATE_DOWNLOADING) {
+                        snprintf(wf_status, sizeof(wf_status), "正在下载升级包 %d%%", ota_pct);
+                        wf_status_color = C_TEXT_DIM;
+                        wf_draw_doubao();
+                    } else if (ota_st == NET_OTA_STATE_DONE) {
+                        snprintf(wf_status, sizeof(wf_status), "升级中，请勿断电");
+                        wf_status_color = C_OK;
+                        wf_draw_doubao();
+                    } else if (ota_st == NET_OTA_STATE_FAIL) {
+                        snprintf(wf_status, sizeof(wf_status), "升级失败(%d)", ota_err);
+                        wf_status_color = C_ERR;
+                        wf_draw_doubao();
+                        net_ota_update_reset();
+                        wf_ota_state_shown = NET_OTA_STATE_IDLE;
+                    }
+                }
             }
 #endif
             os_time_dly(2);     /* 20ms */

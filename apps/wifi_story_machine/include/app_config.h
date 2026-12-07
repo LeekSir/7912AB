@@ -518,6 +518,16 @@
 
 #define CONFIG_DOUBLE_BANK_ENABLE           0//1: 双备份方式升级 0:单备份方式升级
 
+/* 网络 OTA：豆包页"升级"按钮直接从 URL 拉 update.ufw 并升级（单备份）。
+   CONFIG_OTA_FW_URL 填服务端 UFW 直链；空字符串时按钮提示“未配置升级地址”。
+   传输用 http_ops（支持 http/https + Range），升级走 NET_UFW_UPDATA。 */
+#ifndef CONFIG_OTA_NET_UPDATE
+#define CONFIG_OTA_NET_UPDATE               1
+#endif
+#ifndef CONFIG_OTA_FW_URL
+#define CONFIG_OTA_FW_URL                   ""
+#endif
+
 /* SD 卡升级：豆包页"升级"按钮 -> dev_update 打开 storage/sd0/C/update.ufw */
 #define CONFIG_SD_UPDATE_ENABLE             1
 #define CONFIG_UPGRADE_FILE_NAME            "update.ufw"

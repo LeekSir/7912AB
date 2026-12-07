@@ -625,6 +625,7 @@ c_SRC_FILES := \
 	../../../../apps/wifi_story_machine/ui/ui_demo_slide.c \
 	../../../../apps/wifi_story_machine/ui/ui_touch_target.c \
 	../../../../apps/wifi_story_machine/ui/ui_wifi_cfg.c \
+	../../../../apps/wifi_story_machine/ota/net_ota_update.c \
 	../../../../apps/wifi_story_machine/ui/ui_demo_assets.c \
 	../../../../apps/wifi_story_machine/ui/ui_boot_assets.c \
 	../../../../apps/wifi_story_machine/video/camera_lcd_demo.c \
