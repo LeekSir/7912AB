@@ -433,6 +433,7 @@ c_SRC_FILES := \
 	../../../../apps/wifi_story_machine/llm/volc_rt.c \
 	../../../../apps/wifi_story_machine/llm/jd_voice.c \
 	../../../../apps/wifi_story_machine/llm/qwen_rt.c \
+	../../../../apps/wifi_story_machine/llm/story_voice.c \
 	../../../../apps/common/asr/aisp/aisp.c \
 	../../../../apps/common/asr/jlkws/jlkws.c \
 	../../../../apps/common/asr/roobo/roobo.c \

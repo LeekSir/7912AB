@@ -52,6 +52,8 @@
 /* ---------------- 状态 ---------------- */
 
 static volatile int vr_state = VOLC_RT_STATE_IDLE;
+static volatile int vr_active;
+static volatile int vr_quiesced = 1;
 static volatile int vr_inited;
 static volatile int vr_talk_req;        /* 1=开始说话，-1=结束说话 */
 static volatile int vr_session_ok;
@@ -243,6 +245,19 @@ static void vr_pcm_close(vr_pcm_t *h)
         free(h->cache);
     }
     free(h);
+}
+
+static void vr_pcm_abort(vr_pcm_t *h)
+{
+    if (!h) {
+        return;
+    }
+    /* 只唤醒并标记停止，不释放句柄：先让 recv 线程退出，再 ws_close/close */
+    h->run = 0;
+    os_sem_set(&h->w_sem, 0);
+    os_sem_post(&h->w_sem);
+    os_sem_set(&h->r_sem, 0);
+    os_sem_post(&h->r_sem);
 }
 
 static vr_pcm_t *vr_pcm_open(void)
@@ -628,6 +643,7 @@ static void vr_ws_recv_cb(u8 *buf, u32 len, u8 type)
     }
 }
 
+
 static int vr_ws_connect(void)
 {
     int inited = 0;
@@ -702,17 +718,13 @@ static void vr_ws_close(void)
         return;
     }
 
+    /* 参考 SDK e2e_demo：KILL_REQ 不等待，随后 _exit 关 socket，
+       recv 线程会在阻塞读返回后退出；用 KILL_WAIT 会卡死 */
     if (vr_ws->recv_thread_id) {
-        if (vr_ws->websocket_valid == ESTABLISHED) {
-            thread_kill(&vr_ws->recv_thread_id, KILL_WAIT);
-        } else {
-            /* 连接断开时 recv 线程已自行退出；再对已死线程 KILL_WAIT
-               会触发 OS "thread can't kill" 死循环，这里只等它跑完退出路径 */
-            msleep(20);
-        }
+        thread_kill(&vr_ws->recv_thread_id, KILL_REQ);
     }
     if (vr_ws->ping_thread_id) {
-        thread_kill(&vr_ws->ping_thread_id, KILL_WAIT);
+        thread_kill(&vr_ws->ping_thread_id, KILL_REQ);
     }
 
     vr_ws->_exit(vr_ws);
@@ -851,6 +863,9 @@ static void vr_run_loop(void)
     int resp_retries = 0;
 
     while (vr_ws) {
+        if (!vr_active) {
+            return;
+        }
         if (vr_ws->websocket_valid != ESTABLISHED) {
             printf("%s disconnected\n", VR_TAG);
             return;
@@ -970,6 +985,29 @@ static void vr_task(void *p)
     printf("%s task start\n", VR_TAG);
 
     while (1) {
+        if (!vr_active) {
+            if (vr_ws) {
+                vr_state = VOLC_RT_STATE_IDLE;
+                if (vr_pcm) {
+                    vr_pcm_abort(vr_pcm);
+                }
+                vr_ws_close();
+                vr_mic_close();
+                if (vr_pcm) {
+                    vr_pcm_close(vr_pcm);
+                    vr_pcm = NULL;
+                }
+            }
+            if (vr_state != VOLC_RT_STATE_IDLE) {
+                vr_state = VOLC_RT_STATE_IDLE;
+            }
+            if (!vr_active) {
+                vr_quiesced = 1;
+            }
+            msleep(200);
+            continue;
+        }
+
         if (wifi_get_sta_connect_state() != WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
             if (vr_state != VOLC_RT_STATE_IDLE) {
                 vr_state = VOLC_RT_STATE_IDLE;
@@ -981,6 +1019,10 @@ static void vr_task(void *p)
         if (!vr_ws) {
             vr_state = VOLC_RT_STATE_CONNECTING;
             if (vr_ws_connect() == 0 && vr_session_setup() == 0) {
+                if (!vr_active) {
+                    vr_ws_close();
+                    continue;
+                }
                 vr_pcm = vr_pcm_open();
                 if (vr_pcm) {
                     vr_state = VOLC_RT_STATE_READY;
@@ -1005,6 +1047,10 @@ static void vr_task(void *p)
            访问即将被释放的 PCM 播放句柄 */
         vr_state = VOLC_RT_STATE_IDLE;
 
+        /* 先让可能阻塞在 pcm_write 的 recv 线程退出，再停 WS/释放播放器 */
+        if (vr_pcm) {
+            vr_pcm_abort(vr_pcm);
+        }
         /* 先停 WS 线程（接收回调里会写播放缓存），再关播放器和麦克风 */
         vr_ws_close();
         vr_mic_close();
@@ -1017,6 +1063,19 @@ static void vr_task(void *p)
 }
 
 /* ---------------- 对外接口 ---------------- */
+
+void volc_rt_set_active(int on)
+{
+    if (on) {
+        vr_quiesced = 0;
+    }
+    vr_active = on ? 1 : 0;
+}
+
+int volc_rt_is_quiesced(void)
+{
+    return vr_quiesced;
+}
 
 int volc_rt_init(void)
 {

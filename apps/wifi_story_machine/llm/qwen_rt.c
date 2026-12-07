@@ -52,6 +52,8 @@
 /* ---------------- 状态 ---------------- */
 
 static volatile int qw_state = QWEN_RT_STATE_IDLE;
+static volatile int qw_active;
+static volatile int qw_quiesced = 1;
 static volatile int qw_inited;
 static volatile int qw_talk_req;        /* 1=开始说话，-1=结束说话 */
 static volatile int qw_session_ok;
@@ -245,6 +247,19 @@ static void qw_pcm_close(qw_pcm_t *h)
         free(h->cache);
     }
     free(h);
+}
+
+static void qw_pcm_abort(qw_pcm_t *h)
+{
+    if (!h) {
+        return;
+    }
+    /* 只唤醒并标记停止，不释放句柄：先让 recv 线程退出，再 ws_close/close */
+    h->run = 0;
+    os_sem_set(&h->w_sem, 0);
+    os_sem_post(&h->w_sem);
+    os_sem_set(&h->r_sem, 0);
+    os_sem_post(&h->r_sem);
 }
 
 static qw_pcm_t *qw_pcm_open(void)
@@ -640,6 +655,7 @@ static void qw_ws_recv_cb(u8 *buf, u32 len, u8 type)
     }
 }
 
+
 static int qw_ws_connect(void)
 {
     int inited = 0;
@@ -732,17 +748,13 @@ static void qw_ws_close(void)
         return;
     }
 
+    /* 参考 SDK e2e_demo：KILL_REQ 不等待，随后 _exit 关 socket，
+       recv 线程会在阻塞读返回后退出；用 KILL_WAIT 会卡死 */
     if (qw_ws->recv_thread_id) {
-        if (qw_ws->websocket_valid == ESTABLISHED) {
-            thread_kill(&qw_ws->recv_thread_id, KILL_WAIT);
-        } else {
-            /* 连接断开时 recv 线程已自行退出；再对已死线程 KILL_WAIT
-               会触发 OS "thread can't kill" 死循环，这里只等它跑完退出路径 */
-            msleep(20);
-        }
+        thread_kill(&qw_ws->recv_thread_id, KILL_REQ);
     }
     if (qw_ws->ping_thread_id) {
-        thread_kill(&qw_ws->ping_thread_id, KILL_WAIT);
+        thread_kill(&qw_ws->ping_thread_id, KILL_REQ);
     }
 
     qw_ws->_exit(qw_ws);
@@ -888,6 +900,9 @@ static void qw_run_loop(void)
     int resp_retries = 0;
 
     while (qw_ws) {
+        if (!qw_active) {
+            return;
+        }
         if (qw_ws->websocket_valid != ESTABLISHED) {
             printf("%s disconnected\n", QW_TAG);
             return;
@@ -1015,6 +1030,29 @@ static void qw_task(void *p)
     printf("%s task start\n", QW_TAG);
 
     while (1) {
+        if (!qw_active) {
+            if (qw_ws) {
+                qw_state = QWEN_RT_STATE_IDLE;
+                if (qw_pcm) {
+                    qw_pcm_abort(qw_pcm);
+                }
+                qw_ws_close();
+                qw_mic_close();
+                if (qw_pcm) {
+                    qw_pcm_close(qw_pcm);
+                    qw_pcm = NULL;
+                }
+            }
+            if (qw_state != QWEN_RT_STATE_IDLE) {
+                qw_state = QWEN_RT_STATE_IDLE;
+            }
+            if (!qw_active) {
+                qw_quiesced = 1;
+            }
+            msleep(200);
+            continue;
+        }
+
         if (wifi_get_sta_connect_state() != WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
             if (qw_state != QWEN_RT_STATE_IDLE) {
                 qw_state = QWEN_RT_STATE_IDLE;
@@ -1026,6 +1064,10 @@ static void qw_task(void *p)
         if (!qw_ws) {
             qw_state = QWEN_RT_STATE_CONNECTING;
             if (qw_ws_connect() == 0 && qw_session_setup() == 0) {
+                if (!qw_active) {
+                    qw_ws_close();
+                    continue;
+                }
                 qw_pcm = qw_pcm_open();
                 if (qw_pcm) {
                     qw_state = QWEN_RT_STATE_READY;
@@ -1050,6 +1092,10 @@ static void qw_task(void *p)
            访问即将被释放的 PCM 播放句柄 */
         qw_state = QWEN_RT_STATE_IDLE;
 
+        /* 先让可能阻塞在 pcm_write 的 recv 线程退出，再停 WS/释放播放器 */
+        if (qw_pcm) {
+            qw_pcm_abort(qw_pcm);
+        }
         /* 先停 WS 线程（接收回调里会写播放缓存），再关播放器和麦克风 */
         qw_ws_close();
         qw_mic_close();
@@ -1062,6 +1108,19 @@ static void qw_task(void *p)
 }
 
 /* ---------------- 对外接口 ---------------- */
+
+void qwen_rt_set_active(int on)
+{
+    if (on) {
+        qw_quiesced = 0;
+    }
+    qw_active = on ? 1 : 0;
+}
+
+int qwen_rt_is_quiesced(void)
+{
+    return qw_quiesced;
+}
 
 int qwen_rt_init(void)
 {

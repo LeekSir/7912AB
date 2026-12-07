@@ -59,6 +59,8 @@ static volatile int jd_token_1004;
 /* ---------------- 状态 ---------------- */
 
 static volatile int jd_state = JD_VOICE_STATE_IDLE;
+static volatile int jd_active;
+static volatile int jd_quiesced = 1;
 static volatile int jd_inited;
 static volatile int jd_talk_req;        /* 1=开始说话，-1=结束说话 */
 static volatile int jd_session_ok;
@@ -171,6 +173,19 @@ static void jd_pcm_close(jd_pcm_t *h)
         free(h->cache);
     }
     free(h);
+}
+
+static void jd_pcm_abort(jd_pcm_t *h)
+{
+    if (!h) {
+        return;
+    }
+    /* 只唤醒并标记停止，不释放句柄：先让 recv 线程退出，再 ws_close/close */
+    h->run = 0;
+    os_sem_set(&h->w_sem, 0);
+    os_sem_post(&h->w_sem);
+    os_sem_set(&h->r_sem, 0);
+    os_sem_post(&h->r_sem);
 }
 
 static jd_pcm_t *jd_pcm_open(void)
@@ -832,6 +847,7 @@ static int jd_prepare_auth(void)
     return 0;
 }
 
+
 static int jd_ws_connect(void)
 {
     int inited = 0;
@@ -915,15 +931,13 @@ static void jd_ws_close(void)
         return;
     }
 
+    /* 参考 SDK e2e_demo：KILL_REQ 不等待，随后 _exit 关 socket，
+       recv 线程会在阻塞读返回后退出；用 KILL_WAIT 会卡死 */
     if (jd_ws->recv_thread_id) {
-        if (jd_ws->websocket_valid == ESTABLISHED) {
-            thread_kill(&jd_ws->recv_thread_id, KILL_WAIT);
-        } else {
-            msleep(20);
-        }
+        thread_kill(&jd_ws->recv_thread_id, KILL_REQ);
     }
     if (jd_ws->ping_thread_id) {
-        thread_kill(&jd_ws->ping_thread_id, KILL_WAIT);
+        thread_kill(&jd_ws->ping_thread_id, KILL_REQ);
     }
 
     jd_ws->_exit(jd_ws);
@@ -1092,6 +1106,9 @@ static void jd_run_loop(void)
     u32 speak_empty_since = 0;
 
     while (jd_ws) {
+        if (!jd_active) {
+            return;
+        }
         if (jd_ws->websocket_valid != ESTABLISHED) {
             printf("%s disconnected\n", JD_TAG);
             return;
@@ -1207,6 +1224,29 @@ static void jd_task(void *p)
     printf("%s task start\n", JD_TAG);
 
     while (1) {
+        if (!jd_active) {
+            if (jd_ws) {
+                jd_state = JD_VOICE_STATE_IDLE;
+                if (jd_pcm) {
+                    jd_pcm_abort(jd_pcm);
+                }
+                jd_ws_close();
+                jd_mic_close();
+                if (jd_pcm) {
+                    jd_pcm_close(jd_pcm);
+                    jd_pcm = NULL;
+                }
+            }
+            if (jd_state != JD_VOICE_STATE_IDLE) {
+                jd_state = JD_VOICE_STATE_IDLE;
+            }
+            if (!jd_active) {
+                jd_quiesced = 1;
+            }
+            msleep(200);
+            continue;
+        }
+
         if (wifi_get_sta_connect_state() != WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
             if (jd_state != JD_VOICE_STATE_IDLE) {
                 jd_state = JD_VOICE_STATE_IDLE;
@@ -1218,6 +1258,10 @@ static void jd_task(void *p)
         if (!jd_ws) {
             jd_state = JD_VOICE_STATE_CONNECTING;
             if (jd_prepare_auth() == 0 && jd_ws_connect() == 0) {
+                if (!jd_active) {
+                    jd_ws_close();
+                    continue;
+                }
                 /* 先开播放器：欢迎语可能在 session update 期间就下发 */
                 jd_pcm = jd_pcm_open();
                 if (jd_pcm && jd_session_setup() == 0) {
@@ -1247,6 +1291,10 @@ static void jd_task(void *p)
            访问即将被释放的 PCM 播放句柄 */
         jd_state = JD_VOICE_STATE_IDLE;
 
+        /* 先让可能阻塞在 pcm_write 的 recv 线程退出，再停 WS/释放播放器 */
+        if (jd_pcm) {
+            jd_pcm_abort(jd_pcm);
+        }
         /* 先停 WS 线程（接收回调里会写播放缓存），再关播放器和麦克风 */
         jd_ws_close();
         jd_mic_close();
@@ -1260,13 +1308,26 @@ static void jd_task(void *p)
 
 /* ---------------- 对外接口 ---------------- */
 
+void jd_voice_set_active(int on)
+{
+    if (on) {
+        jd_quiesced = 0;
+    }
+    jd_active = on ? 1 : 0;
+}
+
+int jd_voice_is_quiesced(void)
+{
+    return jd_quiesced;
+}
+
 int jd_voice_init(void)
 {
     if (jd_inited) {
         return 0;
     }
     jd_inited = 1;
-    return thread_fork("jd_voice", 15, 2048, 0, NULL, jd_task, NULL);
+    return thread_fork("jd_voice", 15, 4096, 0, NULL, jd_task, NULL);
 }
 
 int jd_voice_start_talk(void)

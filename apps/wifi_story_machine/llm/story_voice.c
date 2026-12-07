@@ -1,0 +1,306 @@
+/* 语音 agent 运行时调度：豆包 / 千问 / 京东
+ *
+ * 三个 agent 各自有常驻任务，但默认处于 inactive（休眠）状态；
+ * 同一时刻只激活一个，切换时先把旧 agent 停到 IDLE，再激活新的。
+ */
+
+#include "system/includes.h"
+#include "app_config.h"
+#include "story_voice.h"
+#include "volc_rt.h"
+#include "qwen_rt.h"
+#include "jd_voice.h"
+
+#if STORY_VOICE_ENABLE
+
+#define SV_TAG                      "[STORY_VOICE]"
+#define SV_SWITCH_TIMEOUT_MS        15000
+
+static volatile int sv_inited;
+static volatile int sv_selected = STORY_VOICE_PLATFORM_DEFAULT;
+static volatile int sv_pending = -1;
+static volatile int sv_switching;
+static int sv_task_id;
+
+/* ---------------- agent 分发 ---------------- */
+
+static void sv_agent_set_active(int platform, int on)
+{
+    switch (platform) {
+    case STORY_VOICE_PLATFORM_VOLC:
+        volc_rt_set_active(on);
+        break;
+    case STORY_VOICE_PLATFORM_QWEN:
+        qwen_rt_set_active(on);
+        break;
+    case STORY_VOICE_PLATFORM_JD:
+        jd_voice_set_active(on);
+        break;
+    default:
+        break;
+    }
+}
+
+static int sv_agent_state(int platform)
+{
+    switch (platform) {
+    case STORY_VOICE_PLATFORM_VOLC:
+        return volc_rt_get_state();
+    case STORY_VOICE_PLATFORM_QWEN:
+        return qwen_rt_get_state();
+    case STORY_VOICE_PLATFORM_JD:
+        return jd_voice_get_state();
+    default:
+        return STORY_VOICE_STATE_IDLE;
+    }
+}
+
+static int sv_agent_playing(int platform)
+{
+    switch (platform) {
+    case STORY_VOICE_PLATFORM_VOLC:
+        return volc_rt_is_playing();
+    case STORY_VOICE_PLATFORM_QWEN:
+        return qwen_rt_is_playing();
+    case STORY_VOICE_PLATFORM_JD:
+        return jd_voice_is_playing();
+    default:
+        return 0;
+    }
+}
+
+static int sv_agent_quiesced(int platform)
+{
+    switch (platform) {
+    case STORY_VOICE_PLATFORM_VOLC:
+        return volc_rt_is_quiesced();
+    case STORY_VOICE_PLATFORM_QWEN:
+        return qwen_rt_is_quiesced();
+    case STORY_VOICE_PLATFORM_JD:
+        return jd_voice_is_quiesced();
+    default:
+        return 1;
+    }
+}
+
+static int sv_agent_start_talk(int platform)
+{
+    switch (platform) {
+    case STORY_VOICE_PLATFORM_VOLC:
+        return volc_rt_start_talk();
+    case STORY_VOICE_PLATFORM_QWEN:
+        return qwen_rt_start_talk();
+    case STORY_VOICE_PLATFORM_JD:
+        return jd_voice_start_talk();
+    default:
+        return -1;
+    }
+}
+
+static int sv_agent_start_talk_beep(int platform)
+{
+    switch (platform) {
+    case STORY_VOICE_PLATFORM_VOLC:
+        return volc_rt_start_talk_beep();
+    case STORY_VOICE_PLATFORM_QWEN:
+        return qwen_rt_start_talk_beep();
+    case STORY_VOICE_PLATFORM_JD:
+        return jd_voice_start_talk_beep();
+    default:
+        return -1;
+    }
+}
+
+static int sv_agent_stop_talk(int platform)
+{
+    switch (platform) {
+    case STORY_VOICE_PLATFORM_VOLC:
+        return volc_rt_stop_talk();
+    case STORY_VOICE_PLATFORM_QWEN:
+        return qwen_rt_stop_talk();
+    case STORY_VOICE_PLATFORM_JD:
+        return jd_voice_stop_talk();
+    default:
+        return -1;
+    }
+}
+
+static const char *sv_agent_state_str(int platform)
+{
+    switch (platform) {
+    case STORY_VOICE_PLATFORM_VOLC:
+        return volc_rt_state_str();
+    case STORY_VOICE_PLATFORM_QWEN:
+        return qwen_rt_state_str();
+    case STORY_VOICE_PLATFORM_JD:
+        return jd_voice_state_str();
+    default:
+        return "网络未就绪";
+    }
+}
+
+/* ---------------- 切换任务 ---------------- */
+
+static void sv_task(void *p)
+{
+    (void)p;
+    printf("%s task start\n", SV_TAG);
+
+    while (1) {
+        int to = sv_pending;
+
+        if (to >= 0 && to < STORY_VOICE_PLATFORM_NUM) {
+            int from;
+
+            sv_pending = -1;
+            from = sv_selected;
+            if (to == from) {
+                sv_switching = 0;
+                continue;
+            }
+
+            printf("%s switch %s -> %s\n", SV_TAG,
+                   story_voice_platform_name(from), story_voice_platform_name(to));
+            sv_switching = 1;
+
+            /* 停掉旧平台：先置 inactive，它的任务会在 run_loop 里退出并释放资源 */
+            sv_agent_stop_talk(from);
+            sv_agent_set_active(from, 0);
+
+            for (int i = 0; i < SV_SWITCH_TIMEOUT_MS / 20; i++) {
+                if (sv_agent_quiesced(from) && !sv_agent_playing(from)) {
+                    break;
+                }
+                msleep(20);
+            }
+            if (!sv_agent_quiesced(from)) {
+                printf("%s warn: %s not quiesced before switch\n", SV_TAG,
+                       story_voice_platform_name(from));
+            }
+
+            sv_selected = to;
+            sv_agent_set_active(to, 1);
+            sv_switching = 0;
+            printf("%s switched to %s\n", SV_TAG, story_voice_platform_name(to));
+        }
+
+        msleep(50);
+    }
+}
+
+/* ---------------- 对外接口 ---------------- */
+
+int story_voice_init(void)
+{
+    if (sv_inited) {
+        return 0;
+    }
+    sv_inited = 1;
+
+    /* 三个任务都先 fork 出来，默认不进网，后面按选择激活 */
+    volc_rt_init();
+    qwen_rt_init();
+    jd_voice_init();
+
+    sv_selected = STORY_VOICE_PLATFORM_DEFAULT;
+    sv_agent_set_active(sv_selected, 1);
+    thread_fork("story_voice", 14, 2048, 0, &sv_task_id, sv_task, NULL);
+
+    printf("%s init, default=%s\n", SV_TAG,
+           story_voice_platform_name(sv_selected));
+    return 0;
+}
+
+int story_voice_select(int platform)
+{
+    if (!sv_inited || platform < 0 || platform >= STORY_VOICE_PLATFORM_NUM) {
+        return -1;
+    }
+    if (platform == sv_selected && sv_pending < 0) {
+        return 0;
+    }
+    sv_pending = platform;
+    sv_switching = 1;
+    return 0;
+}
+
+int story_voice_get_platform(void)
+{
+    if (sv_pending >= 0 && sv_pending < STORY_VOICE_PLATFORM_NUM) {
+        return sv_pending;
+    }
+    return sv_selected;
+}
+
+const char *story_voice_platform_name(int platform)
+{
+    switch (platform) {
+    case STORY_VOICE_PLATFORM_VOLC:
+        return "豆包";
+    case STORY_VOICE_PLATFORM_QWEN:
+        return "千问";
+    case STORY_VOICE_PLATFORM_JD:
+        return "京东";
+    default:
+        return "未知";
+    }
+}
+
+int story_voice_start_talk(void)
+{
+    if (!sv_inited || sv_switching || sv_pending >= 0) {
+        return -1;
+    }
+    return sv_agent_start_talk(sv_selected);
+}
+
+int story_voice_start_talk_beep(void)
+{
+    if (!sv_inited || sv_switching || sv_pending >= 0) {
+        return -1;
+    }
+    return sv_agent_start_talk_beep(sv_selected);
+}
+
+int story_voice_stop_talk(void)
+{
+    if (!sv_inited) {
+        return -1;
+    }
+    return sv_agent_stop_talk(sv_selected);
+}
+
+int story_voice_get_state(void)
+{
+    if (!sv_inited) {
+        return STORY_VOICE_STATE_IDLE;
+    }
+    if (sv_switching || sv_pending >= 0) {
+        return STORY_VOICE_STATE_CONNECTING;
+    }
+    return sv_agent_state(sv_selected);
+}
+
+int story_voice_is_playing(void)
+{
+    if (!sv_inited) {
+        return 0;
+    }
+    if (sv_switching || sv_pending >= 0) {
+        return 0;
+    }
+    return sv_agent_playing(sv_selected);
+}
+
+const char *story_voice_state_str(void)
+{
+    if (!sv_inited) {
+        return "网络未就绪";
+    }
+    if (sv_switching || sv_pending >= 0) {
+        return "切换中...";
+    }
+    return sv_agent_state_str(sv_selected);
+}
+
+#endif /* STORY_VOICE_ENABLE */

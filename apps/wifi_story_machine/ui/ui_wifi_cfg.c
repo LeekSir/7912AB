@@ -59,6 +59,12 @@
 #define WF_DB_BTN_Y             204
 #define WF_DB_BTN_H             28
 #define WF_DB_BTN_W             112
+/* 顶部云平台选择：豆包/千问/京东 */
+#define WF_DB_SEL_Y             6
+#define WF_DB_SEL_H             24
+#define WF_DB_SEL_W             80
+#define WF_DB_SEL_X0            24
+#define WF_DB_SEL_GAP           4
 
 /* 颜色（逻辑 RGB565，直接以大端写入 framebuffer） */
 #define C_BG                    0x18E3
@@ -150,6 +156,7 @@ enum {
 static int wf_press_key = -1;   /* 密码页按下的键下标 */
 static int wf_press_row = -1;   /* 列表页按下的 WiFi 索引 */
 static int wf_press_btn = WF_BTN_NONE;
+static int wf_press_platform = -1;  /* 豆包页按下的云平台 */
 static int wf_action_down;      /* 密码键已在按下时执行，松手不再重复 */
 
 static char wf_pwd[65];
@@ -672,8 +679,22 @@ static void wf_draw_doubao(void)
         wf_fill(0, y, WF_W, 1, (u16)((r << 11) | (g << 5) | b));
     }
 
-    /* 标题 */
-    wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 8, STORY_VOICE_NAME, C_TEXT);
+    /* 顶部云平台选择：豆包 / 千问 / 京东 */
+#if STORY_VOICE_ENABLE
+    {
+        int sel = (wf_press_platform >= 0) ? wf_press_platform : story_voice_get_platform();
+
+        for (int i = 0; i < STORY_VOICE_PLATFORM_NUM; i++) {
+            int x = WF_DB_SEL_X0 + i * (WF_DB_SEL_W + WF_DB_SEL_GAP);
+
+            wf_button(x, WF_DB_SEL_Y, WF_DB_SEL_W, WF_DB_SEL_H,
+                      story_voice_platform_name(i),
+                      sel == i ? C_ROW_SEL : C_ROW, C_TEXT);
+        }
+    }
+#else
+    wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 8, "语音助手", C_TEXT);
+#endif
 
     /* 头像：外圈光晕 + 脸 */
     for (int y = -56; y <= 56; y++) {
@@ -1157,6 +1178,7 @@ static void wf_press_clear(void)
     wf_press_key = -1;
     wf_press_row = -1;
     wf_press_btn = WF_BTN_NONE;
+    wf_press_platform = -1;
     wf_action_down = 0;
 }
 
@@ -1213,6 +1235,17 @@ static void wf_press_begin(int x, int y)
         break;
 
     case WF_PAGE_DOUBAO:
+        if (y >= WF_DB_SEL_Y && y < WF_DB_SEL_Y + WF_DB_SEL_H) {
+            for (int i = 0; i < STORY_VOICE_PLATFORM_NUM; i++) {
+                int x0 = WF_DB_SEL_X0 + i * (WF_DB_SEL_W + WF_DB_SEL_GAP);
+
+                if (x >= x0 && x < x0 + WF_DB_SEL_W) {
+                    wf_press_platform = i;
+                    wf_draw_doubao();
+                    return;
+                }
+            }
+        }
         if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H) {
             if (x >= WF_SAFE_X && x < WF_SAFE_X + WF_DB_BTN_W) {
                 wf_press_btn = WF_BTN_BACK_CAROUSEL;
@@ -1234,10 +1267,22 @@ static void wf_press_end(int x, int y, int moved)
 {
     int btn = wf_press_btn;
     int row = wf_press_row;
+    int platform = wf_press_platform;
     int action_down = wf_action_down;
     int page_before = wf_page;
 
     wf_press_clear();
+
+    if (platform >= 0) {
+        if (!moved) {
+            story_voice_select(platform);
+            wf_rt_state_shown = -1;
+            printf("WIFI_CFG: switch voice platform -> %s\n",
+                   story_voice_platform_name(platform));
+        }
+        wf_draw_doubao();
+        return;
+    }
 
     if (action_down) {
         /* 密码键已在按下时执行，松手只清除高亮 */
@@ -1301,7 +1346,8 @@ static void wf_touch_poll(void)
                           ((x >= WF_SAFE_X && x < WF_SAFE_X + WF_DB_BTN_W) ||
                            (x >= WF_W - WF_SAFE_X - WF_DB_BTN_W &&
                             x < WF_W - WF_SAFE_X)));
-            if (!on_btn) {
+            int on_sel = (y >= WF_DB_SEL_Y && y < WF_DB_SEL_Y + WF_DB_SEL_H);
+            if (!on_btn && !on_sel) {
 #if CONFIG_STORY_WAKE_WORD_ENABLE
                 if (wf_kws_ok) {
                     aisp_suspend();

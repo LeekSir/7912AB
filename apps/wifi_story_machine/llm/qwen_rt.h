@@ -14,6 +14,8 @@ enum {
 };
 
 int qwen_rt_init(void);
+void qwen_rt_set_active(int on);
+int qwen_rt_is_quiesced(void);
 int qwen_rt_start_talk(void);
 /* 唤醒用：先播一声本地提示音，再开麦收音 */
 int qwen_rt_start_talk_beep(void);
