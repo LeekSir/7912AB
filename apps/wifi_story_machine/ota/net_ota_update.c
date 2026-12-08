@@ -27,6 +27,9 @@
 #define NET_OTA_RECV_BUF_SIZE   (8 * 1024)
 #define NET_OTA_RECONNECT_MAX   5
 #define NET_OTA_TIMEOUT_MS      15000
+/* SDK 的 http_ops.read() 按自己的 4K 环形缓存长度写目标地址，不保证 <= 请求长度；
+   所有网络读必须落在 >=4K 的暂存区，不能直接写 loader 的小 buffer */
+#define NET_OTA_HTTP_BUF_SIZE   (4 * 1024)
 
 struct net_ota_ctx {
     volatile u8 busy;
@@ -35,13 +38,19 @@ struct net_ota_ctx {
     volatile int err;
     volatile u32 total;
     volatile u32 downloaded;
+    volatile u32 payload_total;     /* loader 通知的升级内容大小 */
+    volatile u32 payload_done;
 
     char url[512];
     httpcli_ctx ctx;
     const struct net_download_ops *ops;
-    u32 pos;            /* 当前 HTTP 流位置 */
+    u32 pos;            /* 已交给 loader 的 HTTP 流位置 */
     u32 want_pos;       /* loader 下一次期望的偏移 */
     u8 connected;
+
+    u8 net_buf[NET_OTA_HTTP_BUF_SIZE];  /* http_ops 读出的数据暂存 */
+    u16 net_len;
+    u16 net_pos;
 };
 
 static struct net_ota_ctx net_ota;
@@ -74,6 +83,8 @@ static int net_ota_http_open_at(struct net_ota_ctx *o, u32 offset)
     int retry = 0;
 
     net_ota_http_close(o);
+    o->net_len = 0;
+    o->net_pos = 0;
     memset(&o->ctx, 0, sizeof(o->ctx));
     o->ctx.url = o->url;
     o->ctx.cb = net_ota_http_cb;
@@ -102,13 +113,14 @@ static int net_ota_http_open_at(struct net_ota_ctx *o, u32 offset)
     o->connected = 1;
 
     if (offset > 0) {
-        u8 tmp[1024];
         u32 left = offset;
         int empty_retry = 0;
 
+        printf("[NET_OTA] skip to %u ...\n", offset);
         while (left > 0) {
-            u32 n = left > sizeof(tmp) ? sizeof(tmp) : left;
-            int r = o->ops->read(&o->ctx, (char *)tmp, n);
+            /* 必须用 4K 暂存区：http_ops 可能无视请求长度一次写满 4K */
+            int r = o->ops->read(&o->ctx, (char *)o->net_buf,
+                                 sizeof(o->net_buf));
 
             if (r == 0) {
                 if (++empty_retry > 200) {
@@ -126,7 +138,14 @@ static int net_ota_http_open_at(struct net_ota_ctx *o, u32 offset)
                 net_ota_http_close(o);
                 return -1;
             }
-            left -= r;
+            if ((u32)r >= left) {
+                /* 最后一次读越过目标偏移：多出来的数据留给 loader 第一次读 */
+                o->net_pos = (u16)left;
+                o->net_len = (u16)r;
+                left = 0;
+            } else {
+                left -= r;
+            }
         }
     }
 
@@ -148,6 +167,10 @@ static u16 net_ota_fs_open(void)
     o->percent = 0;
     o->err = 0;
     o->connected = 0;
+    o->payload_total = 0;
+    o->payload_done = 0;
+    o->net_len = 0;
+    o->net_pos = 0;
     o->state = NET_OTA_STATE_DOWNLOADING;
     printf("[NET_OTA] open: %s\n", o->url);
     return 1;
@@ -156,7 +179,6 @@ static u16 net_ota_fs_open(void)
 static u16 net_ota_fs_read(void *fp, u8 *buff, u16 len)
 {
     struct net_ota_ctx *o = &net_ota;
-    u32 base;
     int total = 0;
     int ret;
     int empty_retry = 0;
@@ -166,44 +188,72 @@ static u16 net_ota_fs_read(void *fp, u8 *buff, u16 len)
         return 0;
     }
 
-    base = o->pos;
-
-    /* loader 跳读了：按新偏移重开连接，并本地丢弃到 want_pos */
+    /* loader 跳读了：先在已读出的暂存区里跳过，否则重开连接并丢弃到 want_pos */
     if (!o->connected || o->want_pos != o->pos) {
-        if (net_ota_http_open_at(o, o->want_pos) < 0) {
+        u32 buffered_end = o->pos + (u32)(o->net_len - o->net_pos);
+
+        if (o->connected && o->want_pos > o->pos &&
+            o->want_pos <= buffered_end) {
+            o->net_pos += (u16)(o->want_pos - o->pos);
+            o->pos = o->want_pos;
+        } else if (net_ota_http_open_at(o, o->want_pos) < 0) {
             o->err = -1;
             return 0;
         }
-        base = o->pos;
     }
 
     /* 和原厂 http_update.c 一样，把本次请求的 len 读满；
        短读不能直接返回，否则 UFW loader 会拿不完整的头/数据。 */
     while (total < (int)len) {
-        ret = o->ops->read(&o->ctx, (char *)buff + total, len - total);
+        /* 先消费暂存区 */
+        if (o->net_pos < o->net_len) {
+            u16 n = o->net_len - o->net_pos;
+
+            if (n > len - total) {
+                n = len - total;
+            }
+            memcpy(buff + total, o->net_buf + o->net_pos, n);
+            o->net_pos += n;
+            o->pos += n;
+            total += n;
+            continue;
+        }
+
+        /* 暂存区空：统一读到 4K 暂存区，避免写穿 loader 的小 buffer */
+        ret = o->ops->read(&o->ctx, (char *)o->net_buf, sizeof(o->net_buf));
         if (ret > 0) {
-            total += ret;
+            o->net_pos = 0;
+            o->net_len = (u16)ret;
             empty_retry = 0;
             continue;
         }
 
         if (ret == 0) {
-            if (o->total && base + total >= o->total) {
-                break;      /* 正常 EOF */
-            }
-            if (++empty_retry > 200) {
-                printf("[NET_OTA] read no data at %u\n", base + total);
-                o->err = -4;
+            /* 只有到整个 UFW 末尾才是正常 EOF；连接提前结束则重连续传 */
+            if (o->total && o->pos >= o->total) {
                 break;
             }
-            msleep(10);
+            if (++empty_retry > 3) {
+                printf("[NET_OTA] stream end at %u/%u, reconnect\n",
+                       o->pos, o->total);
+                net_ota_http_close(o);
+                o->want_pos = o->pos;
+                if (++reconnect > NET_OTA_RECONNECT_MAX ||
+                    net_ota_http_open_at(o, o->want_pos) < 0) {
+                    o->err = -4;
+                    break;
+                }
+                empty_retry = 0;
+            } else {
+                msleep(10);
+            }
             continue;
         }
 
-        /* 断流：从 base+total 重连续传（已读进 buff 的部分保留） */
-        printf("[NET_OTA] read err %d, reconnect at %u\n", ret, base + total);
+        /* 断流：从当前位置重连续传（已交给 loader 的部分不回退） */
+        printf("[NET_OTA] read err %d, reconnect at %u\n", ret, o->pos);
         net_ota_http_close(o);
-        o->want_pos = base + total;
+        o->want_pos = o->pos;
         if (++reconnect > NET_OTA_RECONNECT_MAX ||
             net_ota_http_open_at(o, o->want_pos) < 0) {
             o->err = -3;
@@ -215,14 +265,18 @@ static u16 net_ota_fs_read(void *fp, u8 *buff, u16 len)
         return 0;
     }
 
-    o->pos = base + total;
     o->downloaded = o->pos;
     o->want_pos = o->pos;
 
-    if (o->total) {
-        u32 p = (u32)((unsigned long long)o->pos * 100 / o->total);
-        if (p > 99) {
-            p = 99;
+    /* 进度按 loader 通知的升级内容大小算，不能拿 UFW 文件偏移除以它 */
+    if (o->payload_total) {
+        u32 done = o->payload_done + (u32)total;
+        u32 p;
+
+        o->payload_done = done;
+        p = (u32)((unsigned long long)done * 100 / o->payload_total);
+        if (p > 100) {
+            p = 100;
         }
         if (p > o->percent) {
             o->percent = p;
@@ -277,9 +331,12 @@ static int net_ota_fs_need_size(void *p, u32 len)
     if (!len) {
         return -1;
     }
-    net_ota.total = len;
-    net_ota.downloaded = 0;
-    printf("[NET_OTA] ufw size = %u\n", len);
+    /* 这是 loader 本次要下载的升级内容大小，不是 UFW 文件总大小；
+       total 保留 HTTP Content-Length，用于判断正常的流结束 */
+    net_ota.payload_total = len;
+    net_ota.payload_done = 0;
+    net_ota.percent = 0;
+    printf("[NET_OTA] payload size = %u\n", len);
     return 0;
 }
 
