@@ -161,6 +161,12 @@ UTBD=1000000; [配置UBOOT调试波特率]//uboot串口波特率
 RESET=PB01_08_0; [port口_长按时间_有效电平（长按时间有00、01、02、04、08三个值可选，单位为秒，当长按时间为00时，则关闭长按复位功能]
 UPDATE_JUMP=0;
 
+#if defined CONFIG_BOARD_7912AB
+/* 故事机 7912AB：PB7 = PW_EN 电源自锁。uboot 启动最早期就输出高电平，
+   否则 system_reset()/OTA 重启时 GPIO 复位释放自锁，电池供电直接断电 */
+PORT_OUTPUT=PB07_1;
+#endif
+
 /*
 #PORT_INPUT=PA03_00;	//AC79不支持PR口，PXXX_XX，如：PA05_00关上下拉，PA00_01关上拉开下拉，PA00_11开上下拉
 #PORT_OUTPUT=PA04_0;	//AC79不支持PR口，PXXX_X，如：PA05_1输出高电平，PA00_0输出低电平
