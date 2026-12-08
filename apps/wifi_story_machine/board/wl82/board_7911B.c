@@ -2,6 +2,7 @@
 
 #ifdef CONFIG_BOARD_7911B
 #include "app_power_manage.h"
+#include "asm/system_reset_reason.h"
 #include "system/includes.h"
 #include "device/includes.h"
 #include "device/iic.h"
@@ -1106,6 +1107,19 @@ static void power_key_scan(void *priv)
 
 void board_power_hold_init(void)
 {
+    /* 热复位（system_reset/OTA、看门狗）：电源此前已经锁存，复位后按键是
+       松开的。若继续按冷启动逻辑采样 PB6，会把 PB7 拉低释放自锁，电池供电
+       直接断电而不是重启，OTA 也就永远进不了 uboot 收尾。这里保持锁存，
+       并直接进入运行态（不要求重新长按 3s）。 */
+    if (system_reset_reason_early_get() & (SYS_RST_SOFT | SYS_RST_WDT)) {
+        gpio_direction_output(IO_PORTB_07, 1);
+        power_key_boot_latched = 0;
+        power_key_state = PWR_KEY_ST_RUNNING;
+        power_key_wait_release = 0;
+        power_key_low_active = 0;
+        return;
+    }
+
     /* 只有按键上电才锁存 PB7：
        - 电池供电：S1 按下才把系统拉起来，必须在松手前锁存，否则掉电
        - USB 供电：MCU 由 USB 供电时也可能跑到这里，此时 PB6 是松开态，

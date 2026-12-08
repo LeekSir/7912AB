@@ -63,6 +63,14 @@ CC  := $(TOOL_DIR)/$(CC)
 CXX := $(TOOL_DIR)/$(CXX)
 LD  := $(TOOL_DIR)/$(LD)
 AR  := $(TOOL_DIR)/$(AR)
+# OTA 固件名/版本：项目名 + 编译时间（年月日时分）
+ifeq ($(OS),Windows_NT)
+FW_OTA_TIME := $(shell powershell -NoProfile -Command "Get-Date -Format yyMMddHHmm")
+else
+FW_OTA_TIME := $(shell date +%y%m%d%H%M)
+endif
+FW_OTA_NAME := WB-AC79-01_R01_$(FW_OTA_TIME)
+
 # 输出文件设置
 OUT_ELF   := ../../../../cpu/wl82/tools/sdk.elf
 OBJ_FILE  := $(OUT_ELF).objs.txt
@@ -114,6 +122,8 @@ DEFINES := \
 	-DCONFIG_THREAD_ENABLE \
 	-DCONFIG_AUDIO_ONCHIP \
 	-D__GCC_PI32V2__ \
+	-DCONFIG_OTA_FW_NAME=\"$(FW_OTA_NAME).ufw\" \
+	-DCONFIG_OTA_FW_VERSION=\"$(FW_OTA_TIME)\" \
 	-DCONFIG_NEW_ECC_ENABLE \
 	-DCONFIG_EQ_SUPPORT_ASYNC \
 	-DEQ_CORE_V1 \
@@ -1107,15 +1117,30 @@ LINK_AT ?= 1
 # 表示下面的不是一个文件的名字，无论是否存在 all, clean, pre_build 这样的文件
 # 还是要执行命令
 # see: https://www.gnu.org/software/make/manual/html_node/Phony-Targets.html
-.PHONY: all clean pre_build
+.PHONY: all clean pre_build ota_version_force
 
 # 不要使用 make 预设置的规则
 # see: https://www.gnu.org/software/make/manual/html_node/Suffix-Rules.html
 .SUFFIXES:
 
+.DEFAULT_GOAL := all
+
+# 每次 make 都刷新 OTA 版本/URL，保证固件内嵌版本和生成的文件名一致
+ota_version_force:
+	@:
+
+$(BUILD_DIR)/apps/wifi_story_machine/ota/net_ota_update.c.o: ota_version_force
+$(BUILD_DIR)/apps/wifi_story_machine/ui/ui_wifi_cfg.c.o: ota_version_force
+
 all: pre_build $(OUT_ELF)
 	$(info +POST-BUILD)
 	$(QUITE) $(RUN_POST_SCRIPT) sdk
+ifeq ($(OS),Windows_NT)
+	$(QUITE) cmd /c copy /Y ..\..\..\..\cpu\wl82\tools\jl_isd.ufw ..\..\..\..\cpu\wl82\tools\$(FW_OTA_NAME).ufw >NUL
+else
+	$(QUITE) cp ../../../../cpu/wl82/tools/jl_isd.ufw ../../../../cpu/wl82/tools/$(FW_OTA_NAME).ufw
+endif
+	$(info +OTA-FW $(FW_OTA_NAME).ufw)
 
 pre_build:
 	$(info +PRE-BUILD)

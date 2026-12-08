@@ -270,6 +270,7 @@ typedef enum JL_CONFIG_ERR_TABLE {
 #define    VM_USB1_BREAKPOINT_INDEX     243
 #define    VM_RTC_LRC_TRIM_INDEX        244
 #define    VM_HTTP_SINGLE_UPDATE_URL 	245 //单备份http网络升级的网址
+#define    VM_STORY_OTA_VERSION_INDEX   170 //故事机 OTA 当前固件版本（YYMMDDHHMM）
 
 #define    CFG_PRODUCT_UUID_INDEX       246
 #define    CFG_PRODUCT_SN_INDEX         247

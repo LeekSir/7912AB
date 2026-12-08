@@ -3,6 +3,9 @@
 #include "asm/system_reset_reason.h"
 
 static int sys_rst_rs = 0;//0-15为唤醒原因，16-23位IO唤醒组号
+static char sys_rst_name[16] = "UNKNOWN";
+static u8 sys_rst_logged;
+
 static int system_reset_reason_check(void)
 {
     int reset_flag = JL_SYSTEM->RST_SRC;
@@ -12,7 +15,7 @@ static int system_reset_reason_check(void)
     u8 p3_pmu = p33_rx_1byte(P3_PMU_CON1);
     u8 lptmr_con = p33_rx_1byte(P3_LP_TMR0_CON);
     int rst_src = 0;
-    char rsn[16];
+    char rsn[16] = "UNKNOWN";
 
 #if 0
     printf("--->RST_SRC = 0x%x \n", reset_flag);
@@ -62,12 +65,33 @@ static int system_reset_reason_check(void)
         }
     }
     p33_or_1byte(P3_PMU_CON1, BIT(6));//清空上电标记
-    printf("\n========= system reset reason: %s ========= \n", rsn);
+    strcpy(sys_rst_name, rsn);
     sys_rst_rs = rst_src;
     return rst_src;
 }
 
+/* 复位原因摘要只在串口就绪后打印一次：early_get() 可能在 setup_arch
+   的 debug_uart_init() 之前被调用，此时打印会丢失 */
+static void system_reset_reason_log(void)
+{
+    if (!sys_rst_logged) {
+        sys_rst_logged = 1;
+        printf("\n========= system reset reason: %s ========= \n", sys_rst_name);
+    }
+}
+
 int system_reset_reason_get(void)
+{
+    if (!sys_rst_rs) {
+        sys_rst_rs = system_reset_reason_check();
+    }
+    system_reset_reason_log();
+    return sys_rst_rs & 0xFFFF;
+}
+
+/* setup_arch 早期（串口初始化前）判断热复位用：先解码并缓存，不打印。
+   与 system_reset_reason_get() 共用同一份结果，不会重复读 P33 寄存器。 */
+int system_reset_reason_early_get(void)
 {
     if (!sys_rst_rs) {
         sys_rst_rs = system_reset_reason_check();

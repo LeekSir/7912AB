@@ -80,7 +80,10 @@ static int net_ota_http_open_at(struct net_ota_ctx *o, u32 offset)
     o->ctx.priv = o;
     o->ctx.connection = "close";
     o->ctx.timeout_millsec = NET_OTA_TIMEOUT_MS;
-    o->ctx.lowRange = offset;       /* 从 offset 续传 */
+    /* 不用 HTTP Range：SDK http_ops 对 206 分片流的处理有问题，
+       loader 二次 seek 后会立刻报错。这里每次 seek 重新整文件 GET，
+       再本地丢弃到 offset，保证 loader 始终读普通 200 流。 */
+    o->ctx.lowRange = 0;
     o->ctx.highRange = 0;
 
     do {
@@ -97,9 +100,39 @@ static int net_ota_http_open_at(struct net_ota_ctx *o, u32 offset)
     }
 
     o->connected = 1;
+
+    if (offset > 0) {
+        u8 tmp[1024];
+        u32 left = offset;
+        int empty_retry = 0;
+
+        while (left > 0) {
+            u32 n = left > sizeof(tmp) ? sizeof(tmp) : left;
+            int r = o->ops->read(&o->ctx, (char *)tmp, n);
+
+            if (r == 0) {
+                if (++empty_retry > 200) {
+                    printf("[NET_OTA] skip to %u no data at %u\n",
+                           offset, offset - left);
+                    net_ota_http_close(o);
+                    return -1;
+                }
+                msleep(10);
+                continue;
+            }
+            if (r < 0) {
+                printf("[NET_OTA] skip to %u fail at %u (%d)\n",
+                       offset, offset - left, r);
+                net_ota_http_close(o);
+                return -1;
+            }
+            left -= r;
+        }
+    }
+
     o->pos = offset;
-    printf("[NET_OTA] connected, offset=%u total=%u range=%d\n",
-           offset, o->ctx.content_length, o->ctx.support_range);
+    printf("[NET_OTA] connected, offset=%u total=%u\n",
+           offset, o->ctx.content_length);
     return 0;
 }
 
@@ -123,38 +156,66 @@ static u16 net_ota_fs_open(void)
 static u16 net_ota_fs_read(void *fp, u8 *buff, u16 len)
 {
     struct net_ota_ctx *o = &net_ota;
+    u32 base;
+    int total = 0;
     int ret;
+    int empty_retry = 0;
+    int reconnect = 0;
 
     if (!o->busy || !len) {
         return 0;
     }
 
-    /* loader 跳读了：按新偏移重开连接（Range 续传） */
+    base = o->pos;
+
+    /* loader 跳读了：按新偏移重开连接，并本地丢弃到 want_pos */
     if (!o->connected || o->want_pos != o->pos) {
         if (net_ota_http_open_at(o, o->want_pos) < 0) {
             o->err = -1;
             return 0;
         }
+        base = o->pos;
     }
 
-    ret = o->ops->read(&o->ctx, (char *)buff, len);
-    if (ret < 0) {
-        /* 断流：从当前位置重连续传一次 */
-        printf("[NET_OTA] read err %d, reconnect at %u\n", ret, o->pos);
+    /* 和原厂 http_update.c 一样，把本次请求的 len 读满；
+       短读不能直接返回，否则 UFW loader 会拿不完整的头/数据。 */
+    while (total < (int)len) {
+        ret = o->ops->read(&o->ctx, (char *)buff + total, len - total);
+        if (ret > 0) {
+            total += ret;
+            empty_retry = 0;
+            continue;
+        }
+
+        if (ret == 0) {
+            if (o->total && base + total >= o->total) {
+                break;      /* 正常 EOF */
+            }
+            if (++empty_retry > 200) {
+                printf("[NET_OTA] read no data at %u\n", base + total);
+                o->err = -4;
+                break;
+            }
+            msleep(10);
+            continue;
+        }
+
+        /* 断流：从 base+total 重连续传（已读进 buff 的部分保留） */
+        printf("[NET_OTA] read err %d, reconnect at %u\n", ret, base + total);
         net_ota_http_close(o);
-        o->want_pos = o->pos;
-        if (net_ota_http_open_at(o, o->pos) < 0) {
-            o->err = -2;
-            return 0;
-        }
-        ret = o->ops->read(&o->ctx, (char *)buff, len);
-        if (ret < 0) {
+        o->want_pos = base + total;
+        if (++reconnect > NET_OTA_RECONNECT_MAX ||
+            net_ota_http_open_at(o, o->want_pos) < 0) {
             o->err = -3;
-            return 0;
+            break;
         }
     }
 
-    o->pos += ret;
+    if (total <= 0) {
+        return 0;
+    }
+
+    o->pos = base + total;
     o->downloaded = o->pos;
     o->want_pos = o->pos;
 
@@ -167,7 +228,7 @@ static u16 net_ota_fs_read(void *fp, u8 *buff, u16 len)
             o->percent = p;
         }
     }
-    return (u16)ret;
+    return (u16)total;
 }
 
 static int net_ota_fs_seek(void *fp, u8 type, u32 offset)
@@ -266,9 +327,164 @@ static void net_ota_task(void *priv)
     }
 }
 
+#define NET_OTA_FW_PREFIX "WB-AC79-01_R01_"
+
+/* 从 URL 文件名解析服务器版本：WB-AC79-01_R01_YYMMDDHHMM.ufw */
+static int net_ota_parse_version(const char *url, char *ver, int ver_size)
+{
+    const char *name = strrchr(url, '/');
+    const char *p;
+    int i;
+
+    name = name ? name + 1 : url;
+    if (strncmp(name, NET_OTA_FW_PREFIX, sizeof(NET_OTA_FW_PREFIX) - 1) != 0) {
+        return -1;
+    }
+    p = name + sizeof(NET_OTA_FW_PREFIX) - 1;
+    for (i = 0; i < 10; i++) {
+        if (p[i] < '0' || p[i] > '9') {
+            return -1;
+        }
+    }
+    if (p[10] != '.' && p[10] != '\0' && p[10] != '?') {
+        return -1;
+    }
+    snprintf(ver, ver_size, "%.10s", p);
+    return 0;
+}
+
+/* 把当前运行固件版本写入 VM；升级前用它和服务器版本比较 */
+static void net_ota_version_sync(void)
+{
+    const char *cur = CONFIG_OTA_FW_VERSION;
+    char saved[16] = {0};
+    int n;
+
+    if (!cur[0]) {
+        return;
+    }
+    n = syscfg_read(VM_STORY_OTA_VERSION_INDEX, saved, sizeof(saved) - 1);
+    if (n <= 0 || strcmp(saved, cur) != 0) {
+        if (syscfg_write(VM_STORY_OTA_VERSION_INDEX, (void *)cur, strlen(cur) + 1) < 0) {
+            printf("[NET_OTA] warn: save current version fail\n");
+        } else {
+            printf("[NET_OTA] current version %s\n", cur);
+        }
+    }
+}
+
+/* URL 以 .txt/.json 结尾时按稳定清单处理：
+ *   version=YYMMDDHHMM
+ *   url=https://.../WB-AC79-01_R01_YYMMDDHHMM.ufw
+ */
+static int net_ota_is_manifest(const char *url)
+{
+    int len = strlen(url);
+
+    if (len >= 4 && !strcmp(url + len - 4, ".txt")) {
+        return 1;
+    }
+    if (len >= 5 && !strcmp(url + len - 5, ".json")) {
+        return 1;
+    }
+    return 0;
+}
+
+static int net_ota_manifest_get(const char *url, char *ver, int ver_size,
+                                char *fw_url, int fw_size)
+{
+    httpcli_ctx ctx = {0};
+    http_body_obj body = {0};
+    char buf[1024];
+    const char *p;
+    const char *e;
+    int ret;
+    int i;
+    int n;
+
+    memset(buf, 0, sizeof(buf));
+    body.buf_len = sizeof(buf);
+    body.buf_count = 1;
+    body.p = buf;
+    body.recv_len = 0;
+
+    ctx.url = url;
+    ctx.timeout_millsec = 8000;
+    ctx.priv = &body;
+    ctx.connection = "close";
+
+    ret = httpcli_get(&ctx);
+    httpcli_close(&ctx);
+    if (ret != HERROR_OK || body.recv_len == 0) {
+        printf("[NET_OTA] manifest get fail %d (%s)\n", ret, url);
+        if (body.p != buf) {
+            free(body.p);
+        }
+        return -1;
+    }
+    if (body.p != buf) {
+        n = body.recv_len < sizeof(buf) - 1 ? body.recv_len : sizeof(buf) - 1;
+        memcpy(buf, body.p, n);
+        buf[n] = 0;
+        free(body.p);
+    } else {
+        n = body.recv_len < sizeof(buf) - 1 ? body.recv_len : sizeof(buf) - 1;
+        buf[n] = 0;
+    }
+
+    p = strstr(buf, "version=");
+    if (!p) {
+        printf("[NET_OTA] manifest no version\n");
+        return -1;
+    }
+    p += 8;
+    for (i = 0; i < 10; i++) {
+        if (p[i] < '0' || p[i] > '9') {
+            printf("[NET_OTA] manifest bad version\n");
+            return -1;
+        }
+    }
+    snprintf(ver, ver_size, "%.10s", p);
+
+    p = strstr(buf, "url=");
+    if (!p) {
+        printf("[NET_OTA] manifest no url\n");
+        return -1;
+    }
+    p += 4;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    e = p;
+    while (*e && *e != '\r' && *e != '\n' && *e != ' ' && *e != '\t' &&
+           (e - p) < fw_size - 1) {
+        e++;
+    }
+    if (*e && *e != '\r' && *e != '\n' && *e != ' ' && *e != '\t') {
+        printf("[NET_OTA] manifest url too long\n");
+        return -1;
+    }
+    n = e - p;
+    if (n <= 0) {
+        return -1;
+    }
+    memcpy(fw_url, p, n);
+    fw_url[n] = 0;
+    if (strncmp(fw_url, "http://", 7) != 0 &&
+        strncmp(fw_url, "https://", 8) != 0) {
+        printf("[NET_OTA] manifest bad url\n");
+        return -1;
+    }
+    printf("[NET_OTA] manifest version=%s url=%s\n", ver, fw_url);
+    return 0;
+}
+
 int net_ota_update_start(const char *url)
 {
     struct net_ota_ctx *o = &net_ota;
+    char server_ver[16] = {0};
+    char fw_url[512] = {0};
+    const char *dl_url = url;
 
     if (o->busy) {
         return -1;
@@ -280,8 +496,33 @@ int net_ota_update_start(const char *url)
         return -2;
     }
 
+    net_ota_version_sync();
+    if (!CONFIG_OTA_FW_VERSION[0]) {
+        printf("[NET_OTA] current version not configured\n");
+        return -7;
+    }
+    if (net_ota_is_manifest(url)) {
+        if (net_ota_manifest_get(url, server_ver, sizeof(server_ver),
+                                 fw_url, sizeof(fw_url)) != 0) {
+            return -8;
+        }
+        dl_url = fw_url;
+    } else {
+        if (net_ota_parse_version(url, server_ver, sizeof(server_ver)) != 0) {
+            printf("[NET_OTA] no version in url: %s\n", url);
+            return -6;
+        }
+    }
+    if (strcmp(server_ver, CONFIG_OTA_FW_VERSION) < 0) {
+        printf("[NET_OTA] server %s older than current %s, reject\n",
+               server_ver, CONFIG_OTA_FW_VERSION);
+        return -5;
+    }
+    printf("[NET_OTA] version check ok: server %s, current %s\n",
+           server_ver, CONFIG_OTA_FW_VERSION);
+
     memset(o, 0, sizeof(*o));
-    snprintf(o->url, sizeof(o->url), "%s", url);
+    snprintf(o->url, sizeof(o->url), "%s", dl_url);
     o->ops = &http_ops;
     o->busy = 1;
     o->state = NET_OTA_STATE_DOWNLOADING;

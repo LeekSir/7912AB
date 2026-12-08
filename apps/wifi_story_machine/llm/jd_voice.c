@@ -74,6 +74,7 @@ static int jd_tx_fail;
 /* ---------------- WebSocket ---------------- */
 
 static struct websocket_struct *jd_ws;
+static volatile int jd_ws_recv_exited = 1;
 static char jd_auth[600];
 static char jd_rx_text[JD_RX_TEXT_MAX + 1];
 static char jd_tx_buf[JD_TX_BUF_SIZE];
@@ -612,6 +613,8 @@ static int jd_http_post(const char *url, const char *body,
 {
     httpcli_ctx ctx = {0};
     http_body_obj body_obj = {0};
+    int http_more_data[2] = {0};
+    int http_more_data_len[3] = {0};
     char *buf = malloc(resp_size);
     char header[1024];
     const char *host = strstr(url, "://");
@@ -649,13 +652,18 @@ static int jd_http_post(const char *url, const char *body,
              (int)strlen(body));
 
     ctx.url = url;
-    ctx.post_data = body;
-    ctx.data_len = strlen(body);
-    ctx.data_format = "application/json";
     ctx.timeout_millsec = 8000;
     ctx.priv = &body_obj;
     ctx.connection = "close";
     ctx.user_http_header = header;
+
+    /* 自定义 user_http_header 时，body 必须走 more_data；
+       只设 post_data 会被库忽略，JD 收到空 POST 后重定向到错误页。 */
+    http_more_data[0] = (int)body;
+    http_more_data_len[0] = strlen(body);
+    http_more_data_len[1] = 0;
+    ctx.more_data = http_more_data;
+    ctx.more_data_len = http_more_data_len;
 
     ret = httpcli_post(&ctx);
     httpcli_close(&ctx);
@@ -848,6 +856,18 @@ static int jd_prepare_auth(void)
 }
 
 
+/* recv 线程真正退出后才允许 free(ws)，避免切换平台时踩堆 */
+static void jd_ws_recv_thread(void *p)
+{
+    struct websocket_struct *ws = (struct websocket_struct *)p;
+
+    ws->_recv_thread(ws);
+    if (ws == jd_ws) {
+        ws->recv_thread_id = 0;
+        jd_ws_recv_exited = 1;
+    }
+}
+
 static int jd_ws_connect(void)
 {
     int inited = 0;
@@ -904,8 +924,9 @@ static int jd_ws_connect(void)
         goto fail;
     }
 
+    jd_ws_recv_exited = 0;
     thread_fork("jd_ws_recv", 18, 2048, 0, &jd_ws->recv_thread_id,
-                jd_ws->_recv_thread, jd_ws);
+                jd_ws_recv_thread, jd_ws);
 
     /* 不启动 SDK 心跳线程；保活用应用层 JSON PING（30s） */
     jd_ws->ping_thread_id = 0;
@@ -931,8 +952,6 @@ static void jd_ws_close(void)
         return;
     }
 
-    /* 参考 SDK e2e_demo：KILL_REQ 不等待，随后 _exit 关 socket，
-       recv 线程会在阻塞读返回后退出；用 KILL_WAIT 会卡死 */
     if (jd_ws->recv_thread_id) {
         thread_kill(&jd_ws->recv_thread_id, KILL_REQ);
     }
@@ -940,9 +959,23 @@ static void jd_ws_close(void)
         thread_kill(&jd_ws->ping_thread_id, KILL_REQ);
     }
 
+    /* 关 socket 让 recv 的阻塞读返回，等线程真正退出后再 free；
+       KILL_REQ 后立即 free 会在切换平台时踩坏堆（HEAP_MEM） */
     jd_ws->_exit(jd_ws);
+    for (int i = 0; i < 50 && !jd_ws_recv_exited; i++) {
+        msleep(10);
+    }
+    if (!jd_ws_recv_exited) {
+        printf("%s warn: ws recv not exit, force kill\n", JD_TAG);
+        if (jd_ws->recv_thread_id) {
+            thread_kill(&jd_ws->recv_thread_id, KILL_FORCE);
+        }
+        msleep(20);
+    }
+
     free(jd_ws);
     jd_ws = NULL;
+    jd_ws_recv_exited = 1;
 }
 
 static int jd_session_setup(void)

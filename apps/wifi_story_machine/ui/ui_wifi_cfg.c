@@ -769,8 +769,18 @@ static void wf_draw_doubao(void)
     if (wf_status[0]) {
         wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 176, wf_status, wf_status_color);
     } else {
+#if CONFIG_OTA_NET_UPDATE
+        if (CONFIG_OTA_FW_VERSION[0]) {
+            snprintf(buf, sizeof(buf), "v%s  %s", CONFIG_OTA_FW_VERSION,
+                     wf_sel.ssid[0] ? wf_sel.ssid : "WiFi");
+        } else {
+            snprintf(buf, sizeof(buf), "已连接: %s",
+                     wf_sel.ssid[0] ? wf_sel.ssid : "WiFi");
+        }
+#else
         snprintf(buf, sizeof(buf), "已连接: %s",
                  wf_sel.ssid[0] ? wf_sel.ssid : "WiFi");
+#endif
         wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 176, buf, C_TEXT_DIM);
     }
 
@@ -1062,7 +1072,17 @@ static void wf_net_update_start(void)
 
     ret = net_ota_update_start(CONFIG_OTA_FW_URL);
     if (ret) {
-        snprintf(wf_status, sizeof(wf_status), "升级启动失败(%d)", ret);
+        if (ret == -5) {
+            snprintf(wf_status, sizeof(wf_status), "服务器固件版本过旧");
+        } else if (ret == -6) {
+            snprintf(wf_status, sizeof(wf_status), "固件名无版本号");
+        } else if (ret == -7) {
+            snprintf(wf_status, sizeof(wf_status), "本机版本未配置");
+        } else if (ret == -8) {
+            snprintf(wf_status, sizeof(wf_status), "升级清单获取失败");
+        } else {
+            snprintf(wf_status, sizeof(wf_status), "升级启动失败(%d)", ret);
+        }
         wf_status_color = C_ERR;
         printf("WIFI_CFG: net ota start fail %d\n", ret);
         wf_draw_doubao();
@@ -1463,6 +1483,13 @@ static void wf_touch_poll(void)
     int rx = 0, ry = 0, down = 0;
     int x, y;
 
+#if CONFIG_OTA_NET_UPDATE
+    /* OTA 期间不接受触摸收音/切页，避免和升级抢资源 */
+    if (net_ota_update_busy()) {
+        return;
+    }
+#endif
+
     if (!spt5113c_get_touch(&rx, &ry, &down)) {
         return;
     }
@@ -1674,6 +1701,14 @@ static void wf_wake_poll(void)
     if (wf_page != WF_PAGE_DOUBAO) {
         return;
     }
+
+#if CONFIG_OTA_NET_UPDATE
+    /* OTA 期间保持 KWS suspend：否则空闲分支会不断 aisp_resume()，
+       KWS/AEC 抢 CPU 导致 busy! 刷屏、UI 进度不刷新 */
+    if (net_ota_update_busy()) {
+        return;
+    }
+#endif
 
     if (wf_wake_req) {
         wf_wake_req = 0;

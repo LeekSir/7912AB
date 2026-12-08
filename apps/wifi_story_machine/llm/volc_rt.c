@@ -67,6 +67,7 @@ static int vr_tx_fail;
 /* ---------------- WebSocket ---------------- */
 
 static struct websocket_struct *vr_ws;
+static volatile int vr_ws_recv_exited = 1;
 static char vr_auth[160];
 static char vr_rx_text[VR_RX_TEXT_MAX + 1];
 static char vr_tx_buf[VR_TX_BUF_SIZE];
@@ -644,6 +645,18 @@ static void vr_ws_recv_cb(u8 *buf, u32 len, u8 type)
 }
 
 
+/* recv 线程真正退出后才允许 free(ws)，避免切换平台时踩堆 */
+static void vr_ws_recv_thread(void *p)
+{
+    struct websocket_struct *ws = (struct websocket_struct *)p;
+
+    ws->_recv_thread(ws);
+    if (ws == vr_ws) {
+        ws->recv_thread_id = 0;
+        vr_ws_recv_exited = 1;
+    }
+}
+
 static int vr_ws_connect(void)
 {
     int inited = 0;
@@ -690,8 +703,9 @@ static int vr_ws_connect(void)
         goto fail;
     }
 
+    vr_ws_recv_exited = 0;
     thread_fork("vr_ws_recv", 18, 2048, 0, &vr_ws->recv_thread_id,
-                vr_ws->_recv_thread, vr_ws);
+                vr_ws_recv_thread, vr_ws);
 
     /* 不启动 SDK 自带心跳线程：它会周期发 PING，火山网关回 PONG 后
        SDK 收包解析会直接退出连接。保活改用主循环 20s 的 session.update。 */
@@ -718,8 +732,6 @@ static void vr_ws_close(void)
         return;
     }
 
-    /* 参考 SDK e2e_demo：KILL_REQ 不等待，随后 _exit 关 socket，
-       recv 线程会在阻塞读返回后退出；用 KILL_WAIT 会卡死 */
     if (vr_ws->recv_thread_id) {
         thread_kill(&vr_ws->recv_thread_id, KILL_REQ);
     }
@@ -727,9 +739,23 @@ static void vr_ws_close(void)
         thread_kill(&vr_ws->ping_thread_id, KILL_REQ);
     }
 
+    /* 关 socket 让 recv 的阻塞读返回，等线程真正退出后再 free；
+       KILL_REQ 后立即 free 会在切换平台时踩坏堆（HEAP_MEM） */
     vr_ws->_exit(vr_ws);
+    for (int i = 0; i < 50 && !vr_ws_recv_exited; i++) {
+        msleep(10);
+    }
+    if (!vr_ws_recv_exited) {
+        printf("%s warn: ws recv not exit, force kill\n", VR_TAG);
+        if (vr_ws->recv_thread_id) {
+            thread_kill(&vr_ws->recv_thread_id, KILL_FORCE);
+        }
+        msleep(20);
+    }
+
     free(vr_ws);
     vr_ws = NULL;
+    vr_ws_recv_exited = 1;
 }
 
 static int vr_session_setup(void)

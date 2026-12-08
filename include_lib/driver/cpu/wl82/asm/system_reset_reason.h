@@ -31,6 +31,7 @@ enum sys_reset_type {
 #define SYS_SYS_12V		"SYS_1.2V"
 
 int system_reset_reason_get(void);
+int system_reset_reason_early_get(void);   /* 串口初始化前可用，不打印摘要 */
 int system_wakeup_reset(void);
 int system_wakeup_port_get(void);
 

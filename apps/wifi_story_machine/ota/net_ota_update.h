@@ -11,8 +11,13 @@ enum {
 };
 
 /*
- * 启动网络 OTA：从 url 直链拉取 update.ufw，走单备份 NET_UFW_UPDATA 升级。
- * 返回 0 成功启动；<0 失败（-1 正在升级、-2 未连网、-3 URL 为空、-4 线程创建失败）。
+ * 启动网络 OTA：从 url 直链拉取 UFW，走单备份 NET_UFW_UPDATA 升级。
+ * 升级前会从 URL 文件名解析版本（WB-AC79-01_R01_YYMMDDHHMM.ufw），
+ * 与 VM 中保存的当前版本比较，服务器版本更旧则拒绝。
+ * 返回 0 成功启动；<0 失败：
+ *   -1 正在升级、-2 未连网、-3 URL 为空、-4 线程创建失败、
+ *   -5 服务器版本比当前旧、-6 URL 文件名无版本号、-7 本机版本未配置、
+ *   -8 latest.txt 清单获取/解析失败。
  * 升级成功后会写 VM 并复位，由 uboot 收尾，本函数不返回。
  */
 int net_ota_update_start(const char *url);
