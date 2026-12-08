@@ -243,6 +243,13 @@ static int net_ota_fs_seek(void *fp, u8 type, u32 offset)
     return 0;
 }
 
+/* loader 的结果码用 BIT(7) 标记“带结果位图”，低 7 位才是具体原因
+   （实测 f_stop 收到 0xA1 = BIT(7) | UPDATE_RESULT_UPDATE_FILE_SAME） */
+static int net_ota_err_is_file_same(int err)
+{
+    return (err & 0x7F) == UPDATE_RESULT_UPDATE_FILE_SAME;
+}
+
 static u16 net_ota_fs_stop(u8 err)
 {
     struct net_ota_ctx *o = &net_ota;
@@ -250,8 +257,16 @@ static u16 net_ota_fs_stop(u8 err)
     net_ota_http_close(o);
     if (err) {
         printf("[NET_OTA] stop err=%d\n", err);
-        o->state = NET_OTA_STATE_FAIL;
-        o->err = err;
+        if (net_ota_err_is_file_same(err)) {
+            /* UFW 和本机完全相同：loader 报 error，但对用户只是“已是最新” */
+            printf("[NET_OTA] firmware is same, no update needed\n");
+            o->state = NET_OTA_STATE_SAME;
+            o->percent = 100;
+            o->err = 0;
+        } else {
+            o->state = NET_OTA_STATE_FAIL;
+            o->err = err;
+        }
         o->busy = 0;
     }
     return 1;
@@ -297,6 +312,14 @@ static void net_ota_state_cbk(int type, u32 state, void *priv)
         update_mode_api_v2(NET_UFW_UPDATA, NULL, NULL);
         os_time_dly(200);
         system_reset();
+    } else if (net_ota_err_is_file_same(ret_code->err_code) ||
+               net_ota_err_is_file_same(ret_code->stu)) {
+        /* 有些路径不经过 f_stop，同样按“已是最新”处理 */
+        o->state = NET_OTA_STATE_SAME;
+        o->percent = 100;
+        o->err = 0;
+        o->busy = 0;
+        printf("[NET_OTA] firmware is same, no update needed\n");
     } else {
         o->state = NET_OTA_STATE_FAIL;
         o->err = ret_code->err_code ? ret_code->err_code : ret_code->stu;

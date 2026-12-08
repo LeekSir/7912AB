@@ -1869,6 +1869,13 @@ static void wf_task(void *p)
                         snprintf(wf_status, sizeof(wf_status), "升级中，请勿断电");
                         wf_status_color = C_OK;
                         wf_draw_doubao();
+                    } else if (ota_st == NET_OTA_STATE_SAME) {
+                        /* 服务器固件与本机相同：不是失败 */
+                        snprintf(wf_status, sizeof(wf_status), "已是最新版本");
+                        wf_status_color = C_OK;
+                        wf_draw_doubao();
+                        net_ota_update_reset();
+                        wf_ota_state_shown = NET_OTA_STATE_IDLE;
                     } else if (ota_st == NET_OTA_STATE_FAIL) {
                         snprintf(wf_status, sizeof(wf_status), "升级失败(%d)", ota_err);
                         wf_status_color = C_ERR;

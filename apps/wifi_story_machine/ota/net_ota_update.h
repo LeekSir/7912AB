@@ -8,6 +8,7 @@ enum {
     NET_OTA_STATE_DOWNLOADING,
     NET_OTA_STATE_DONE,     /* 已交给 uboot，即将复位 */
     NET_OTA_STATE_FAIL,
+    NET_OTA_STATE_SAME,     /* 服务器固件与本机相同，无需升级（非失败） */
 };
 
 /*
