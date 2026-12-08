@@ -236,7 +236,7 @@ const char *story_voice_platform_name(int platform)
 {
     switch (platform) {
     case STORY_VOICE_PLATFORM_VOLC:
-        return "豆豆";
+        return "豆包";
     case STORY_VOICE_PLATFORM_QWEN:
         return "千问";
     case STORY_VOICE_PLATFORM_JD:
