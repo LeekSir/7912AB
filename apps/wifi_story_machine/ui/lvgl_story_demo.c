@@ -88,6 +88,13 @@ static void lvgl_demo_task(void *priv)
                 bl_on = 1;
                 msleep(20);
                 lcd_bl_pinstate(1);
+#ifdef CONFIG_STORY_BRINGUP
+                {
+                    /* 屏幕已显示：松手不再按未满 3s 关机 */
+                    extern void power_key_boot_confirm(void);
+                    power_key_boot_confirm();
+                }
+#endif
                 printf("LVGL: backlight on\n");
             }
 

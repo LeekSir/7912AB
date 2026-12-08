@@ -944,7 +944,7 @@ void debug_uart_init()
 #define PWR_KEY_ADC_THRESHOLD 300         /* 实测松开~1022，按下~72 */
 #define PWR_KEY_ADC_INVALID 1             /* adc_add_sample_ch() 写的占位值，扫描完成前不可用 */
 #define PWR_KEY_LONG_MS     3000          /* 长按 3s 开机 */
-#define PWR_KEY_OFF_MS      1000          /* 短按 1s 关机 */
+#define PWR_KEY_OFF_MS      3000          /* 长按 3s 关机（按住期间先灭屏） */
 #define PWR_KEY_SCAN_MS     10
 #define PWR_KEY_ADC_VALID_MIN   2
 #define PWR_KEY_ADC_VALID_MAX   0xfffe
@@ -965,6 +965,8 @@ static u32 power_key_hold_start;     /* jiffies_msec() 时间戳，避免依赖�
 static u32 power_key_hold_print;
 static u32 power_key_low_start;
 static u8 power_key_release_cnt;
+static volatile u8 power_key_boot_confirmed;   /* UI 背光已亮，开机不再要求按满 3s */
+static volatile u8 power_key_user_off;         /* 用户已关机（USB 供电时固件仍在跑） */
 
 u32 power_key_adc_value(void)
 {
@@ -980,6 +982,18 @@ static int power_key_adc_valid(u32 adc)
 static int power_key_is_down(void)
 {
     return power_key_adc_value() < PWR_KEY_ADC_THRESHOLD;
+}
+
+/* UI 把背光打开（屏幕已经可见）后调用：此时用户看到画面会松手，
+   不能再按“松开时未满 3s”把刚开起来的机器关掉。
+   只在开机确认窗口（WAIT/HOLDING）生效，已进入 RUNNING 或已关机后忽略，
+   避免空闲轮播反复开背光时干扰下一次按键开机。 */
+void power_key_boot_confirm(void)
+{
+    if (power_key_state == PWR_KEY_ST_HOLDING ||
+        (power_key_state == PWR_KEY_ST_WAIT && power_key_boot_latched)) {
+        power_key_boot_confirmed = 1;
+    }
 }
 
 static void power_key_init(void)
@@ -1002,6 +1016,23 @@ unsigned char PWR_CTL(unsigned char on_off)
     return 0;
 }
 
+/* UI 轮播会反复开背光：已关机（USB 供电时 MCU 仍在跑）后不能又被点亮 */
+u8 power_key_is_user_off(void)
+{
+    return power_key_user_off;
+}
+
+/* 关机/开机时直接控制背光。按住 S1 时硬件电源仍被按键保持，
+   只断 PB7 不会立即掉电，必须灭背光才能让用户看到已关机 */
+static void power_key_display(u8 on)
+{
+#if defined(CONFIG_STORY_LCD_TEST)
+    lcd_bl_pinstate(on);
+#else
+    (void)on;
+#endif
+}
+
 /* 按键状态机：10ms 定时器驱动，不阻塞 board_init / app_main。
    之前是在 board_init 里 while(1) 阻塞等 3s，一旦按键检测异常，
    app_main 的心跳永远起不来，串口看起来就像死机。 */
@@ -1018,7 +1049,20 @@ static void power_key_scan(void *priv)
 
     switch (power_key_state) {
     case PWR_KEY_ST_WAIT:
+        if (power_key_boot_confirmed && power_key_boot_latched) {
+            /* 屏幕已经亮起（UI 已显示）：补做开机确认。
+               USB 供电未锁存时忽略，避免一插 USB 就被背光“开机” */
+            power_key_boot_confirmed = 0;
+            power_key_boot_latched = 0;
+            PWR_CTL(1);
+            power_key_state = PWR_KEY_ST_RUNNING;
+            power_key_wait_release = power_key_is_down();
+            power_key_low_active = 0;
+            break;
+        }
         if (power_key_is_down()) {
+            /* 新一轮按键开机：重新按 3s 判定 */
+            power_key_boot_confirmed = 0;
             /* 状态机接管供电锁存：USB 供电时上电不锁存 PB7，这里检测到按键才锁存 */
             power_key_boot_latched = 0;
             power_key_low_active = 0;
@@ -1044,6 +1088,19 @@ static void power_key_scan(void *priv)
     case PWR_KEY_ST_HOLDING: {
         u32 held_ms = jiffies_msec() - power_key_hold_start;
 
+        if (power_key_boot_confirmed) {
+            /* 画面已经显示出来，用户看到就会松手：直接确认开机，
+               不能因为松开时不足 3s 再把刚开起来的机器关掉 */
+            power_key_boot_confirmed = 0;
+            PWR_CTL(1);
+            power_key_state = PWR_KEY_ST_RUNNING;
+            /* 还按着就等松手，避免把这次开机长按算成关机短按 */
+            power_key_wait_release = power_key_is_down();
+            power_key_low_active = 0;
+            printf("STORY_BRINGUP: display on, boot confirmed (%dms)\r\n", held_ms);
+            break;
+        }
+
         if (!power_key_is_down()) {
             /* 不足 3s 松手：撤销这次开机（点一下不能把机器开起来）。
                连续 3 拍确认松手，避免单次 ADC 毛刺误关机 */
@@ -1063,6 +1120,11 @@ static void power_key_scan(void *priv)
         }
         if (held_ms >= PWR_KEY_LONG_MS) {
             PWR_CTL(1);
+            if (power_key_user_off) {
+                /* USB 供电关机后再次长按开机：恢复背光（电池供电此时是新一次冷启动） */
+                power_key_user_off = 0;
+                power_key_display(1);
+            }
             printf("STORY_BRINGUP: 3s OK\r\n");
             power_key_state = PWR_KEY_ST_RUNNING;
             /* 先等松手，避免把开机这次长按算成关机短按 */
@@ -1087,8 +1149,12 @@ static void power_key_scan(void *priv)
             power_key_low_active = 1;
             power_key_low_start = jiffies_msec();
         } else if (jiffies_msec() - power_key_low_start >= PWR_KEY_OFF_MS) {
-            /* 运行中按住 1s 关机：先打印再断自锁，电池供电时 UART 会跟着掉电 */
+            /* 运行中按住 3s 关机：先灭背光给用户看到关机动作，再断自锁。
+               按住 S1 时电源仍被按键保持，只断 PB7 要等松手才掉电，
+               所以不能等松手才灭屏，否则看起来像没关机 */
             printf("STORY_BRINGUP: power off\r\n");
+            power_key_user_off = 1;
+            power_key_display(0);
             PWR_CTL(0);
             power_key_state = PWR_KEY_ST_POWEROFF;
         }

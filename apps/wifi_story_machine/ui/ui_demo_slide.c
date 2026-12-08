@@ -388,6 +388,24 @@ static void demo_task(void *p)
     }
 }
 
+/* 点亮背光：同时把“屏幕已显示”告诉电源键状态机，松手不再按未满 3s 关机；
+   已关机（USB 供电时固件仍在跑）则跳过，避免轮播把屏幕重新点亮 */
+static void ui_boot_backlight_on(void)
+{
+#ifdef CONFIG_STORY_BRINGUP
+    {
+        extern u8 power_key_is_user_off(void);
+        extern void power_key_boot_confirm(void);
+
+        if (power_key_is_user_off()) {
+            return;
+        }
+        power_key_boot_confirm();
+    }
+#endif
+    lcd_bl_pinstate(1);
+}
+
 /* 开机轮播：ui_project/4.ui_demo_wifi_story 项目原图
  *   古装 (config/图片/back.png) -> 山景 (2021-06-21 01.png) -> 沙滩 (4fbbf05c...png)
  * 每张 2s；只申请 fb + lcd 两块 buffer，第一张图推屏后再开背光。 */
@@ -405,7 +423,7 @@ int ui_demo_boot_carousel(void)
         free(dp_fb);
         free(dp_lcd);
         dp_fb = dp_lcd = NULL;
-        lcd_bl_pinstate(1);     /* 兜底：别让屏幕一直黑 */
+        ui_boot_backlight_on();     /* 兜底：别让屏幕一直黑 */
         return 0;
     }
 
@@ -417,7 +435,7 @@ int ui_demo_boot_carousel(void)
             if (i == 0) {
                 /* 第一帧推上屏后再开背光 */
                 os_time_dly(20);
-                lcd_bl_pinstate(1);
+                ui_boot_backlight_on();
                 printf("UI_BOOT: image %d, backlight on\n", i);
             } else {
                 printf("UI_BOOT: image %d\n", i);
