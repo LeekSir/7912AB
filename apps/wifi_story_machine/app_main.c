@@ -514,6 +514,12 @@ void app_main()
 {
 #ifdef CONFIG_STORY_BRINGUP
     puts("------------- wifi_story_machine app main (STAGE1 BRINGUP) -------------\n");
+    {
+        /* 系统初始化完成（VM 可用）：判定本次是 OTA 热复位还是冷启动，
+           决定是否保持 PB7 电源自锁。必须在 UI 开背光之前完成 */
+        extern void power_key_boot_decide(void);
+        power_key_boot_decide();
+    }
     /* SD 不在开机时挂载：卡异常会拖住启动/电源键，改为豆包页“升级”按需初始化 */
     os_task_create(story_bringup_hb, NULL, 10, 1024, 0, "story_bringup_hb");
 #ifdef CONFIG_STORY_AUDIO_TEST

@@ -365,6 +365,15 @@ static void net_ota_state_cbk(int type, u32 state, void *priv)
         o->percent = 100;
         o->state = NET_OTA_STATE_DONE;
         printf("[NET_OTA] payload ok, reboot to uboot\n");
+        /* 复位后电源自锁要靠这个标记保持：setup_arch 早期读 P33 复位源
+           实测不可靠，热复位会被当成冷启动把 PB7 拉低，电池供电直接断电 */
+        {
+            u32 boot_flag = VM_STORY_OTA_REBOOT_MAGIC;
+            if (syscfg_write(VM_STORY_OTA_REBOOT_INDEX, &boot_flag,
+                             sizeof(boot_flag)) < 0) {
+                printf("[NET_OTA] warn: write reboot flag fail\n");
+            }
+        }
         /* URL 已在启动时写入 VM，uboot 的 net_ota 用它对 UFW 收尾 */
         update_mode_api_v2(NET_UFW_UPDATA, NULL, NULL);
         os_time_dly(200);

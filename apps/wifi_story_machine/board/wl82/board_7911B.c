@@ -3,6 +3,7 @@
 #ifdef CONFIG_BOARD_7911B
 #include "app_power_manage.h"
 #include "asm/system_reset_reason.h"
+#include "syscfg/syscfg_id.h"
 #include "system/includes.h"
 #include "device/includes.h"
 #include "device/iic.h"
@@ -965,6 +966,7 @@ static u32 power_key_hold_start;     /* jiffies_msec() 时间戳，避免依赖�
 static u32 power_key_hold_print;
 static u32 power_key_low_start;
 static u8 power_key_release_cnt;
+static u8 power_key_boot_decided;              /* 已完成 OTA/冷启动判定 */
 static volatile u8 power_key_boot_confirmed;   /* UI 背光已亮，开机不再要求按满 3s */
 static volatile u8 power_key_user_off;         /* 用户已关机（USB 供电时固件仍在跑） */
 
@@ -1073,6 +1075,11 @@ static void power_key_scan(void *priv)
             power_key_state = PWR_KEY_ST_HOLDING;
             printf("STORY_BRINGUP: hold S1 for 3s... (adc=%d)\r\n", adc);
         } else if (power_key_boot_latched) {
+            /* app_main 还没完成本次启动判定（OTA 标记/复位源）：先保持锁存，
+               否则 OTA 重启会被当成“点了一下”提前关电 */
+            if (!power_key_boot_decided) {
+                break;
+            }
             /* setup_arch 时锁存过，但 ADC 有效时按键已经松开：说明只是点了一下，
                撤销开机，避免"点一下就一直开着"；连续 3 拍确认，滤掉按键毛刺 */
             if (++power_key_release_cnt < PWR_KEY_RELEASE_CNT) {
@@ -1173,48 +1180,54 @@ static void power_key_scan(void *priv)
 
 void board_power_hold_init(void)
 {
-    /* 热复位（system_reset/OTA、看门狗）：电源此前已经锁存，复位后按键是
-       松开的。若继续按冷启动逻辑采样 PB6，会把 PB7 拉低释放自锁，电池供电
-       直接断电而不是重启，OTA 也就永远进不了 uboot 收尾。这里保持锁存，
-       并直接进入运行态（不要求重新长按 3s）。 */
-    if (system_reset_reason_early_get() & (SYS_RST_SOFT | SYS_RST_WDT)) {
-        gpio_direction_output(IO_PORTB_07, 1);
-        power_key_boot_latched = 0;
-        power_key_state = PWR_KEY_ST_RUNNING;
-        power_key_wait_release = 0;
-        power_key_low_active = 0;
+    /* 复位后 GPIO 输出状态会丢，PB7(PW_EN) 必须在最早阶段重新拉高：
+       电池供电靠这路自锁，等按键/复位源判定再拉已经来不及。
+       本次启动是否保持开机由 board_init 的 power_key_boot_decide() 决定：
+       - 冷上电且没按键（USB 插电）：交给 WAIT 状态机释放 PB7 关机
+       - 按键冷启动 / OTA、WDT 热复位：保持供电 */
+    gpio_direction_output(IO_PORTB_07, 1);
+    power_key_boot_latched = 1;
+}
+
+/* 判断本次启动能否直接进入运行态（不要求长按 3s / 等画面确认）。
+   OTA 重启标记写在 VM 里，不依赖 P33 复位源解码（setup_arch 早期读不可靠）；
+   复位源 SOFT/WDT 只做兜底。
+   必须等系统初始化完成（app_main）再调用：此时 VM/文件系统才可用。 */
+void power_key_boot_decide(void)
+{
+    u32 magic = 0;
+    int warm = 0;
+
+    if (power_key_boot_decided) {
         return;
     }
+    power_key_boot_decided = 1;
 
-    /* 只有按键上电才锁存 PB7：
-       - 电池供电：S1 按下才把系统拉起来，必须在松手前锁存，否则掉电
-       - USB 供电：MCU 由 USB 供电时也可能跑到这里，此时 PB6 是松开态，
-         不能无条件拉高 PB7，否则一插 USB 就自动开机（电源灯常亮、关不掉）
-       先用数字口读一次 PB6 判断（按下约 0.23V → 低，松开约 3.3V → 高），
-       读完恢复模拟输入配置，给后面的 ADC 按键扫描用。 */
-    gpio_direction_input(PWR_KEY_IO);
-    gpio_set_die(PWR_KEY_IO, 1);
-    gpio_set_pull_down(PWR_KEY_IO, 0);
-    gpio_latch_en(PWR_KEY_IO, 0);
+    if (syscfg_read(VM_STORY_OTA_REBOOT_INDEX, &magic, sizeof(magic)) ==
+        (int)sizeof(magic) && magic == VM_STORY_OTA_REBOOT_MAGIC) {
+        magic = 0;
+        syscfg_write(VM_STORY_OTA_REBOOT_INDEX, &magic, sizeof(magic));
+        warm = 1;
+        printf("STORY_BRINGUP: OTA reboot flag, keep power\r\n");
+    }
 
-    /* 连续采 3 次多数判决，避免上电瞬间电平不稳导致误判 */
-    u8 key_down = 0;
-    for (u8 i = 0; i < 3; i++) {
-        if (gpio_read(PWR_KEY_IO) == 0) {
-            key_down++;
+    if (!warm) {
+        int rst = system_reset_reason_get();
+
+        printf("STORY_BRINGUP: boot rst=0x%x\r\n", rst);
+        if (rst & (SYS_RST_SOFT | SYS_RST_WDT)) {
+            warm = 1;
         }
-        delay(10);
     }
 
-    if (key_down >= 2) {
-        gpio_direction_output(IO_PORTB_07, 1);   /* 按键上电：先锁存，等状态机接管 */
-        power_key_boot_latched = 1;
-    } else {
-        gpio_direction_output(IO_PORTB_07, 0);   /* 非按键上电：不锁存 */
+    if (warm) {
+        PWR_CTL(1);
+        power_key_boot_latched = 0;
+        power_key_state = PWR_KEY_ST_RUNNING;
+        /* ADC 首轮有效采样前是占位值(1)，会误判为按下；等采样有效后再判松手 */
+        power_key_wait_release = 1;
+        power_key_low_active = 0;
     }
-
-    gpio_set_pull_up(PWR_KEY_IO, 0);
-    gpio_set_die(PWR_KEY_IO, 0);
 }
 #endif
 
