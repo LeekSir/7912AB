@@ -14,6 +14,7 @@
 
 #include "system/includes.h"
 #include "app_config.h"
+#include "asm/power_interface.h"
 #include "fs/fs.h"
 #include "update/update.h"
 #include "update/update_loader_download.h"
@@ -377,6 +378,13 @@ static void net_ota_state_cbk(int type, u32 state, void *priv)
         /* URL 已在启动时写入 VM，uboot 的 net_ota 用它对 UFW 收尾 */
         update_mode_api_v2(NET_UFW_UPDATA, NULL, NULL);
         os_time_dly(200);
+        /* 用软关机 + 10ms 定时唤醒代替 system_reset：
+           软关机流程会锁存 IO，PB7(PW_EN) 保持高电平，电池供电不会断；
+           唤醒后从 loader 区启动 net_ota.bin 继续网络升级。
+           （pure reset 会让 PB7 复位释放外部电源自锁，电池机直接断电） */
+        printf("[NET_OTA] soft poweroff reboot to uboot\n");
+        power_set_soft_poweroff(10);
+        /* 理论上不返回；返回说明软关机失败，退回原复位路径 */
         system_reset();
     } else if (net_ota_err_is_file_same(ret_code->err_code) ||
                net_ota_err_is_file_same(ret_code->stu)) {

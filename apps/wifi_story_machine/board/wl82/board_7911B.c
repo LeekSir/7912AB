@@ -868,6 +868,40 @@ static void board_set_soft_poweroff(void)
 #endif
 }
 
+/* OTA 用软关机+定时唤醒代替 system_reset：
+   软关机流程会锁存 IO 状态，PB7(PW_EN) 必须保持高电平，
+   否则电池供电在睡眠期间释放自锁，uboot 还没跑就断电。
+   其余 IO 维持默认高阻，降低功耗。 */
+static void board_set_soft_poweroff_ota(void)
+{
+    u32 IO_PORT;
+    JL_PORT_FLASH_TypeDef *gpio[] = {JL_PORTA, JL_PORTB, JL_PORTC, JL_PORTD, JL_PORTE, JL_PORTF, JL_PORTG, JL_PORTH};
+
+    for (u8 p = 0; p < 8; ++p) {
+        if (gpio[p] == JL_PORTD || gpio[p] == JL_PORTE || gpio[p] == JL_PORTF || gpio[p] == JL_PORTG) {
+            continue;
+        }
+        for (u8 i = 0; i < 16; ++i) {
+            IO_PORT = IO_PORTA_00 + p * 16 + i;
+            gpio_set_pull_up(IO_PORT, 0);
+            gpio_set_pull_down(IO_PORT, 0);
+            gpio_set_direction(IO_PORT, 1);
+            gpio_set_die(IO_PORT, 0);
+            gpio_set_dieh(IO_PORT, 0);
+            gpio_set_hd(IO_PORT, 0);
+            gpio_set_hd1(IO_PORT, 0);
+            gpio_latch_en(IO_PORT, 1);
+        }
+    }
+
+    /* PB7 = PW_EN：先取消默认高阻，改为输出高并锁存 */
+    gpio_latch_en(IO_PORTB_07, 0);
+    gpio_direction_output(IO_PORTB_07, 1);
+    gpio_set_pull_up(IO_PORTB_07, 0);
+    gpio_set_pull_down(IO_PORTB_07, 0);
+    gpio_latch_en(IO_PORTB_07, 1);
+}
+
 static void sleep_exit_callback(u32 usec)
 {
 #ifdef PORT_VCC33_CTRL_IO
@@ -1254,6 +1288,10 @@ void board_init()
 
 #ifdef CONFIG_STORY_BRINGUP
     power_key_init();
+    /* OTA 用软关机+定时唤醒代替 system_reset：覆盖默认软关机回调，
+       让 PB7(PW_EN) 在软关机期间保持输出高，电池供电不断 */
+    power_set_callback(TCFG_LOWPOWER_LOWPOWER_SEL, sleep_enter_callback,
+                       sleep_exit_callback, board_set_soft_poweroff_ota);
     /* 首读必然是 adc_add_sample_ch() 的占位值 1，扫描完成后才会变成实测值 */
     printf("STORY_BRINGUP: KEY_ADC=%d (1=扫描未完成)\r\n", power_key_adc_value());
 #if defined(CONFIG_STORY_AUDIO_TEST) && defined(CONFIG_AUDIO_ENABLE)
