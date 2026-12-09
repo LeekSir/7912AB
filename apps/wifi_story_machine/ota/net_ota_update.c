@@ -18,6 +18,7 @@
 #include "fs/fs.h"
 #include "update/update.h"
 #include "update/update_loader_download.h"
+#include "update/http_update.h"
 #include "http/http_cli.h"
 #include "wifi/wifi_connect.h"
 #include "syscfg/syscfg_id.h"
@@ -378,13 +379,11 @@ static void net_ota_state_cbk(int type, u32 state, void *priv)
         /* URL 已在启动时写入 VM，uboot 的 net_ota 用它对 UFW 收尾 */
         update_mode_api_v2(NET_UFW_UPDATA, NULL, NULL);
         os_time_dly(200);
-        /* 用软关机 + 10ms 定时唤醒代替 system_reset：
-           软关机流程会锁存 IO，PB7(PW_EN) 保持高电平，电池供电不会断；
-           唤醒后从 loader 区启动 net_ota.bin 继续网络升级。
-           （pure reset 会让 PB7 复位释放外部电源自锁，电池机直接断电） */
-        printf("[NET_OTA] soft poweroff reboot to uboot\n");
-        power_set_soft_poweroff(10);
-        /* 理论上不返回；返回说明软关机失败，退回原复位路径 */
+        /* 必须用软复位进 uboot：实测“软关机 + 定时唤醒”的复位源是
+           LPTMR WKUP,uboot 不会走升级流程,结果直接进了旧固件。
+           电源保持由 board_power_hold_init() 无条件拉高 PB7 +
+           VM_STORY_OTA_REBOOT 标记保证,软复位不会掉电。 */
+        printf("[NET_OTA] soft reset to uboot\n");
         system_reset();
     } else if (net_ota_err_is_file_same(ret_code->err_code) ||
                net_ota_err_is_file_same(ret_code->stu)) {
@@ -406,6 +405,31 @@ static void net_ota_state_cbk(int type, u32 state, void *priv)
 static void net_ota_task(void *priv)
 {
     struct net_ota_ctx *o = &net_ota;
+
+    /* 双备份：官方 OTA 路径。应用下载 update-ota.ufw,net_update 写入
+       另一份 bank 并设置启动信息,2 秒后自动复位,uboot 直接启动新 bank。
+       不能用单备份的 NET_UFW_UPDATA。 */
+    if (support_dual_bank_update_en) {
+        int ret;
+
+        printf("[NET_OTA] dual-bank download: %s\n", o->url);
+        o->state = NET_OTA_STATE_DOWNLOADING;
+        o->percent = 1;
+
+        ret = get_update_data(o->url);
+        if (ret == 0) {
+            o->state = NET_OTA_STATE_DONE;
+            o->percent = 100;
+            printf("[NET_OTA] dual-bank image written, reset pending\n");
+        } else {
+            o->state = NET_OTA_STATE_FAIL;
+            o->err = ret;
+            o->busy = 0;
+            printf("[NET_OTA] dual-bank download fail: %d\n", ret);
+        }
+        return;
+    }
+
     update_mode_info_t info = {
         .type = NET_UFW_UPDATA,
         .state_cbk = net_ota_state_cbk,
