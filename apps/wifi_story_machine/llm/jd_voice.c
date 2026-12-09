@@ -753,6 +753,11 @@ static int jd_get_token(const char *bot_id, const char *vendor_id)
             if (strstr(resp, "\"code\":1004")) {
                 jd_token_1004 = 1;
             }
+            if (strstr(resp, "\"code\":1003")) {
+                /* 时间戳签名错误：等 NTP 把时间同步到 RTC 后重试 */
+                printf("%s token: timestamp error, time=%lld (wait NTP)\n",
+                       JD_TAG, (long long)time(NULL));
+            }
             printf("%s token fail: %.200s\n", JD_TAG, resp);
             return -1;
         }

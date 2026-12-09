@@ -1292,6 +1292,11 @@ void board_init()
        让 PB7(PW_EN) 在软关机期间保持输出高，电池供电不断 */
     power_set_callback(TCFG_LOWPOWER_LOWPOWER_SEL, sleep_enter_callback,
                        sleep_exit_callback, board_set_soft_poweroff_ota);
+#ifdef CONFIG_RTC_ENABLE
+    /* bringup 分支原先跳过了 RTC 初始化：联网后的 NTP 时间无法落到 RTC，
+       time() 一直是 SDK 编译时间，京东鉴权的时间戳签名会失败（code 1003） */
+    rtc_early_init();
+#endif
     /* 首读必然是 adc_add_sample_ch() 的占位值 1，扫描完成后才会变成实测值 */
     printf("STORY_BRINGUP: KEY_ADC=%d (1=扫描未完成)\r\n", power_key_adc_value());
 #if defined(CONFIG_STORY_AUDIO_TEST) && defined(CONFIG_AUDIO_ENABLE)
