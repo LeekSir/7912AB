@@ -197,6 +197,44 @@ extern int spt5113c_get_touch(int *x, int *y, int *down);
 extern void wifi_sta_connect(char *ssid, char *pwd, char save);
 extern int wifi_bringup_is_on_done(void);
 
+/* “重新配网”标志：点按钮后写 VM，掉电重启仍进配网界面；
+   新网络连接成功后再清掉 */
+static int wf_reconfig_flag_get(void)
+{
+    u8 v = 0;
+
+    if (syscfg_read(VM_STORY_WIFI_RECONFIG_INDEX, &v, sizeof(v)) != sizeof(v)) {
+        return 0;
+    }
+    return v ? 1 : 0;
+}
+
+static void wf_reconfig_flag_set(u8 on)
+{
+    syscfg_write(VM_STORY_WIFI_RECONFIG_INDEX, &on, sizeof(on));
+}
+
+/* 删掉所有保存过的 SSID：避免重启后 WiFi 栈又自动连回旧路由 */
+static void wf_clear_stored_wifi(void)
+{
+    struct wifi_stored_sta_info stored[NETWORK_SSID_INFO_CNT];
+
+    for (int round = 0; round < 3; round++) {
+        int n = wifi_get_stored_sta_info(stored);
+
+        if (n <= 0) {
+            return;
+        }
+        if (n > NETWORK_SSID_INFO_CNT) {
+            n = NETWORK_SSID_INFO_CNT;
+        }
+        for (int i = 0; i < n; i++) {
+            printf("WIFI_CFG: del stored [%s]\n", (char *)stored[i].ssid);
+            wifi_del_stored_sta_info((char *)stored[i].ssid);
+        }
+    }
+}
+
 #if CONFIG_STORY_WAKE_WORD_ENABLE
 extern int aisp_open(u16 sample_rate);
 extern void aisp_suspend(void);
@@ -812,9 +850,7 @@ static void wf_draw_doubao(void)
     wf_button(WF_DB_UPG_X, WF_DB_UPG_Y, WF_DB_UPG_W, WF_DB_UPG_H, "升级",
               wf_press_btn == WF_BTN_UPGRADE ? C_ROW_SEL : C_ROW, C_TEXT);
 
-    /* 返回图片轮播 / 重新配网 */
-    wf_button(WF_SAFE_X, WF_DB_BTN_Y, WF_DB_BTN_W, WF_DB_BTN_H, "返回",
-              wf_press_btn == WF_BTN_BACK_CAROUSEL ? C_ROW_SEL : C_ROW, C_TEXT);
+    /* 重新配网（开机轮播已去掉，不再提供“返回轮播”按钮） */
     wf_button(WF_W - WF_SAFE_X - WF_DB_BTN_W, WF_DB_BTN_Y,
               WF_DB_BTN_W, WF_DB_BTN_H, "重新配网",
               wf_press_btn == WF_BTN_RECONFIG ? C_ROW_SEL : C_ROW, C_TEXT);
@@ -1125,6 +1161,8 @@ static void wf_conn_poll(void)
         if (!wf_conn_done) {
             wf_conn_done = 1;
             wf_conn_succ_ms = now;
+            /* 新网络已连通：清掉“重新配网”标志，下次开机正常进豆包页 */
+            wf_reconfig_flag_set(0);
             strcpy(wf_status, "连接成功");
             wf_status_color = C_OK;
             wf_draw_conn(3);
@@ -1329,16 +1367,16 @@ static void wf_on_tap(int x, int y)
 #endif
             break;
         }
-        if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H) {
-            if (x >= WF_SAFE_X && x < WF_SAFE_X + WF_DB_BTN_W) {
-                wf_back_carousel = 1;
-                printf("WIFI_CFG: exit voice page to carousel\n");
-            } else if (x >= WF_W - WF_SAFE_X - WF_DB_BTN_W &&
-                       x < WF_W - WF_SAFE_X) {
-                wf_reconfig = 1;
-                wf_list_top = 0;
-                wf_enter_scan();
-            }
+        if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H &&
+            x >= WF_W - WF_SAFE_X - WF_DB_BTN_W && x < WF_W - WF_SAFE_X) {
+            /* 重新配网：置掉电保持标志并清掉旧 SSID，
+               这样断电重启后也会停在配网界面，而不是直接进豆包页 */
+            printf("WIFI_CFG: reconfig requested\n");
+            wf_reconfig_flag_set(1);
+            wf_clear_stored_wifi();
+            wf_reconfig = 1;
+            wf_list_top = 0;
+            wf_enter_scan();
         }
         break;
 
@@ -1426,15 +1464,10 @@ static void wf_press_begin(int x, int y)
                 return;
             }
         }
-        if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H) {
-            if (x >= WF_SAFE_X && x < WF_SAFE_X + WF_DB_BTN_W) {
-                wf_press_btn = WF_BTN_BACK_CAROUSEL;
-                wf_draw_doubao();
-            } else if (x >= WF_W - WF_SAFE_X - WF_DB_BTN_W &&
-                       x < WF_W - WF_SAFE_X) {
-                wf_press_btn = WF_BTN_RECONFIG;
-                wf_draw_doubao();
-            }
+        if (y >= WF_DB_BTN_Y && y < WF_DB_BTN_Y + WF_DB_BTN_H &&
+            x >= WF_W - WF_SAFE_X - WF_DB_BTN_W && x < WF_W - WF_SAFE_X) {
+            wf_press_btn = WF_BTN_RECONFIG;
+            wf_draw_doubao();
         }
         break;
 
@@ -1832,7 +1865,12 @@ static void wf_task(void *p)
             os_time_dly(10);
         }
 
-        if (wf_has_stored_wifi()) {
+        if (wf_reconfig_flag_get()) {
+            /* 上次点了“重新配网”：即使还存着旧 WiFi，也先停留在配网界面 */
+            printf("WIFI_CFG: reconfig flag set, enter scan\n");
+            wf_reconfig = 1;
+            wf_enter_scan();
+        } else if (wf_has_stored_wifi()) {
             printf("WIFI_CFG: provisioned, enter voice page\n");
             wf_page = WF_PAGE_DOUBAO;
             wf_draw_doubao();

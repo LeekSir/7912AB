@@ -273,6 +273,7 @@ typedef enum JL_CONFIG_ERR_TABLE {
 #define    VM_STORY_OTA_VERSION_INDEX   170 //故事机 OTA 当前固件版本（YYMMDDHHMM）
 #define    VM_STORY_OTA_REBOOT_INDEX    171 //故事机 OTA 重启标记（复位后保持电源自锁）
 #define    VM_STORY_OTA_REBOOT_MAGIC    0x4F544131 //"OTA1"
+#define    VM_STORY_WIFI_RECONFIG_INDEX 172 //故事机“重新配网”标志（掉电保持）
 
 #define    CFG_PRODUCT_UUID_INDEX       246
 #define    CFG_PRODUCT_SN_INDEX         247
