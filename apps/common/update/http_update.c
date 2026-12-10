@@ -36,6 +36,7 @@ int get_update_data(const char *url)
 
     ctx->url = url;
     ctx->connection = "close";
+    ctx->user_http_header = CONFIG_OTA_HTTP_AUTH[0] ? CONFIG_OTA_HTTP_AUTH : NULL;
     ctx->timeout_millsec = 10000;
     ctx->cb = __httpcli_cb;
 

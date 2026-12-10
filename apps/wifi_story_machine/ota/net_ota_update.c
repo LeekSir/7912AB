@@ -92,6 +92,7 @@ static int net_ota_http_open_at(struct net_ota_ctx *o, u32 offset)
     o->ctx.cb = net_ota_http_cb;
     o->ctx.priv = o;
     o->ctx.connection = "close";
+    o->ctx.user_http_header = CONFIG_OTA_HTTP_AUTH[0] ? CONFIG_OTA_HTTP_AUTH : NULL;
     o->ctx.timeout_millsec = NET_OTA_TIMEOUT_MS;
     /* 不用 HTTP Range：SDK http_ops 对 206 分片流的处理有问题，
        loader 二次 seek 后会立刻报错。这里每次 seek 重新整文件 GET，
@@ -533,6 +534,7 @@ static int net_ota_manifest_get(const char *url, char *ver, int ver_size,
     ctx.timeout_millsec = 8000;
     ctx.priv = &body;
     ctx.connection = "close";
+    ctx.user_http_header = CONFIG_OTA_HTTP_AUTH[0] ? CONFIG_OTA_HTTP_AUTH : NULL;
 
     ret = httpcli_get(&ctx);
     httpcli_close(&ctx);

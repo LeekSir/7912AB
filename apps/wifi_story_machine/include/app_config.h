@@ -540,7 +540,11 @@
 #define CONFIG_OTA_FW_NAME                  "update.ufw"
 #endif
 #ifndef CONFIG_OTA_FW_URL
-#define CONFIG_OTA_FW_URL                   "https://ai-talk-1258466190.cos.ap-guangzhou.myqcloud.com/latest.txt"
+#define CONFIG_OTA_FW_URL                   "https://ota.smoothvaa.com:8080/vendor/AC7912/WB-AC79-01_R01/v1.0.0/latest.txt"
+#endif
+/* 服务器 OTA 目录的 HTTP Basic 认证头(不要带结尾 CRLF，http_cli 会补) */
+#ifndef CONFIG_OTA_HTTP_AUTH
+#define CONFIG_OTA_HTTP_AUTH                "Authorization: Basic c21vb3RodmFhOmJhaWx2MDgwMQ=="
 #endif
 /* 当前固件版本（YYMMDDHHMM），由 Makefile 以 -D 生成；用于升级前和服务器版本比较 */
 #ifndef CONFIG_OTA_FW_VERSION
