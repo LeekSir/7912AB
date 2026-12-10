@@ -45,9 +45,10 @@
 #define CONFIG_STORY_UI_WIFI_CFG                1
 #endif
 
-/* 1 = 开机/空闲轮播三张项目原图（2s 一张循环）；触摸后按配网状态进配网或豆包 */
+/* 1 = 开机/空闲轮播三张项目原图（2s 一张循环）；触摸后按配网状态进配网或豆包
+   0 = 不加载轮播图（图片占 426KB×2 bank，后续切 LVGL，暂时去掉） */
 #ifndef CONFIG_STORY_UI_BOOT_CAROUSEL
-#define CONFIG_STORY_UI_BOOT_CAROUSEL           1
+#define CONFIG_STORY_UI_BOOT_CAROUSEL           0
 #endif
 
 /* 1 = 背光延迟到第一张 UI 图片推屏后再打开（避免开机黑屏期亮背光） */

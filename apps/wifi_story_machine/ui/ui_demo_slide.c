@@ -10,7 +10,9 @@
 #include "lcd_drive.h"
 #include "lcd_data_driver.h"
 #include "ui_demo_assets.h"
+#if CONFIG_STORY_UI_BOOT_CAROUSEL
 #include "ui_boot_assets.h"
+#endif
 
 #if defined(CONFIG_BOARD_7912AB) && TCFG_LCD_JD9853_ENABLE
 
@@ -388,6 +390,7 @@ static void demo_task(void *p)
     }
 }
 
+#if CONFIG_STORY_UI_BOOT_CAROUSEL
 /* 点亮背光：同时把“屏幕已显示”告诉电源键状态机，松手不再按未满 3s 关机；
    已关机（USB 供电时固件仍在跑）则跳过，避免轮播把屏幕重新点亮 */
 static void ui_boot_backlight_on(void)
@@ -461,6 +464,7 @@ int ui_demo_boot_carousel(void)
         }
     }
 }
+#endif /* CONFIG_STORY_UI_BOOT_CAROUSEL */
 
 void ui_demo_slide_start(void)
 {

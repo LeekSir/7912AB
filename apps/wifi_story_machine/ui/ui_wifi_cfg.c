@@ -326,6 +326,29 @@ static void wf_text_center(int x0, int x1, int y, const char *s, u16 color)
     wf_text(x, y, s, color, x1 - x);
 }
 
+/* 没有开机轮播后，由 WiFi UI 第一帧负责点亮背光并确认按键开机 */
+static void wf_backlight_on_once(void)
+{
+    static u8 done;
+
+    if (done) {
+        return;
+    }
+    done = 1;
+#ifdef CONFIG_STORY_BRINGUP
+    {
+        extern u8 power_key_is_user_off(void);
+        extern void power_key_boot_confirm(void);
+
+        if (power_key_is_user_off()) {
+            return;
+        }
+        power_key_boot_confirm();
+    }
+#endif
+    lcd_bl_pinstate(1);
+}
+
 /* 逻辑画布旋转推屏：逻辑 (px,py) -> 原生 (py, LCD_H-1-px) */
 static void wf_flush(void)
 {
@@ -341,6 +364,7 @@ static void wf_flush(void)
     }
     lcd_set_draw_area(0, LCD_W - 1, 0, LCD_H - 1);
     ui_send_data_ready(wf_lcd, WF_LCD_BYTES);
+    wf_backlight_on_once();
 }
 
 /* ---------------- 通用控件 ---------------- */
