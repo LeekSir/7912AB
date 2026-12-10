@@ -96,7 +96,17 @@ EOF
 
 ## 6. 上传(vendor_ota_upload.sh)
 
-脚本在 **T14Builder**:`/usr/local/bin/vendor_ota_upload.sh`
+仓库内脚本:`scripts/vendor_ota_upload.sh`(T14Builder 上已安装到
+`/usr/local/bin/vendor_ota_upload.sh`)。新机器安装:
+
+```bash
+sudo install -m 755 scripts/vendor_ota_upload.sh /usr/local/bin/
+```
+
+上传走 SSH/SCP,不走 HTTPS 域名。需要该机器有可登录
+`litchijun@8.134.132.120:12119` 的 SSH 密钥(脚本不处理密码)。
+默认值可用环境变量覆盖:`OTA_HOST` / `OTA_PORT` / `OTA_USER` / `OTA_AUTH`
+(`OTA_AUTH` 只用于上传后验证下载,不是上传认证)。
 
 ```bash
 vendor_ota_upload.sh AC7912 WB-AC79-01_R01 v1.0.0 \
