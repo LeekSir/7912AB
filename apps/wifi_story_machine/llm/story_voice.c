@@ -20,6 +20,7 @@ static volatile int sv_inited;
 static volatile int sv_selected = STORY_VOICE_PLATFORM_DEFAULT;
 static volatile int sv_pending = -1;
 static volatile int sv_switching;
+static volatile int sv_suspended;   /* 配网等场景挂起：agent 断开云端连接 */
 static int sv_task_id;
 
 /* ---------------- agent 分发 ---------------- */
@@ -193,6 +194,10 @@ static void sv_task(void *p)
 int story_voice_init(void)
 {
     if (sv_inited) {
+        /* 之前被配网挂起过：回到豆包页时恢复云端连接 */
+        if (sv_suspended) {
+            story_voice_resume();
+        }
         return 0;
     }
     sv_inited = 1;
@@ -230,6 +235,39 @@ int story_voice_get_platform(void)
         return sv_pending;
     }
     return sv_selected;
+}
+
+int story_voice_suspend(void)
+{
+    if (!sv_inited || sv_suspended) {
+        return 0;
+    }
+    sv_suspended = 1;
+    sv_pending = -1;
+    sv_agent_stop_talk(sv_selected);
+    sv_agent_set_active(sv_selected, 0);
+    /* agent 任务在自己的 run_loop 里关闭 WS/播放器，最多等 0.5s 让云端断开 */
+    for (int i = 0; i < 25; i++) {
+        if (sv_agent_quiesced(sv_selected) && !sv_agent_playing(sv_selected)) {
+            break;
+        }
+        msleep(20);
+    }
+    printf("%s suspended (%s)\n", SV_TAG,
+           story_voice_platform_name(sv_selected));
+    return 0;
+}
+
+int story_voice_resume(void)
+{
+    if (!sv_inited || !sv_suspended) {
+        return 0;
+    }
+    sv_suspended = 0;
+    sv_agent_set_active(sv_selected, 1);
+    printf("%s resumed (%s)\n", SV_TAG,
+           story_voice_platform_name(sv_selected));
+    return 0;
 }
 
 const char *story_voice_platform_name(int platform)

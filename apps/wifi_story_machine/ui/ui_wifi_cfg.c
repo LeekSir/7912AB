@@ -1374,6 +1374,10 @@ static void wf_on_tap(int x, int y)
             printf("WIFI_CFG: reconfig requested\n");
             wf_reconfig_flag_set(1);
             wf_clear_stored_wifi();
+#if STORY_VOICE_ENABLE
+            /* 配网期间停掉对话并断开云端连接；回豆包页时自动恢复 */
+            story_voice_suspend();
+#endif
             wf_reconfig = 1;
             wf_list_top = 0;
             wf_enter_scan();

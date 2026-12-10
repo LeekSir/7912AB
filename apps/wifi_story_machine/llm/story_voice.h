@@ -33,6 +33,10 @@ const char *story_voice_platform_name(int platform);
 int story_voice_start_talk(void);
 int story_voice_start_talk_beep(void);
 int story_voice_stop_talk(void);
+/* 挂起/恢复当前平台：挂起会停掉本轮对话并断开云端 WebSocket，
+   配网等场景使用；再次进入豆包页时自动恢复 */
+int story_voice_suspend(void);
+int story_voice_resume(void);
 int story_voice_get_state(void);
 int story_voice_is_playing(void);
 const char *story_voice_state_str(void);
