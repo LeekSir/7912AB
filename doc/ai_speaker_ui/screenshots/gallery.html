@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>talk_apple · AI 音箱本机 UI（296×240）</title>
+<style>
+  body { margin: 0; padding: 24px; background: #0c0c0e; color: #e8e8ea;
+         font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
+  p  { font-size: 13px; color: #8a8a92; margin: 0 0 24px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 20px; }
+  figure { margin: 0; background: #17171b; border-radius: 12px; padding: 12px; }
+  figure img { width: 100%; border-radius: 8px; display: block; image-rendering: pixelated; }
+  figcaption { font-size: 13px; color: #a8c4e8; margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<h1>talk_apple · AI 音箱本机 UI（296×240）</h1>
+<p>w1~w21 为 watchOS 复刻基底；w22 起为 AI 音箱改造：基础设施 / 待机主页 / 音乐双音源 / AI 对话（豆包 / 京东 / 千问即时切换） / 闹钟 / 铃声 / 设置 · 蓝牙 · Wi-Fi 配网 · OTA 三态 / 恢复出厂。应用页为 3×2 六格 + 左右滑翻页，全部贴角控件按 R44 圆角屏内缩；Wi-Fi 密码页为大键三层软键盘（字母两页 + 数字符号）；表盘共 3 套（数字 / 双行数字+秒条 / 指针盘），点底部页码点可切换。w10 与 s1~s6 为改造前的旧配网与对话页（已废弃，仅留档）。</p>
+<div class="grid" id="grid"></div>
+<script>
+const screens = [
+  ["w1_boot_x2", "w1 开机动画"], ["w2_clock_x2", "w2 表盘 1 · 数字盘（时间 + 日期）"],
+  ["w3_apps_x2", "w3 应用网格 · 6 格分页（第 1 页 / 共 4 页）"], ["w3_pop_x2", "w3 图标弹出动效"],
+  ["w4_apps_p2_x2", "w4 应用网格 · 左滑翻到第 2 页"], ["w5_wheel_x2", "w5 数码表冠缩放"],
+  ["w6_wheel_mid_x2", "w6 滚轮中段"], ["w7_pair_x2", "w7 蓝牙配对"],
+  ["w8_pair_ok_x2", "w8 配对成功"], ["w9_music_x2", "w9 音乐播放"],
+  ["w10_chat_x2", "w10 旧豆包对话（已废弃）"], ["w11_datetime_x2", "w11 日期时间设置"],
+  ["w12_ota_x2", "w12 升级进度"],
+  ["w15_zoom_x2", "w15 图标放大"],
+  ["w15_face_dual_x2", "w15 表盘 2 · 双行数字 + 竖向秒条"], ["w15_face_analog_x2", "w15 表盘 3 · 指针盘"],
+  ["w16_cc_x2", "w16 控制中心"], ["w17_notif_x2", "w17 通知"],
+  ["w18_faces_x2", "w18 表盘切换 · 3 套缩略图"],
+  ["w20_charge_x2", "w20 充电"], ["w21_charge_low_x2", "w21 低电量"],
+  ["w22_infra_x2", "w22 基础设施 · 状态栏 / 浮条 / 音量浮层"],
+  ["w23_confirm_x2", "w23 确认弹窗（恢复出厂）"],
+  ["w24_home_x2", "w24 待机主页 · 时间 + 四图标状态栏"],
+  ["w25_lowbat_x2", "w25 低电量浮条"],
+  ["w26_music_bt_x2", "w26 蓝牙音乐播放页 ·【蓝牙】"],
+  ["w27_music_online_x2", "w27 在线音乐播放页 ·【在线】"],
+  ["w28_ai_listen_x2", "w28 AI 对话 · 豆包收音波纹"],
+  ["w28b_ai_jd_x2", "w28b AI 对话 · 切到京东（红核 + 芯片选中）"],
+  ["w28c_ai_qwen_x2", "w28c AI 对话 · 切到千问（紫核 + 芯片选中）"],
+  ["w29_ai_think_x2", "w29 AI 对话 · 思考三点"],
+  ["w30_ai_reply_x2", "w30 AI 对话 · 回复播放"],
+  ["w31_ai_mute_x2", "w31 AI 对话 · 麦克风已关闭"],
+  ["w32_alarm_list_x2", "w32 闹钟列表"],
+  ["w33_alarm_edit_x2", "w33 闹钟编辑 · 双滚轮"],
+  ["w34_ring_x2", "w34 铃声选择"],
+  ["w35_alarm_ring_x2", "w35 闹钟响铃 · 抢占播放"],
+  ["w36_settings_x2", "w36 设置主页 · 10 组轮盘"],
+  ["w37_bt_x2", "w37 蓝牙子页 · 已配对设备"],
+  ["w38_wifi_list_x2", "w38 无线网络 · 已连接 / 扫描列表"],
+  ["w39_wifi_pass_x2", "w39 Wi-Fi 密码 · 大键键盘（字母 A–M）"],
+  ["w39b_wifi_pass_nz_x2", "w39b Wi-Fi 密码 · 字母 N–Z 页"],
+  ["w39c_wifi_pass_123_x2", "w39c Wi-Fi 密码 · 数字符号页（ABC / @ / #）"],
+  ["w40_wifi_ok_x2", "w40 Wi-Fi 连接成功"],
+  ["w41_wifi_fail_x2", "w41 Wi-Fi 连接失败 · 重试 / 返回"],
+  ["w42_ota_ok_x2", "w42 系统更新 · 更新成功"],
+  ["w43_ota_fail_x2", "w43 系统更新 · 更新失败（保留原版本）"],
+  ["w44_factory_confirm_x2", "w44 恢复出厂 · 阻断式确认弹窗"],
+  ["s1_wifi_x2", "s1 旧配网 · 九键（已废弃）"], ["s2_lower_x2", "s2 旧小写键盘（已废弃）"],
+  ["s3_upper_x2", "s3 旧大写键盘（已废弃）"], ["s4_list_x2", "s4 旧 SSID 弹层（已废弃）"],
+  ["s5_chat_x2", "s5 旧豆包对话（已废弃）"]
+];
+const grid = document.getElementById('grid');
+for (const [f, label] of screens) {
+  const fig = document.createElement('figure');
+  fig.innerHTML = `<figcaption>${label}</figcaption><img src="${f}.png" alt="${label}" loading="lazy">`;
+  grid.appendChild(fig);
+}
+</script>
+</body>
+</html>
