@@ -74,3 +74,5 @@ apps/wifi_tuya_iot/tuya/.vscode/settings.json
 apps/wifi_tuya_iot/tuya/sdk/include/lwip/apps/FILES
 include_lib/driver/format.sh
 cpu/wl82/tools/WB-AC79-01_R01_*.ufw
+# 临时 UI 交付压缩包(代码已解到 talk_ui/custom)
+/lvgl/

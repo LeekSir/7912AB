@@ -258,6 +258,7 @@ INCLUDES := \
 	-I../../../../apps/common/example/third_party/lvgl_v8 \
 	-I../../../../apps/common/example/third_party/lvgl_v8/examples/porting \
 	-I../../../../apps/common/example/third_party/lvgl_v8/demos/widgets \
+	-I../../../../apps/wifi_story_machine/ui/talk_ui/custom \
 	-I../../../../apps/wifi_story_machine/ui/talk_ui/generated \
 
 
@@ -748,6 +749,18 @@ c_SRC_FILES := \
 	../../../../apps/wifi_story_machine/ui/talk_ui/generated/guider_fonts/lv_font_simsun_12.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/generated/guider_fonts/lv_font_simsun_14.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/generated/guider_fonts/lv_font_simsun_16.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/custom.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/ui_speaker.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/watch_ui.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_cn_16.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_mini_10.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_num_24.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_supp_14.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_supp_16.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_supp_20.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_watch_14.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_watch_20.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/sunflower_logo.c \
 
 
 # 需要编译的 .S 文件

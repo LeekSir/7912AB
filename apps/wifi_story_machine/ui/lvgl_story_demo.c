@@ -12,23 +12,11 @@
 #include "lv_port_disp.h"
 #include "lcd_drive.h"
 #include "gui_guider.h"
-#include "events_init.h"
+#include "custom.h"
 
 #if CONFIG_STORY_UI_LVGL_DEMO
 
 lv_ui guider_ui;
-
-static void lvgl_goto_talk_cb(lv_event_t *e)
-{
-    (void)e;
-    lv_scr_load(guider_ui.screen_2);
-}
-
-static void lvgl_goto_wifi_cb(lv_event_t *e)
-{
-    (void)e;
-    lv_scr_load(guider_ui.screen);
-}
 
 extern int spt5113c_get_touch(int *x, int *y, int *down);
 
@@ -67,14 +55,8 @@ static void lvgl_demo_task(void *priv)
     indev_drv.read_cb = lvgl_touch_read;
     lv_indev_drv_register(&indev_drv);
 
-    setup_ui(&guider_ui);
-    setup_scr_screen_2(&guider_ui);
-    events_init(&guider_ui);
-
-    /* 第一版先做页面跳转：WiFi 页的“连接/跳过”进语音页，“退出”回 WiFi 页 */
-    lv_obj_add_event_cb(guider_ui.screen_btn_conn, lvgl_goto_talk_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_add_event_cb(guider_ui.screen_btn_skip, lvgl_goto_talk_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_add_event_cb(guider_ui.screen_2_btn_exit, lvgl_goto_wifi_cb, LV_EVENT_CLICKED, NULL);
+    /* AI 音箱整套页面（待机/音乐/AI/闹钟/设置/配网/OTA）由 custom/watch_ui.c 构建 */
+    custom_init(&guider_ui);
 
     {
         int bl_on = 0;
