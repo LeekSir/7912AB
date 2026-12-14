@@ -4551,6 +4551,10 @@ static void wifi_conn_poll_cb(lv_timer_t * t)
         }
         wifi_st = 1;
         ui_st.wifi_ok = true;
+        {
+            u8 off = 0;
+            syscfg_write(VM_STORY_WIFI_RECONFIG_INDEX, &off, sizeof(off));
+        }
         wifi_state_apply();
         speaker_statusbar_refresh();
         return;
@@ -7373,9 +7377,9 @@ static void ai_close(void)
     ai_voice_release();
     if(ai_ducked) { watch_ui_music_duck(false); ai_ducked = false; }
 
-    lv_obj_t * back = (ai_prev != NULL) ? ai_prev : scr_clock;
+    /* 退出对话页统一回到应用页（之前从配网自动进对话时 ai_prev 是 WiFi 页） */
     ai_prev = NULL;
-    lv_scr_load_anim(back, LV_SCR_LOAD_ANIM_FADE_ON, 200, 0, false);
+    lv_scr_load_anim(scr_apps, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
 }
 
 /* 对外入口：唤醒词 / 长按表盘 / 环形菜单「对话」 */
@@ -7453,6 +7457,50 @@ static void ai_tap_cb(lv_event_t * e)
     else if(ai_state == AI_LISTEN) ai_set_state(AI_THINK);
     else if(ai_state == AI_THINK)  ai_set_state(AI_REPLY);
     else                           ai_close();
+}
+
+/* 对话页「重新配网」：清掉保存的 WiFi，停云端与 KWS，进入扫描页重新配网 */
+static void ai_reconfig_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    printf("WATCH_UI: reconfig wifi requested\n");
+
+    u8 on = 1;
+    syscfg_write(VM_STORY_WIFI_RECONFIG_INDEX, &on, sizeof(on));
+
+    struct wifi_stored_sta_info stored[NETWORK_SSID_INFO_CNT];
+    for(int round = 0; round < 3; round++) {
+        int n = wifi_get_stored_sta_info(stored);
+        if(n <= 0) break;
+        if(n > NETWORK_SSID_INFO_CNT) n = NETWORK_SSID_INFO_CNT;
+        for(int i = 0; i < n; i++) {
+            printf("WATCH_UI: del stored [%s]\n", (char *)stored[i].ssid);
+            wifi_del_stored_sta_info((char *)stored[i].ssid);
+        }
+    }
+
+    if(ai_auto_tmr) { lv_timer_del(ai_auto_tmr); ai_auto_tmr = NULL; }
+    ai_voice_stop();                    /* 停收音 + 轮询 */
+    if(ai_real) {
+        story_voice_stop_talk();
+        ai_talking = 0;
+        story_voice_suspend();          /* 断开云端连接，配网期间不占资源 */
+    }
+    ai_kws_suspend();
+    ai_real = 0;
+    ai_state = AI_IDLE;
+    if(ai_ducked) { watch_ui_music_duck(false); ai_ducked = false; }
+    ai_prev = NULL;
+
+    wifi_from_settings = 0;
+    ai_open_pending = 1;                /* 配网成功后回到对话页 */
+    if(!wifi_is_on() && !wifi_on_pending) {
+        wifi_on_pending = 1;
+        wifi_and_network_on();
+    }
+    wifi_scan_start();
+    wifi_refresh();
+    lv_scr_load_anim(scr_wifi, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
 }
 
 static void ai_gesture_cb(lv_event_t * e)
@@ -7682,6 +7730,29 @@ static void build_ai_screen(void)
     lv_obj_set_style_text_color(ai_wake_hint, C_SUB, 0);
     lv_label_set_text(ai_wake_hint, "说“小杰小杰”或轻触说话");
     lv_obj_align(ai_wake_hint, LV_ALIGN_TOP_MID, 0, 64);
+
+    /* 底部「重新配网」 */
+    lv_obj_t * reconfig = lv_obj_create(scr_ai);
+    lv_obj_remove_style_all(reconfig);
+    lv_obj_set_size(reconfig, 96, 26);
+    lv_obj_align(reconfig, LV_ALIGN_BOTTOM_MID, 0, -8);
+    lv_obj_set_style_radius(reconfig, 13, 0);
+    lv_obj_set_style_bg_color(reconfig, C_ROW, 0);
+    lv_obj_set_style_bg_opa(reconfig, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(reconfig, 1, 0);
+    lv_obj_set_style_border_color(reconfig, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_border_opa(reconfig, 24, 0);
+    lv_obj_clear_flag(reconfig, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(reconfig, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(reconfig, 4);
+    lv_obj_add_event_cb(reconfig, ai_reconfig_cb, LV_EVENT_CLICKED, NULL);
+    press_feedback(reconfig);
+
+    lv_obj_t * rl = lv_label_create(reconfig);
+    lv_obj_set_style_text_font(rl, &lv_font_music_16, 0);
+    lv_obj_set_style_text_color(rl, C_ACCENT, 0);
+    lv_label_set_text(rl, "重新配网");
+    lv_obj_center(rl);
 
     ai_plat_apply();
     ai_set_state(AI_IDLE);

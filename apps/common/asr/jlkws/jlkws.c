@@ -339,9 +339,10 @@ static void aisp_task(void *priv)
             }
 #endif
 
-            /* 0/1 是唤醒词（小杰小杰 / 小杰同学）。用窗口峰值过滤静音，
-               避免模型把"未检测到"返回 0 时误触发。 */
-            if (ret >= 0 && ret <= 1) {
+            /* 模型返回约定（库内 switch.table 映射）：
+               2 = 小杰小杰, 3 = 小杰同学, 4=播放音乐, 5=暂停, 7/8=音量, 9/10=上下首。
+               之前误写成 0..1，导致两个唤醒词永远不会命中。 */
+            if (ret == 2 || ret == 3) {
                 for (int i = 0; i < KWS_PEAK_WIN_FRAMES; i++) {
                     if (kws_peak_win[i] > win_peak) {
                         win_peak = kws_peak_win[i];
@@ -355,10 +356,11 @@ static void aisp_task(void *priv)
                     jl_far_kws_model_reset(kws);
                     continue;
                 }
+                jl_far_kws_model_reset(kws);
             }
         }
 
-        if (ret > 1) {
+        if (ret >= 4) {
             printf("++++++++++++++++++ %d ++++++++++++++++++\n", ret);
 #if AEC_DATA_TO_SD
             if (__this->mic_enc) {
