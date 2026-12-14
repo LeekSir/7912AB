@@ -4409,7 +4409,7 @@ static int wifi_scan_collect(void)
     int n = 0;
 
     if (!res) {
-        if (wifi_scan_ticks >= 16) {
+        if (wifi_scan_ticks >= 30) {
             wifi_ap_cnt = 0;
             wifi_list_update();
             if (wifi_scan_lbl) {
@@ -4497,25 +4497,19 @@ static void wifi_scan_poll_cb(lv_timer_t * t)
             return;
         }
         wifi_clear_scan_result();
-        if (wifi_scan_req() != 0) {
-            printf("WATCH_UI: scan req busy\n");
-            /* 扫描/连接占用时重试，不能直接当作已发起 */
-            if (++wifi_scan_ticks > 10) {
-                wifi_scan_stop();
-                if (wifi_scan_lbl) {
-                    lv_obj_clear_flag(wifi_scan_lbl, LV_OBJ_FLAG_HIDDEN);
-                    lv_label_set_text(wifi_scan_lbl, "未找到网络，点刷新重试");
-                }
-            }
-            return;
-        }
+        /* 注意：wifi_scan_req() 返回 -1 表示 WiFi 正在扫描/连接中，
+           按 SDK 说明只需等待结果，不能反复清结果、反复重发扫描请求。
+           之前这里每 500ms 重试 + 清结果，会把已完成的扫描结果清掉，
+           表现为 WiFi 列表永远扫不到东西。 */
+        int ret = wifi_scan_req();
+        printf("WATCH_UI: scan req ret=%d\n", ret);
         wifi_scan_req_sent = 1;
         wifi_scan_ticks = 0;
         return;
     }
 
-    if (++wifi_scan_ticks < 10) {
-        return;     /* 5s 内先等扫描完成 */
+    if (++wifi_scan_ticks < 6) {
+        return;     /* 先等 3s 让扫描完成 */
     }
     if (wifi_scan_collect()) {
         wifi_scan_stop();
@@ -8355,6 +8349,10 @@ void watch_ui_init(lv_ui * ui)
 
     /* 全局组件（状态栏 / 浮条 / 音量 / 确认弹窗）初始化 */
     speaker_ui_init();
+
+    /* STA 连接超时从 60s 降到 10s：避免旧 SSID 回连失败时长时间占住
+       扫描/配网请求（wifi_scan_req 在连接中会一直返回忙） */
+    wifi_set_sta_connect_timeout(10);
 
     /* 真实 WiFi 状态同步（状态栏 / 设置页 / WiFi 页） */
     wifi_status_poll_cb(NULL);

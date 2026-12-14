@@ -374,7 +374,7 @@
 #define CONFIG_ASR_ALGORITHM                    JLKWS_ALGORITHM
 /* KWS 唤醒峰值门限（0~32767，取最近 1s 窗口峰值）：
  * 越大越不灵敏、误唤醒越少；远场唤醒差可降到 400/300。 */
-#define CONFIG_STORY_KWS_PEAK_GATE              600
+#define CONFIG_STORY_KWS_PEAK_GATE              300
 #endif
 
 #ifdef CONFIG_ASR_ALGORITHM

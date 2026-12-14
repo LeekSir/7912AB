@@ -356,6 +356,9 @@ static void aisp_task(void *priv)
                     jl_far_kws_model_reset(kws);
                     continue;
                 }
+                /* 模型命中但峰值没过门限：也打印，便于区分模型没识别 vs 门限太高 */
+                printf("[KWS] wake low peak ret=%d peak=%d win_peak=%u gate=%d\n",
+                       ret, peak, win_peak, CONFIG_STORY_KWS_PEAK_GATE);
                 jl_far_kws_model_reset(kws);
             }
         }
