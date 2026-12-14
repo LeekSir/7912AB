@@ -214,16 +214,16 @@ static void wf_reconfig_flag_set(u8 on)
     syscfg_write(VM_STORY_WIFI_RECONFIG_INDEX, &on, sizeof(on));
 }
 
-/* 删掉所有保存过的 SSID：避免重启后 WiFi 栈又自动连回旧路由 */
+/* 删掉所有保存过的 SSID + 当前模式记录：避免重启后 WiFi 栈又自动连回旧路由 */
 static void wf_clear_stored_wifi(void)
 {
     struct wifi_stored_sta_info stored[NETWORK_SSID_INFO_CNT];
 
-    for (int round = 0; round < 3; round++) {
+    for (int round = 0; round < NETWORK_SSID_INFO_CNT + 2; round++) {
         int n = wifi_get_stored_sta_info(stored);
 
         if (n <= 0) {
-            return;
+            break;
         }
         if (n > NETWORK_SSID_INFO_CNT) {
             n = NETWORK_SSID_INFO_CNT;
@@ -233,6 +233,8 @@ static void wf_clear_stored_wifi(void)
             wifi_del_stored_sta_info((char *)stored[i].ssid);
         }
     }
+    /* 清掉 WIFI_INFO_IDX 中的当前 STA 配置，防止重置/重启后按旧记录回连 */
+    wifi_store_mode_info(SMP_CFG_MODE, "", "");
 }
 
 #if CONFIG_STORY_WAKE_WORD_ENABLE

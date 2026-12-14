@@ -392,6 +392,7 @@ static char        wifi_ap_ssid[WIFI_AP_MAX][33];
 static uint8_t     wifi_ap_cnt;
 static uint8_t     wifi_on_pending;                  /* 刚点开开关，等 wifi_is_on 生效 */
 static uint8_t     wifi_on_prev;                     /* 上次同步的射频开关状态 */
+static uint8_t     wifi_reconfig_active;             /* 1=重新配网中：忽略旧 WiFi 连接状态 */
 static lv_timer_t *wifi_scan_tmr;
 static lv_timer_t *wifi_conn_tmr;
 static lv_timer_t *wifi_status_tmr;
@@ -533,6 +534,7 @@ static void wifi_scan_stop(void);
 static void wifi_layout_refresh(void);
 static void wifi_connect_start(void);
 static void wifi_status_poll_cb(lv_timer_t * t);
+static void ai_kws_resume(void);
 static void ota_state_apply(void);
 static void wifi_open_pass(const char * ssid);
 static void build_music_screen(void);
@@ -878,6 +880,21 @@ static void boot_done_cb(lv_timer_t * t)
 
     /* 开机动画结束、系统已稳定：这时再确保本地 KWS 已启动（对齐旧豆包页时序） */
     kws_ensure_open();
+
+    /* 上次点了「重新配网」：旧配网信息已清空，开机直接进扫描页 */
+    {
+        u8 reconfig = 0;
+        if(syscfg_read(VM_STORY_WIFI_RECONFIG_INDEX, &reconfig, sizeof(reconfig)) == sizeof(reconfig) &&
+           reconfig) {
+            printf("WATCH_UI: reconfig flag set, enter wifi scan\n");
+            wifi_from_settings = 0;
+            ai_open_pending = 0;
+            wifi_refresh();
+            wifi_scan_start();
+            lv_scr_load_anim(scr_wifi, LV_SCR_LOAD_ANIM_FADE_ON, 320, 0, false);
+            return;
+        }
+    }
 
     /* 不强制配网：始终进表盘，需要联网时用户自己从 网络/设置 进入 */
     lv_scr_load_anim(scr_clock, LV_SCR_LOAD_ANIM_FADE_ON, 320, 0, false);
@@ -4230,6 +4247,10 @@ static void wifi_back_cb(lv_event_t * e)
     }
 
     lv_obj_t * dst;
+
+    /* 重新配网期间挂起了 KWS：退出配网页要恢复，否则表盘上唤醒词失效 */
+    if(ai_kws_suspended) ai_kws_resume();
+
     if(ai_open_pending) {
         /* 从「打开对话缺网 → 去配网」进来：退出配网回表盘 */
         ai_open_pending = 0;
@@ -4291,6 +4312,7 @@ static void wifi_switch_cb(lv_event_t * e)
             lv_timer_del(wifi_conn_tmr);
             wifi_conn_tmr = NULL;
         }
+        wifi_reconfig_active = 0;
         wifi_and_network_off();
         ui_st.wifi_ok = false;
         wifi_ap_cnt = 0;
@@ -4545,6 +4567,7 @@ static void wifi_conn_poll_cb(lv_timer_t * t)
         }
         wifi_st = 1;
         ui_st.wifi_ok = true;
+        wifi_reconfig_active = 0;
         {
             u8 off = 0;
             syscfg_write(VM_STORY_WIFI_RECONFIG_INDEX, &off, sizeof(off));
@@ -4591,6 +4614,11 @@ static void wifi_status_poll_cb(lv_timer_t * t)
     (void)t;
     bool on = (wifi_is_on() != 0);
     bool ok = (wifi_get_sta_connect_state() == WIFI_STA_NETWORK_STACK_DHCP_SUCC);
+
+    /* 重新配网清掉旧配置后、新网络连上之前，旧链路即使还关联着也不算已配网 */
+    if (wifi_reconfig_active) {
+        ok = false;
+    }
 
     if (on && wifi_on_pending) {
         wifi_on_pending = 0;
@@ -5630,6 +5658,7 @@ static void cc_btn_cb(lv_event_t * e)
                 lv_timer_del(wifi_conn_tmr);
                 wifi_conn_tmr = NULL;
             }
+            wifi_reconfig_active = 0;
             wifi_and_network_off();
             ui_st.wifi_ok = false;
             wifi_ap_cnt = 0;
@@ -7453,17 +7482,15 @@ static void ai_tap_cb(lv_event_t * e)
     else                           ai_close();
 }
 
-/* 对话页「重新配网」：清掉保存的 WiFi，停云端与 KWS，进入扫描页重新配网 */
-static void ai_reconfig_cb(lv_event_t * e)
+/* 彻底清掉已保存的配网信息：
+ * 1) 删除所有存过的 SSID（wifi_del_stored_sta_info 只在 STA 模式生效，必须先做）；
+ * 2) 清掉当前模式/凭证记录（WIFI_INFO_IDX），否则重启后可能仍按旧 STA 配置回连。 */
+static void ai_clear_wifi_provision(void)
 {
-    lv_event_stop_bubbling(e);
-    printf("WATCH_UI: reconfig wifi requested\n");
-
-    u8 on = 1;
-    syscfg_write(VM_STORY_WIFI_RECONFIG_INDEX, &on, sizeof(on));
-
     struct wifi_stored_sta_info stored[NETWORK_SSID_INFO_CNT];
-    for(int round = 0; round < 3; round++) {
+    int left;
+
+    for(int round = 0; round < NETWORK_SSID_INFO_CNT + 2; round++) {
         int n = wifi_get_stored_sta_info(stored);
         if(n <= 0) break;
         if(n > NETWORK_SSID_INFO_CNT) n = NETWORK_SSID_INFO_CNT;
@@ -7473,6 +7500,20 @@ static void ai_reconfig_cb(lv_event_t * e)
         }
     }
 
+    left = wifi_get_stored_sta_info(stored);
+    if(wifi_store_mode_info(SMP_CFG_MODE, "", "") != 0) {
+        printf("WATCH_UI: clear wifi mode info fail\n");
+    }
+    printf("WATCH_UI: wifi provision cleared (left=%d)\n", left);
+}
+
+/* 对话页「重新配网」：清掉保存的 WiFi，停云端与 KWS，进入扫描页重新配网 */
+static void ai_reconfig_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    printf("WATCH_UI: reconfig wifi requested\n");
+
+    /* 先停语音/云端/KWS，配网期间不再占用MIC和网络连接 */
     if(ai_auto_tmr) { lv_timer_del(ai_auto_tmr); ai_auto_tmr = NULL; }
     ai_voice_stop();                    /* 停收音 + 轮询 */
     if(ai_real) {
@@ -7485,6 +7526,23 @@ static void ai_reconfig_cb(lv_event_t * e)
     ai_state = AI_IDLE;
     if(ai_ducked) { watch_ui_music_duck(false); ai_ducked = false; }
     ai_prev = NULL;
+
+    u8 on = 1;
+    syscfg_write(VM_STORY_WIFI_RECONFIG_INDEX, &on, sizeof(on));
+    ai_clear_wifi_provision();
+
+    /* 旧配置已清：旧链路在选新 SSID 并重新连接前视为无效 */
+
+    wifi_reconfig_active = 1;
+    ui_st.wifi_ok = false;
+    wifi_st = 0;
+    wifi_cur_ssid[0] = '\0';
+    memset(wifi_pass_buf, 0, sizeof(wifi_pass_buf));
+    wifi_pass_len = 0;
+    if(wifi_conn_tmr) {
+        lv_timer_del(wifi_conn_tmr);
+        wifi_conn_tmr = NULL;
+    }
 
     wifi_from_settings = 0;
     ai_open_pending = 1;                /* 配网成功后回到对话页 */
