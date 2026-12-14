@@ -143,9 +143,11 @@ void lv_port_disp_init(void)
     /*Set a display buffer*/
     disp_drv.draw_buf = &draw_buf_dsc_3;
 
-    /* 整帧刷新 + TE：去掉 sw_rotate 后 LVGL 允许 full_refresh */
+    /* 整帧刷新：关闭后 LVGL 只重绘 invalidate 到的区域（按钮、时间数字、
+       状态栏只刷局部），避免任何小改动都整屏 296x240 重绘 + 整帧 SPI 30ms。
+       TE 仍在每次 flush 前等待，局部窗口写入同样防撕裂。 */
 #ifndef LVGL_FULL_REFRESH
-#define LVGL_FULL_REFRESH 1
+#define LVGL_FULL_REFRESH 0
 #endif
     disp_drv.full_refresh = LVGL_FULL_REFRESH;
 

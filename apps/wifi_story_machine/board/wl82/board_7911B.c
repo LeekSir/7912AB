@@ -347,7 +347,14 @@ static const struct adc_platform_data adc_data = {
     .linein_channel = TCFG_LINEIN_CHANNEL_MAP,
     .mic_ch_num = TCFG_MIC_CHANNEL_NUM,
     .linein_ch_num = TCFG_LINEIN_CHANNEL_NUM,
+    /* 7912AB 只配置了 MIC0/NUM=1：必须关掉 all_channel_open，
+       否则 ADC DMA 按多路 slot 出数，单通道 PCM 编码器实测会以
+       约 4x 实时速率回调，云端收到“快放”音频后判定无有效语音。 */
+#ifdef CONFIG_ALL_ADC_CHANNEL_OPEN_ENABLE
     .all_channel_open = 1,
+#else
+    .all_channel_open = 0,
+#endif
     .isel = 2,
     .dump_num = 320,
 };

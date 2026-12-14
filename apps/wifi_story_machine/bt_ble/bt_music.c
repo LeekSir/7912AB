@@ -105,6 +105,37 @@ struct app_bt_opr {
 static struct app_bt_opr app_bt_hdl;
 #define __this 	(&app_bt_hdl)
 
+/* 给 UI（watch_ui）用的蓝牙音乐信息和远端设备名 */
+char bt_music_title[64];
+char bt_music_artist[64];
+char bt_music_album[64];
+char bt_remote_name[64];
+u32  bt_music_total_ms;
+u32  bt_music_pos_ms;
+
+/* UI 调音量：本地 A2DP 解码器立即生效，同时同步给手机（AVRCP absolute volume） */
+void bt_music_set_volume(int volume)
+{
+    if (volume < 0) {
+        volume = 0;
+    }
+    if (volume > 100) {
+        volume = 100;
+    }
+
+    __this->media_volume = (u8)volume;
+    set_app_music_volume(volume, BT_MUSIC_MODE);
+
+    if (__this->dec_server) {
+        union audio_req req = {0};
+        req.dec.cmd    = AUDIO_DEC_SET_VOLUME;
+        req.dec.volume = volume;
+        server_request(__this->dec_server, AUDIO_REQ_DEC, &req);
+    }
+
+    user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_SEND_VOL, 0, NULL);
+}
+
 #define SBC_FILTER_TIME_MS			2000	//后台音频过滤时间ms
 #define SBC_ZERO_TIME_MS			500		//静音多长时间认为已经退出
 #define NO_SBC_TIME_MS				100		//无音频时间ms
@@ -307,6 +338,10 @@ static void bt_read_remote_name(u8 status, u8 *addr, u8 *name)
         log_error("remote_name fail ");
     } else {
         log_info("remote_name : %s ", name);
+        if (name) {
+            strncpy(bt_remote_name, (char *)name, sizeof(bt_remote_name) - 1);
+            bt_remote_name[sizeof(bt_remote_name) - 1] = 0;
+        }
     }
 
     put_buf(addr, 6);
@@ -343,6 +378,7 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
 
     switch (type) {
     case 0:
+        bt_music_pos_ms = time;
         if (time) {
             u32 player_time_min = time / 1000 / 60;
             u32 player_time_sec = time / 1000 - (player_time_min * 60);
@@ -353,6 +389,8 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
         if (len > 0) {
             memcpy(buf, info, len >= sizeof(buf) ? sizeof(buf) - 1 : len);
             log_debug("bt music title : %s", buf);
+            strncpy(bt_music_title, buf, sizeof(bt_music_title) - 1);
+            bt_music_title[sizeof(bt_music_title) - 1] = 0;
         }
         deal_type |= BIT(type);
         break;
@@ -360,6 +398,8 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
         if (len > 0) {
             memcpy(buf, info, len >= sizeof(buf) ? sizeof(buf) - 1 : len);
             log_debug("bt music artist : %s", buf);
+            strncpy(bt_music_artist, buf, sizeof(bt_music_artist) - 1);
+            bt_music_artist[sizeof(bt_music_artist) - 1] = 0;
         }
         deal_type |= BIT(type);
         break;
@@ -367,6 +407,8 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
         if (len > 0) {
             memcpy(buf, info, len >= sizeof(buf) ? sizeof(buf) - 1 : len);
             log_debug("bt music album : %s", buf);
+            strncpy(bt_music_album, buf, sizeof(bt_music_album) - 1);
+            bt_music_album[sizeof(bt_music_album) - 1] = 0;
         }
         deal_type |= BIT(type);
         break;
@@ -387,15 +429,25 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
         }
         deal_type |= BIT(type);
         break;
-    case 7:
-        if (len > 8) {
-            len = 8;
+    case 7: {
+        u32 total = 0;
+
+        if (len == 4 && !(info[0] >= '0' && info[0] <= '9')) {
+            memcpy(&total, info, 4);
+        } else {
+            char tbuf[16] = {0};
+            if (len > 8) {
+                len = 8;
+            }
+            memcpy(tbuf, info, len);
+            total = (u32)atoi(tbuf);
         }
-        memcpy(buf, info, len);
-        log_debug("bt music total time : %s ms", buf);
+        bt_music_total_ms = total;
+        log_debug("bt music total time : %u ms", total);
         deal_type |= BIT(type);
         deal_type = 0;
         break;
+    }
     default:
         break;
     }
@@ -440,6 +492,12 @@ static void bredr_handle_register(void)
 
 static void bt_function_select_init(void)
 {
+    /* 原厂 demo 会在这里初始化 A2DP/HFP 音量；本工程漏了，
+       media_volume 静态初始化为 0，手机不推 absolute volume 时
+       earphone_a2dp_audio_codec_open(..., 0) 直接把 A2DP 打开成静音。 */
+    __this->media_volume = 60;
+    __this->call_volume  = 60;
+
     /* __set_a2dp_auto_play_flag(1); */
     __set_user_ctrl_conn_num(TCFG_BD_NUM);
     __set_support_msbc_flag(1);
@@ -718,6 +776,16 @@ static void a2dp_drop_frame(void *p)
     }
 }
 
+/* 用 app_music 的全局音量（设置页 / 音量浮层 / syscfg 恢复值）作为 A2DP 打开音量 */
+static u8 bt_music_app_volume(void)
+{
+    int v = get_app_music_volume();
+    if (v < 0 || v > 100) {
+        return __this->media_volume ? __this->media_volume : 60;
+    }
+    return (u8)v;
+}
+
 static void a2dp_audio_codec_open(void)
 {
     if (__this->a2dp_drop_frame_timer) {
@@ -725,6 +793,7 @@ static void a2dp_audio_codec_open(void)
         __this->a2dp_drop_frame_timer = 0;
     }
     if (!__this->dec_server) {
+        __this->media_volume = bt_music_app_volume();
         __this->dec_server = earphone_a2dp_audio_codec_open(__this->media_type, __this->media_volume);//A2DP_CODEC_SBC);
         if (__this->dec_server) {
             __this->media_play_flag = 1;
@@ -777,6 +846,22 @@ void bt_connection_enable(void)
     bt_wait_connect_and_phone_connect_switch(0);
 #endif
 #endif
+}
+
+/* 配对页/配对按钮：立刻进入可发现+可连接，并取消开机回连搜索，
+   让手机蓝牙列表马上能搜到本机（bt_connection_enable 已开启时是幂等的）。 */
+void bt_enter_pairing_mode(void)
+{
+    if (!__this->enable) {
+        bt_connection_enable();
+    }
+    if (__this->auto_connection_timer) {
+        sys_timeout_del(__this->auto_connection_timer);
+        __this->auto_connection_timer = 0;
+    }
+    __this->auto_connection_counter = 0;
+    user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
+    bt_wait_phone_connect_control(1);
 }
 
 static void bt_power_off(void *p)
@@ -950,6 +1035,8 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         clear_current_poweron_memory_search_index(0);
     case BT_STATUS_FIRST_CONNECTED:
         log_info("BT_STATUS_CONNECTED");
+        /* 远端设备名由协议栈/ bt_read_remote_name 回调异步上报；
+           USER_CTRL_READ_REMOTE_NAME 需要 6 字节蓝牙地址参数，传 NULL 会崩 */
         __this->emitter_reconnect_cnt = 0;
         __this->emitter_reconnect_flag = 0;
         sys_auto_sniff_controle(1, NULL);
@@ -985,6 +1072,14 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
     case BT_STATUS_FIRST_DISCONNECT:
     case BT_STATUS_SECOND_DISCONNECT:
         log_info("BT_STATUS_DISCONNECT");
+        if (get_total_connect_dev() == 0) {
+            bt_music_title[0] = 0;
+            bt_music_artist[0] = 0;
+            bt_music_album[0] = 0;
+            bt_remote_name[0] = 0;
+            bt_music_total_ms = 0;
+            bt_music_pos_ms = 0;
+        }
         /* __this->call_flag = 0; */
         /* __this->media_play_flag = 0; */
         sys_auto_sniff_controle(0, NULL);
@@ -1117,6 +1212,9 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         break;
     case BT_STATUS_A2DP_MEDIA_START:
         log_info(" BT_STATUS_A2DP_MEDIA_START");
+        /* 主动拉一次歌曲信息和播放进度给 UI */
+        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_MUSIC_INFO, 0, NULL);
+        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_PLAY_TIME, 0, NULL);
         __this->call_flag = 0;
         __this->mute = 0;
         if (get_bt_connecting_flag()) {
@@ -1126,6 +1224,7 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
             break;
         }
         if (!__this->dec_server) {
+            __this->media_volume = bt_music_app_volume();
             __this->dec_server = earphone_a2dp_audio_codec_open(bt->value, __this->media_volume);//A2DP_CODEC_SBC);
             if (__this->dec_server) {
                 __this->media_play_flag = 1;
@@ -1135,6 +1234,7 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         break;
     case BT_STATUS_A2DP_MEDIA_STOP:
         log_info(" BT_STATUS_A2DP_MEDIA_STOP");
+        bt_music_pos_ms = 0;
         if (__this->a2dp_drop_frame_timer) {
             sys_timeout_del(__this->a2dp_drop_frame_timer);
             __this->a2dp_drop_frame_timer = 0;

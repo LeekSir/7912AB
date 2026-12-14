@@ -24,8 +24,8 @@
 ui_state_t ui_st = {
     .vol       = 62,
     .mic_muted = false,
-    .wifi_ok   = true,
-    .bt_ok     = true,
+    .wifi_ok   = false,     /* 由 wifi_status_poll_cb 同步真实状态 */
+    .bt_ok     = false,     /* 蓝牙功能尚未接入 */
     .batt_pct  = 62,
     .charging  = false,
     .src       = UI_SRC_BT,
@@ -50,6 +50,12 @@ typedef struct {
 
 static sb_widgets_t sb_list[SB_MAX];
 static uint8_t      sb_cnt;
+
+/* 刷新缓存：状态栏的样式/文本没变就不碰控件。
+ * clock_tick_cb 每秒都会调 speaker_statusbar_refresh()，
+ * 而无条件 set_style / lv_label_set_text 每次都会 invalidate 整条状态栏。 */
+static uint8_t sb_last_valid;
+static uint8_t sb_last_wifi, sb_last_bt, sb_last_mic, sb_last_batt, sb_last_chg;
 
 /* 没有麦克风字形，自绘一个 16x16 的麦克风 */
 static void mic_icon_make(lv_obj_t * parent, sb_widgets_t * w)
@@ -145,12 +151,28 @@ lv_obj_t * speaker_statusbar(lv_obj_t * parent)
     lv_label_set_text(w->batt, LV_SYMBOL_BATTERY_3);
     lv_obj_align(w->batt, LV_ALIGN_RIGHT_MID, -26, 0);
 
+    sb_last_valid = 0;          /* 新增了一条状态栏，必须整体重刷一次 */
     speaker_statusbar_refresh();
     return bar;
 }
 
 void speaker_statusbar_refresh(void)
 {
+    if(sb_last_valid &&
+       sb_last_wifi == (uint8_t)ui_st.wifi_ok &&
+       sb_last_bt   == (uint8_t)ui_st.bt_ok &&
+       sb_last_mic  == (uint8_t)ui_st.mic_muted &&
+       sb_last_batt == ui_st.batt_pct &&
+       sb_last_chg  == (uint8_t)ui_st.charging) {
+        return;
+    }
+    sb_last_valid = 1;
+    sb_last_wifi  = (uint8_t)ui_st.wifi_ok;
+    sb_last_bt    = (uint8_t)ui_st.bt_ok;
+    sb_last_mic   = (uint8_t)ui_st.mic_muted;
+    sb_last_batt  = ui_st.batt_pct;
+    sb_last_chg   = (uint8_t)ui_st.charging;
+
     const char * bsym;
     lv_color_t  bcol;
 
@@ -239,18 +261,90 @@ void speaker_toast(const char * txt)
 }
 
 /**********************
- *      音量浮层
+ *      音量浮层（可调：− / 拖动滑条 / +）
  **********************/
 static lv_obj_t *  sp_vol;
-static lv_obj_t *  sp_vol_bar;
-static lv_obj_t *  sp_vol_icon;
+static lv_obj_t *  sp_vol_slider;
 static lv_timer_t *sp_vol_tmr;
+static uint8_t     sp_vol_syncing;
+static uint8_t     sp_vol_pressing;
+
+extern void bt_music_set_volume(int volume);
+/* watch_ui.c：把音量同步到设置页右侧取值 */
+extern void watch_ui_volume_changed(void);
 
 static void sp_vol_hide_cb(lv_timer_t * t)
 {
     lv_timer_del(t);
     sp_vol_tmr = NULL;
-    if(sp_vol) lv_obj_add_flag(sp_vol, LV_OBJ_FLAG_HIDDEN);
+    if(sp_vol && !sp_vol_pressing) {
+        lv_obj_add_flag(sp_vol, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void sp_vol_restart_hide_timer(void)
+{
+    if(sp_vol_tmr) lv_timer_del(sp_vol_tmr);
+    sp_vol_tmr = lv_timer_create(sp_vol_hide_cb, 2500, NULL);
+}
+
+static void sp_vol_set(uint8_t v)
+{
+    if(v > 100) v = 100;
+    ui_st.vol = v;
+    bt_music_set_volume(v);     /* 同步 DAC 音量并 AVRCP 通知手机 */
+    watch_ui_volume_changed();  /* 设置页「音量」行同步刷新 */
+}
+
+static void sp_vol_slider_cb(lv_event_t * e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+
+    if(code == LV_EVENT_PRESSED) {
+        sp_vol_pressing = 1;
+        if(sp_vol_tmr) { lv_timer_del(sp_vol_tmr); sp_vol_tmr = NULL; }
+        return;
+    }
+    if(code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        sp_vol_pressing = 0;
+        sp_vol_restart_hide_timer();
+        return;
+    }
+    if(code == LV_EVENT_VALUE_CHANGED) {
+        if(sp_vol_syncing) return;
+        sp_vol_set((uint8_t)lv_slider_get_value(sp_vol_slider));
+        sp_vol_restart_hide_timer();
+    }
+}
+
+static void sp_vol_btn_cb(lv_event_t * e)
+{
+    int delta = (int)(intptr_t)lv_event_get_user_data(e);
+
+    speaker_volume_step(delta);
+}
+
+static lv_obj_t * sp_vol_btn_create(lv_obj_t * parent, lv_coord_t x, const char * sym, int delta)
+{
+    lv_obj_t * b = lv_obj_create(parent);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_size(b, 28, 28);
+    lv_obj_set_pos(b, x, 8);
+    lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(b, UI_HL, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(b, UI_ACCENT, LV_STATE_PRESSED);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(b, 6);
+    lv_obj_add_event_cb(b, sp_vol_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)delta);
+
+    lv_obj_t * l = lv_label_create(b);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(l, UI_TEXT, 0);
+    lv_label_set_text(l, sym);
+    lv_obj_center(l);
+    return b;
 }
 
 void speaker_volume_overlay(void)
@@ -258,45 +352,49 @@ void speaker_volume_overlay(void)
     if(sp_vol == NULL) {
         sp_vol = lv_obj_create(lv_layer_top());
         lv_obj_remove_style_all(sp_vol);
-        lv_obj_set_size(sp_vol, 152, 40);
+        lv_obj_set_size(sp_vol, 208, 44);
         lv_obj_align(sp_vol, LV_ALIGN_CENTER, 0, 0);
         lv_obj_set_style_bg_color(sp_vol, UI_CARD, 0);
         lv_obj_set_style_bg_opa(sp_vol, LV_OPA_80, 0);
-        lv_obj_set_style_radius(sp_vol, 20, 0);
+        lv_obj_set_style_radius(sp_vol, 22, 0);
+        lv_obj_set_style_border_width(sp_vol, 1, 0);
+        lv_obj_set_style_border_color(sp_vol, UI_HL, 0);
+        lv_obj_set_style_border_opa(sp_vol, 255, 0);
         lv_obj_clear_flag(sp_vol, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_clear_flag(sp_vol, LV_OBJ_FLAG_CLICKABLE);
 
-        sp_vol_icon = lv_label_create(sp_vol);
-        lv_obj_set_style_text_font(sp_vol_icon, &lv_font_montserrat_14, 0);
-        lv_obj_set_style_text_color(sp_vol_icon, UI_TEXT, 0);
-        lv_label_set_text(sp_vol_icon, LV_SYMBOL_VOLUME_MID);
-        lv_obj_align(sp_vol_icon, LV_ALIGN_LEFT_MID, 14, 0);
+        sp_vol_btn_create(sp_vol, 8, LV_SYMBOL_MINUS, -10);
 
-        sp_vol_bar = lv_bar_create(sp_vol);
-        lv_obj_set_size(sp_vol_bar, 84, 4);
-        lv_obj_align(sp_vol_bar, LV_ALIGN_RIGHT_MID, -14, 0);
-        lv_bar_set_range(sp_vol_bar, 0, 100);
-        lv_obj_set_style_bg_color(sp_vol_bar, UI_HL, LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(sp_vol_bar, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_radius(sp_vol_bar, 2, LV_PART_MAIN);
-        lv_obj_set_style_bg_color(sp_vol_bar, UI_TEXT, LV_PART_INDICATOR);
-        lv_obj_set_style_bg_opa(sp_vol_bar, LV_OPA_COVER, LV_PART_INDICATOR);
-        lv_obj_set_style_radius(sp_vol_bar, 2, LV_PART_INDICATOR);
-        lv_obj_clear_flag(sp_vol_bar, LV_OBJ_FLAG_CLICKABLE);
+        sp_vol_slider = lv_slider_create(sp_vol);
+        lv_obj_set_size(sp_vol_slider, 120, 12);
+        lv_obj_set_pos(sp_vol_slider, 44, 16);
+        lv_slider_set_range(sp_vol_slider, 0, 100);
+        lv_obj_set_style_bg_color(sp_vol_slider, UI_HL, LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(sp_vol_slider, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_radius(sp_vol_slider, 6, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(sp_vol_slider, UI_TEXT, LV_PART_INDICATOR);
+        lv_obj_set_style_bg_opa(sp_vol_slider, LV_OPA_COVER, LV_PART_INDICATOR);
+        lv_obj_set_style_radius(sp_vol_slider, 6, LV_PART_INDICATOR);
+        lv_obj_set_style_bg_color(sp_vol_slider, UI_TEXT, LV_PART_KNOB);
+        lv_obj_set_style_bg_opa(sp_vol_slider, LV_OPA_COVER, LV_PART_KNOB);
+        lv_obj_set_style_pad_all(sp_vol_slider, 0, LV_PART_KNOB);
+        lv_obj_set_ext_click_area(sp_vol_slider, 10);
+        lv_obj_add_event_cb(sp_vol_slider, sp_vol_slider_cb, LV_EVENT_ALL, NULL);
+
+        sp_vol_btn_create(sp_vol, 172, LV_SYMBOL_PLUS, 10);
         lv_obj_add_flag(sp_vol, LV_OBJ_FLAG_HIDDEN);
     }
 
-    if(ui_st.vol <= 0)       lv_label_set_text(sp_vol_icon, LV_SYMBOL_MUTE);
-    else if(ui_st.vol < 50)  lv_label_set_text(sp_vol_icon, LV_SYMBOL_VOLUME_MID);
-    else                     lv_label_set_text(sp_vol_icon, LV_SYMBOL_VOLUME_MAX);
-
-    lv_bar_set_value(sp_vol_bar, ui_st.vol, LV_ANIM_ON);
+    sp_vol_syncing = 1;
+    lv_slider_set_value(sp_vol_slider, ui_st.vol, LV_ANIM_OFF);
+    sp_vol_syncing = 0;
 
     lv_obj_clear_flag(sp_vol, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(sp_vol);
 
-    if(sp_vol_tmr) lv_timer_del(sp_vol_tmr);
-    sp_vol_tmr = lv_timer_create(sp_vol_hide_cb, 2500, NULL);
+    if(!sp_vol_pressing) {
+        sp_vol_restart_hide_timer();
+    }
 }
 
 void speaker_volume_step(int delta)
@@ -304,7 +402,7 @@ void speaker_volume_step(int delta)
     int32_t v = (int32_t)ui_st.vol + delta;
     if(v < 0)   v = 0;
     if(v > 100) v = 100;
-    ui_st.vol = (uint8_t)v;
+    sp_vol_set((uint8_t)v);
     speaker_volume_overlay();
 }
 

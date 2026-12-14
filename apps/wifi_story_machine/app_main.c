@@ -534,6 +534,18 @@ void app_main()
     extern int ui_demo_task_init(void);
     ui_demo_task_init();    /* DUI UI：lcd_ui_init + UIPACKRES + music_ui */
 #endif
+#ifdef CONFIG_BT_ENABLE
+    {
+        /* app_music 必须是当前 app，btstack 的 HCI/连接事件才会派发到
+           bt_music.c（SSP 配对确认、A2DP 开解码、AVRCP 都在那里处理）。
+           不 start_app 的话配对被手机挂起，超时后链路断开 */
+        struct intent it;
+        init_intent(&it);
+        it.name = "app_music";
+        it.action = ACTION_MUSIC_PLAY_MAIN;
+        start_app(&it);
+    }
+#endif
     return;
 #else
     struct intent it;

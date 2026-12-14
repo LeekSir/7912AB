@@ -760,6 +760,7 @@ c_SRC_FILES := \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_supp_20.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_watch_14.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_watch_20.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_music_16.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/sunflower_logo.c \
 
 

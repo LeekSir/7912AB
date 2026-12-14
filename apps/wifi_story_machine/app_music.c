@@ -103,6 +103,10 @@ void sdram_prompt_load(char *fname);
 
 static struct app_music_hdl music_handler;
 
+/* 1 = 本地 KWS（aisp）已实际打开，MIC0 被它占着；
+   0 = 本 build 没有启动 KWS（如 CONFIG_STORY_BRINGUP 空操作）。 */
+volatile u8 app_kws_running;
+
 #define __this 	(&music_handler)
 
 static void app_music_play_mode_switch_notify(void);
@@ -3160,6 +3164,13 @@ static void app_music_event_net_connected()
     /*
      * 网络连接成功,开始连接ai服务器
      */
+#if defined(CONFIG_STORY_BRINGUP)
+    /* 故事机语音由 story_voice（豆包/千问/京东）接管，
+       这里不再打开老平台的 ai_server（无 SDK 时启动 DUI MQTT）。 */
+    (void)req;
+    return;
+#endif
+
     if (__this->ai_server) {
         return;
     }
@@ -3893,7 +3904,10 @@ static int app_music_main()
 #endif
 
 #ifdef CONFIG_ASR_ALGORITHM
-    aisp_open(16000);
+    /* 本地 KWS 不在这里打开：旧工作分支 CONFIG_STORY_BRINGUP 下根本没启动
+       app_music，KWS 是在系统完全启动后由 UI 里 aisp_open() 打开的。
+       这里提前开麦会导致 KWS 任务虽在、却采不到有效数据（唤醒词无反应）。
+       现在由 watch_ui 的 kws_ensure_open() 在开机动画结束后打开。 */
 #endif
     /*
      * 播放开机提示音
@@ -3904,7 +3918,7 @@ static int app_music_main()
 #endif
 
 #ifdef CONFIG_AUDIO_ENABLE
-
+#ifndef CONFIG_STORY_BRINGUP
     if (__this->mode == LOCAL_MUSIC_MODE) {
         __this->dec_end_args[2] = (int)CONFIG_MUSIC_PATH_FLASH;
         __play_voice_prompt("PowerOn.mp3", app_music_switch_local_device, 0);
@@ -3916,6 +3930,7 @@ static int app_music_main()
         key_event_enable();
         __this->play_voice_prompt = 0;
     }
+#endif
 #endif
 
     return err;
@@ -5028,6 +5043,10 @@ static int app_music_state_machine(struct application *app, enum app_state state
             app_music_main();
             break;
         case ACTION_MUSIC_PLAY_VOICE_PROMPT:
+#ifdef CONFIG_STORY_BRINGUP
+            /* bringup 版 audlogo 只保留 OtaInUpdate.mp3，蓝牙提示音不存在 */
+            break;
+#endif
 #ifdef CONFIG_NET_ENABLE
 #if CONFIG_POWER_ON_ENABLE_EMITTER
             if (is_in_config_network_state() && !strcmp((const char *)it->data, "BtDisc.mp3")) {

@@ -1100,8 +1100,10 @@ static void indev_proc_release(_lv_indev_proc_t *proc)
             return;
         }
 
-        /*Send CLICK if no scrolling*/
-        if (scroll_obj == NULL) {
+        /*Send CLICK if no scrolling and no gesture was detected.
+          LVGL v8 still emits CLICKED after a GESTURE, which made e.g. a
+          right-swipe on a settings row go back and then re-open that row. */
+        if (scroll_obj == NULL && proc->types.pointer.gesture_sent == 0) {
             if (proc->long_pr_sent == 0) {
                 lv_event_send(indev_obj_act, LV_EVENT_SHORT_CLICKED, indev_act);
                 if (indev_reset_check(proc)) {
@@ -1279,8 +1281,11 @@ void indev_gesture(_lv_indev_proc_t *proc)
 
     lv_obj_t *gesture_obj = proc->types.pointer.act_obj;
 
-    /*If gesture parent is active check recursively the gesture attribute*/
-    while (gesture_obj && lv_obj_has_flag(gesture_obj, LV_OBJ_FLAG_GESTURE_BUBBLE)) {
+    /* Gesture always bubbles to the top-level screen.  On this UI the
+       edge-swipe back / face-switch gestures are registered on the screen
+       object, so any clickable child (list row, button, back arrow) must not
+       swallow the gesture. */
+    while (gesture_obj && lv_obj_get_parent(gesture_obj) != NULL) {
         gesture_obj = lv_obj_get_parent(gesture_obj);
     }
 

@@ -12,6 +12,11 @@
 
 #include "board_config.h"
 
+/* 经典蓝牙（A2DP sink）作为音源：手机配对后直接推流播放 */
+#ifndef CONFIG_BT_ENABLE
+#define CONFIG_BT_ENABLE                        1
+#endif
+
 /* 阶段1：故事机板级 bring-up，只保留 UART0/PB1/PB2、PB6 ADC、PB7 PW_EN 和心跳 */
 #define CONFIG_STORY_BRINGUP                    1
 
@@ -454,7 +459,14 @@
 // #define CONFIG_AEC_USE_SMS_TDE   //使用tde算法, 编码参数req.enc.aec_enable设置为2
 #endif
 
+/* 7912AB 板上只接了 MIC0（PA1/PA2 差分），board_7912AB_cfg.h 也把
+   TCFG_MIC_CHANNEL_MAP 收敛成 MIC0、NUM=1。此时不能再打开“所有 AD 通道”：
+   all_channel_open=1 会让 ADC DMA 按多路通道出数据，单通道编码器会把
+   4 路 slot 当 mono 收，实测 MIC 数据速率约 3.8x 实时，云端直接判静音。
+   其它板（7911B/DUI 多 mic）保持原行为。 */
+#ifndef CONFIG_BOARD_7912AB
 #define CONFIG_ALL_ADC_CHANNEL_OPEN_ENABLE   //四路ADC硬件全开
+#endif
 
 #ifndef CONFIG_AUDIO_LINEIN_SAMPLERATE
 #define CONFIG_AUDIO_LINEIN_SAMPLERATE 48000 //LINEIN采样率
@@ -797,7 +809,12 @@
 #else
 #define TCFG_USER_EMITTER_ENABLE                  0     //蓝牙发射功能
 #endif
-#define TCFG_BT_SNIFF_ENABLE                      1
+/* BT sniff（空闲 5s 后自动进 sniff 低功耗模式）：SDK btctrler 在
+ * lmp_sniff_anchor_point_first -> lc_sniff_ctrl 出现 axi_rd_inv 崩溃
+ * （蓝牙连上约 5s 后设备重启），bring-up 阶段先关闭 sniff 规避；
+ * 关闭后 lmp_set_sniff_disable() 会同时拒绝手机侧发起的 sniff 请求，
+ * 代价只是待机功耗略高，A2DP/HFP/AVRCP 功能不受影响。 */
+#define TCFG_BT_SNIFF_ENABLE                      0
 #ifdef CONFIG_NEW_M4A_DEC_ENABLE
 #define TCFG_BT_SUPPORT_AAC                       1     //蓝牙AAC格式支持
 #else

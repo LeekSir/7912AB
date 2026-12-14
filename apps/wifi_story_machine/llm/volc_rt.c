@@ -21,6 +21,7 @@
 #include "server/server_core.h"
 #include "generic/circular_buf.h"
 #include "os/os_api.h"
+#include "asm/ladc.h"
 
 #include "volc_rt.h"
 #include "volc_rt_config.h"
@@ -434,7 +435,18 @@ static int vr_mic_fwrite(void *file, void *data, u32 len)
     }
 
     if (cbuf_write(cbuf, data, len) == 0) {
-        cbuf_clear(cbuf);
+        /* 缓冲满：只丢掉最旧的 len 字节再写入本帧，避免整段语音被清空 */
+        u8 drop[128];
+        u32 need = len;
+        while (need > 0) {
+            u32 chunk = need > sizeof(drop) ? sizeof(drop) : need;
+            u32 n = cbuf_read(cbuf, drop, chunk);
+            if (n == 0) {
+                break;
+            }
+            need -= n;
+        }
+        cbuf_write(cbuf, data, len);
     }
     return len;
 }
@@ -515,6 +527,17 @@ static int vr_mic_open(void)
        不设置时 ADC 可能采到全零（自测固件无此问题是因为初始化顺序不同） */
     extern void adc_multiplex_set_gain(const char *source, u8 channel_bit_map, u8 gain);
     adc_multiplex_set_gain("mic", BIT(VR_MIC_ADC_CH), VR_MIC_GAIN);
+    const int all_adc_open = 1;
+#else
+    const int all_adc_open = 0;
+#endif
+
+    /* 关键配置一次性打印：all_open 必须和 TCFG_MIC_CHANNEL_NUM 匹配。
+       单 MIC 板如果 all_open=1，ADC 会按多路 slot 出数，MIC 数据约 4x 实时。 */
+#ifdef TCFG_MIC_CHANNEL_MAP
+    printf("%s adc cfg: all_open=%d mic_map=0x%02x mic_num=%d\n",
+           VR_TAG, all_adc_open,
+           (unsigned)TCFG_MIC_CHANNEL_MAP, TCFG_MIC_CHANNEL_NUM);
 #endif
 
     if (server_request(vr_enc_server, AUDIO_REQ_ENC, &req)) {
@@ -830,31 +853,43 @@ static int vr_send_audio_frame(const u8 *data, int len)
     return n;
 }
 
-/* 凑满一帧（60ms）就发；剩余数据在 stop 时 flush */
+/* 凑满一帧（60ms）就发；剩余数据在 stop 时 flush。
+   每次循环最多补发几帧：网络/TLS 发送偶发阻塞后能追回积压，避免只发出开头
+   几秒、用户后面说话全被丢在 cbuf 里（云端 audio_tokens=0 的典型现象）。 */
 static void vr_mic_pump(void)
 {
     u32 now = timer_get_ms();
+    int budget = 4;
 
-    if (now - vr_mic_last_send < VR_SEND_FRAME_MS) {
-        return;
-    }
-
-    while (vr_mic_frame_len < VR_SEND_FRAME_BYTES) {
-        int n = cbuf_read(&vr_mic_cbuf, vr_mic_frame + vr_mic_frame_len,
-                          VR_SEND_FRAME_BYTES - vr_mic_frame_len);
-        if (n <= 0) {
+    while (budget-- > 0) {
+        if (now - vr_mic_last_send < VR_SEND_FRAME_MS) {
             break;
         }
-        vr_mic_frame_len += n;
-    }
 
-    if (vr_mic_frame_len < VR_SEND_FRAME_BYTES) {
-        return;
-    }
+        while (vr_mic_frame_len < VR_SEND_FRAME_BYTES) {
+            int n = cbuf_read(&vr_mic_cbuf, vr_mic_frame + vr_mic_frame_len,
+                              VR_SEND_FRAME_BYTES - vr_mic_frame_len);
+            if (n <= 0) {
+                break;
+            }
+            vr_mic_frame_len += n;
+        }
 
-    vr_mic_last_send = now;
-    vr_send_audio_frame(vr_mic_frame, VR_SEND_FRAME_BYTES);
-    vr_mic_frame_len = 0;
+        if (vr_mic_frame_len < VR_SEND_FRAME_BYTES) {
+            break;
+        }
+
+        vr_mic_last_send += VR_SEND_FRAME_MS;
+        if (now - vr_mic_last_send > VR_SEND_FRAME_MS * 4) {
+            vr_mic_last_send = now;
+        }
+        if (vr_send_audio_frame(vr_mic_frame, VR_SEND_FRAME_BYTES) != 0) {
+            /* 发送失败：保留这一帧下轮重试，并退避到下一拍 */
+            vr_mic_last_send = now;
+            break;
+        }
+        vr_mic_frame_len = 0;
+    }
 }
 
 static void vr_mic_flush(void)
@@ -886,7 +921,6 @@ static void vr_mic_flush(void)
 static void vr_run_loop(void)
 {
     u32 think_start = 0;
-    int resp_retries = 0;
 
     while (vr_ws) {
         if (!vr_active) {
@@ -951,8 +985,8 @@ static void vr_run_loop(void)
                         printf("%s pcm out reopen fail\n", VR_TAG);
                     }
                 }
-                printf("%s commit (%d frames, %d bytes, mic %d frames/%d bytes, peak %d)\n",
-                       VR_TAG, vr_tx_frames, vr_tx_bytes,
+                printf("%s commit (%d frames, %d bytes, fail=%d, mic %d frames/%d bytes, peak %d)\n",
+                       VR_TAG, vr_tx_frames, vr_tx_bytes, vr_tx_fail,
                        vr_mic_cb_cnt, vr_mic_bytes, vr_mic_peak);
                 {
                     int commit_ret = vr_ws_send_text("{\"type\":\"input_audio_buffer.commit\"}");
@@ -964,7 +998,6 @@ static void vr_run_loop(void)
                 }
                 vr_state = VOLC_RT_STATE_THINKING;
                 think_start = timer_get_ms();
-                resp_retries = 0;
                 vr_resp_started = 0;
                 vr_rx_audio_pkts = 0;
                 printf("%s talk end, wait response\n", VR_TAG);
@@ -985,17 +1018,11 @@ static void vr_run_loop(void)
         if (vr_state == VOLC_RT_STATE_THINKING) {
             u32 now = timer_get_ms();
 
-            /* 服务端在 8s 内没有任何响应事件 → 重发 response.create（最多 2 次）。
-               3s 太激进：日志里服务端 response.created 曾晚到 3s 以上，
-               重发会生成两个 response，容易触发 server_error 后掉线。 */
-            if (!vr_resp_started && now - think_start > 8000 && resp_retries < 2) {
-                resp_retries++;
-                printf("%s no response, retry response.create (%d/2)\n",
-                       VR_TAG, resp_retries);
-                vr_ws_send_text("{\"type\":\"response.create\","
-                                "\"response\":{\"modalities\":[\"text\",\"audio\"]}}");
-                think_start = now;
-            } else if (!vr_resp_started && now - think_start > VR_RESPONSE_TIMEOUT_MS) {
+            /* 不再自动重发 response.create：实测服务端 response.created 可能
+               晚于 8s（2026-12-14 日志：重发后 0.3s 才到），重发会生成两个
+               response，随后云端 server_error 并断链。宁可等到超时回 READY，
+               也不要制造重复 response。 */
+            if (!vr_resp_started && now - think_start > VR_RESPONSE_TIMEOUT_MS) {
                 printf("%s response timeout\n", VR_TAG);
                 vr_state = VOLC_RT_STATE_READY;
             }

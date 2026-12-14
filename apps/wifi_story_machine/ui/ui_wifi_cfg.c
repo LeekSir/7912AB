@@ -247,12 +247,16 @@ static int wf_wake_session;
 static int wf_wake_resume_pending;
 static u32 wf_wake_resume_ms;
 
-/* JLKWS 唤醒词回调（运行在 KWS 任务里） */
+/* JLKWS 唤醒词回调（运行在 KWS 任务里）。
+   LVGL 对话页使用 watch_ui.c 里的同名强符号回调，这里旧的豆包页面板只在
+   非 LVGL UI 构建时定义，避免重复符号。 */
+#if !CONFIG_STORY_UI_LVGL_DEMO
 void app_wake_word_detected(int ret)
 {
     (void)ret;
     wf_wake_req = 1;
 }
+#endif
 #endif
 
 /* ---------------- 基础绘制 ---------------- */

@@ -12,6 +12,15 @@
 #include "board_7911B_develop_cfg.h"
 #include "board_7911B_dui_cfg.h"
 
+/* 7912AB 故事机不使用思必驰 DUI 云平台：
+ * board_7911B_dui_cfg.h 在 CONFIG_BOARD_DUI 下会定义 CONFIG_DUI_SDK_ENABLE，
+ * 从而编译 app_music_dui.c 并启动 libdui 的 ai_server / IoT MQTT
+ * （连 iot-hub.duiopen.com，硬编码 topic/apikey，且 uid 为空会每 500ms
+ *  重连一次、疯狂打印 MQTTConnect success / password 日志）。
+ * 本项目语音走 story_voice（豆包/千问/京东），音乐走 app_music.c，
+ * 因此这里只关掉 DUI SDK，保留该板级头里的 MIC/SD/IO 等配置。 */
+#undef CONFIG_DUI_SDK_ENABLE
+
 /* WB-AC79-01 原理图（7912AB 故事机）修正：
    - 功放 mute = AMP_MUTE_OUT = SoC pin18 = PB5（AC7912A datasheet：
      pin18 PB5 = PLNK0_DAT1/PLNK1_DAT1/SPI1_DIA/FPIN2/CAP0；PB3 是 pin19 CHR_PG）

@@ -273,6 +273,10 @@ struct app_music_hdl {
 
 void set_app_music_volume(int volume, u8 mode);
 int get_app_music_volume(void);
+
+/* 本地唤醒 KWS 是否真的已 aisp_open：story_voice/UI 开麦前据此决定
+   要不要 aisp_suspend()，避免对未打开的 KWS 调 resume 造成异常。 */
+extern volatile u8 app_kws_running;
 int get_app_music_playtime(void);
 int get_app_music_total_time(void);
 int get_app_music_light_intensity(void);
