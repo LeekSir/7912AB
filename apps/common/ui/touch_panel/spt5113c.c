@@ -59,7 +59,8 @@
 #define SPT_TOUCH_INVERT_Y      0
 #endif
 
-#if 1
+/* 临时关闭触摸周期打印，方便看 LVGL 刷新率日志；调试触摸时改回 1 */
+#if 0
 #define log_info(x, ...)        printf("\n[SPT5113C]> " x " \n", ## __VA_ARGS__)
 #else
 #define log_info(...)

@@ -957,8 +957,8 @@
 
 #if TCFG_LCD_ST7789S_ENABLE || TCFG_LCD_ST7789V_ENABLE || TCFG_LCD_JD9853_ENABLE || TCFG_LCD_ILI9341_ENABLE || TCFG_LCD_ILI9481_ENABLE
 #if defined(CONFIG_BOARD_7912AB)
-/* DUI 基线：TE 关闭，初始化时直接开背光；自定义 demo 需要时再打开 */
-#define USE_LCD_TE                          0
+/* LVGL 整帧刷新 + TE 同步，消除分片/撕裂 */
+#define USE_LCD_TE                          1
 #else
 #define USE_LCD_TE                          1
 #endif

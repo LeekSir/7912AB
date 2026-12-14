@@ -114,9 +114,9 @@ void lv_port_disp_init(void)
 #endif
 
 #if 1
+    /* 整帧双缓冲：配合 TE + full_refresh，一次写完整屏，避免分片/撕裂 */
     static lv_color_t buf_3_1[MY_DISP_HOR_RES * MY_DISP_VER_RES] __attribute__((aligned(4)));            /*A screen sized buffer*/
     static lv_color_t buf_3_2[MY_DISP_HOR_RES * MY_DISP_VER_RES] __attribute__((aligned(4)));            /*Another screen sized buffer*/
-    /* Example for 3) also set disp_drv.full_refresh = 1 below*/
     static lv_disp_draw_buf_t draw_buf_dsc_3;
 
 #ifndef THREE_FB_ACCELERATION
@@ -142,6 +142,12 @@ void lv_port_disp_init(void)
 
     /*Set a display buffer*/
     disp_drv.draw_buf = &draw_buf_dsc_3;
+
+    /* 整帧刷新 + TE：去掉 sw_rotate 后 LVGL 允许 full_refresh */
+#ifndef LVGL_FULL_REFRESH
+#define LVGL_FULL_REFRESH 1
+#endif
+    disp_drv.full_refresh = LVGL_FULL_REFRESH;
 
     /*Required for Example 3)*/
 #ifdef THREE_FB_ACCELERATION //3FB BUG NEED FIX
@@ -247,8 +253,30 @@ static void disp_init(void)
  *'lv_disp_flush_ready()' has to be called when finished.*/
 static void disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_t *color_p)
 {
+    static u32 flush_ms_acc;
+    static u32 flush_cnt;
+    u32 t0;
+
     if (disp_flush_enabled) {
         lv_disp_draw_buf_t *draw_buf = lv_disp_get_draw_buf(_lv_refr_get_disp_refreshing());
+
+#ifdef THREE_FB_ACCELERATION
+        lv_lcd_draw_trig(area);
+        t0 = timer_get_ms();
+#else
+        /* 等 TE 沿再写整帧，和面板扫描对齐 */
+#ifndef LVGL_WAIT_TE
+#define LVGL_WAIT_TE 1
+#endif
+#if LVGL_WAIT_TE
+        lcd_lvgl_wait_te(3);      /* 最多等 ~30ms，无 TE 时自动放行 */
+#endif
+        t0 = timer_get_ms();
+        lcd_lvgl_full(area->x1, area->x2, area->y1, area->y2, color_p);
+#endif
+        flush_ms_acc += timer_get_ms() - t0;
+        flush_cnt++;
+
         if (draw_buf->flushing_last) {
 #if 1
             static u32 time_lapse_hdl;
@@ -256,18 +284,16 @@ static void disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_
             ++fps_cnt;
             u32 tdiff = time_lapse(&time_lapse_hdl, 1000);
             if (tdiff) {
-                printf("lv draw %d fps\n", fps_cnt *  1000 / tdiff);
+                printf("lv draw %d fps, flush %dms/%d avg %dms\n",
+                       fps_cnt * 1000 / tdiff, (int)flush_ms_acc, (int)flush_cnt,
+                       flush_cnt ? (int)(flush_ms_acc / flush_cnt) : 0);
                 fps_cnt = 0;
+                flush_ms_acc = 0;
+                flush_cnt = 0;
             }
             /*return;//仅统计软件渲染性能*/
 #endif
         }
-
-#ifdef THREE_FB_ACCELERATION
-        lv_lcd_draw_trig(area);
-#else
-        lcd_lvgl_full(area->x1, area->x2, area->y1, area->y2, color_p);
-#endif
 
         /*IMPORTANT!!!
          *Inform the graphics library that you are ready with the flushing*/

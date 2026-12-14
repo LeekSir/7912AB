@@ -305,7 +305,10 @@ static const struct spi_platform_data spi2_data = {
     .mode = SPI_1WIRE_MODE,
     .irq  = IRQ_SPI2_IDX,
     .attr = SPI_SCLK_L_UPL_SMPH | SPI_UNIDIR_MODE,
-    .clk  = 10000000,
+    /* 原 10MHz：全屏 240x296x2=142KB 要 114ms，LVGL 只有 ~8fps。
+       sw_rotate 去掉后 LVGL 允许 full_refresh+TE：80MHz 整帧约 14.2ms，
+       能放进 60Hz 面板一帧（16.7ms）；若花屏/初始化失败降到 60MHz */
+    .clk  = 80000000,
     .io   = lcd_spi2_io,
     .reg  = (volatile struct spi_regs *)&JL_SPI2->CON,
     .init = lcd_spi2_iomc_init,

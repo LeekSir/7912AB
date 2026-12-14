@@ -79,6 +79,18 @@ void set_lcd_te_pgio(u32 gpio)
 {
     __this.lcd_te_io = gpio;
 }
+
+/* LVGL 推屏与 TE 同步：等下一次 TE 沿再写 GRAM，避免撕裂。
+   没接 TE/中断未注册时最多等 ticks 个节拍后放行。 */
+static OS_SEM lcd_lvgl_te_sem;
+static volatile u8 lcd_lvgl_te_waiting;
+
+void lcd_lvgl_wait_te(u32 ticks)
+{
+    lcd_lvgl_te_waiting = 1;
+    os_sem_pend(&lcd_lvgl_te_sem, ticks);
+    lcd_lvgl_te_waiting = 0;
+}
 //两张相同尺寸的YUV图像合成 yuv420 合成背景纯黑
 void yuv_picture_compose(u8 *in, u8 *out, u16 w, u16 h)
 {
@@ -530,6 +542,9 @@ void lcd_send_ok(void)
 //屏幕TE脚触发中断信号
 static void TE_interrupt(void)
 {
+    if (lcd_lvgl_te_waiting) {
+        os_sem_post(&lcd_lvgl_te_sem);
+    }
     for (u8 i = 0; i < 2; i++) {
         if (task[i].wait_te_ready) {
             task[i].wait_te_ready = 0;
@@ -794,6 +809,7 @@ void picture_compose_task_init(void)
 #endif
 #endif
     os_sem_create(&__this.te_ready_sem, 0);
+    os_sem_create(&lcd_lvgl_te_sem, 0);
     for (u8 i = 0; i < 2; i++) {
         os_sem_create(&task[i].compose_sem, 0);
         os_sem_create(&task[i].yuv_sem, 0);

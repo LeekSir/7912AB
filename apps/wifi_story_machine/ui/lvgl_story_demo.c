@@ -24,11 +24,13 @@ static void lvgl_touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
     int rx = 0, ry = 0, down = 0;
 
-    /* 这里给面板原生坐标即可：LVGL 会按 display 的 rotated(ROT_90)
-       自动换成 296x240 逻辑坐标，不能自己再转一次。 */
+    /* 面板已用 MADCTL 横屏，LVGL 不再做软件旋转；
+       触摸仍是原生竖屏坐标，映射到 296x240 逻辑坐标。
+       实测当前面板方向与旧 sw_rotate ROT_90 相差 180°，两轴都取反：
+       logical x = ry, logical y = 239 - rx */
     spt5113c_get_touch(&rx, &ry, &down);
-    data->point.x = rx;
-    data->point.y = ry;
+    data->point.x = ry;
+    data->point.y = 239 - rx;
     data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 
@@ -40,11 +42,9 @@ static void lvgl_demo_task(void *priv)
     lv_init();
     lv_port_disp_init();
 
-    /* 面板原生 240x296 竖屏，LVGL 逻辑 296x240 横屏：
-       用 LVGL 软件旋转，flush 回调收到的就是原生坐标和旋转后的数据 */
+    /* 面板 MADCTL 已配置为横屏 296x240，LVGL 直接按 296x240 渲染，
+       不再做 sw_rotate（省掉每块区域的旋转拷贝，才能配合整帧 TE 刷新） */
     disp = lv_disp_get_default();
-    disp->driver->sw_rotate = 1;
-    lv_disp_set_rotation(disp, LV_DISP_ROT_90);
 
     printf("LVGL: demo start, logical %dx%d, native %dx%d\n",
            lv_disp_get_hor_res(NULL), lv_disp_get_ver_res(NULL),

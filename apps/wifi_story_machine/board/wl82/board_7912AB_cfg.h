@@ -60,6 +60,10 @@
 #define LCD_H                   240
 #endif
 
+/* LVGL 横屏：面板 MADCTL 0x60 直接输出 296x240，LVGL 不再做软件旋转。
+   LCD_W/LCD_H 保持面板原生 240x296（触摸标定/驱动仍用原生坐标）。 */
+#define CONFIG_STORY_LCD_LANDSCAPE               1
+
 /* SPT5113C 触摸坐标映射：默认按原厂屏幕坐标。
    实测 raw 为 12bit 时把 RAW_MAX 改成 4096；方向不对时改 SWAP/INVERT。 */
 #define SPT_RAW_MAX_X           LCD_W

@@ -139,6 +139,7 @@ typedef struct {
     lv_opa_t   lo;          /* 上一次的透明度 */
     int16_t    extra;       /* 额外缩放增益：256 = 正常，弹入/按压动画改它 */
     uint8_t    fresh;       /* 1 = 还没摆过位置，首帧直接到位不要插值 */
+    uint8_t    hid;         /* 上一次的 HIDDEN 状态，0=显示；避免每帧重复 add/clear flag */
 } grid_item_t;
 
 /**********************
@@ -1788,7 +1789,8 @@ static void grid_refresh(void)
 
         int32_t cur_x = it->lx;
         int32_t cur_y = it->ly;
-        if(it->fresh) {
+        if(it->fresh || g_drag_on) {
+            /* 拖动中跟手 1:1，不做缓动；缓动只用于松手后的吸附/翻页 */
             cur_x = tx;
             cur_y = ty;
             it->fresh = 0;
@@ -1806,10 +1808,16 @@ static void grid_refresh(void)
             it->ly = (lv_coord_t)cur_y;
         }
 
-        /* 出屏即隐藏：圆角屏边缘绝不能出现被弧角切掉一半的图标 */
+        /* 出屏即隐藏：圆角屏边缘绝不能出现被弧角切掉一半的图标。
+           只有状态变化才调 add/clear，否则 25ms 定时器会每帧把所有
+           图标标脏，整页 40Hz 重绘（实测把帧率压到 4~15fps） */
         const bool on = (cur_x > -(int32_t)GRID_ICON && cur_x < 296);
-        if(!on) lv_obj_add_flag(it->obj, LV_OBJ_FLAG_HIDDEN);
-        else    lv_obj_clear_flag(it->obj, LV_OBJ_FLAG_HIDDEN);
+        uint8_t hid = on ? 0 : 1;
+        if (it->hid != hid) {
+            it->hid = hid;
+            if (hid) lv_obj_add_flag(it->obj, LV_OBJ_FLAG_HIDDEN);
+            else     lv_obj_clear_flag(it->obj, LV_OBJ_FLAG_HIDDEN);
+        }
 
         /* 缩放只由 extra 决定（弹入 / 按压反馈），常态恒为 256 */
         if(it->extra != it->lz) {

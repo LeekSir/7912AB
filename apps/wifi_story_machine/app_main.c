@@ -253,7 +253,9 @@ extern u32 power_key_adc_value(void);
 static void story_bringup_hb(void *p)
 {
     while (1) {
-        printf("STORY_BRINGUP_HB KEY_ADC=%d\r\n", power_key_adc_value());
+        /* 临时关闭 ADC 心跳打印，方便看 LVGL 刷新率日志；调试电源键时恢复 */
+        /* printf("STORY_BRINGUP_HB KEY_ADC=%d\r\n", power_key_adc_value()); */
+        (void)power_key_adc_value();
         os_time_dly(100);
     }
 }

@@ -24,8 +24,14 @@
    USER SETTINGS
  *====================*/
 #define	LV_CONF_INCLUDE_SIMPLE
+#if defined(CONFIG_STORY_LCD_LANDSCAPE)
+/* 面板 MADCTL 已横屏，LVGL 直接用 296x240，不再 sw_rotate */
+#define MY_DISP_HOR_RES        296
+#define MY_DISP_VER_RES        240
+#else
 #define MY_DISP_HOR_RES        LCD_W
 #define MY_DISP_VER_RES        LCD_H
+#endif
 #define LV_VER_RES_MAX         MY_DISP_VER_RES
 
 /*====================
@@ -123,7 +129,7 @@
 /*Allow buffering some shadow calculation.
 *LV_SHADOW_CACHE_SIZE is the max. shadow size to buffer, where shadow size is `shadow_width + radius`
 *Caching has LV_SHADOW_CACHE_SIZE^2 RAM cost*/
-#define LV_SHADOW_CACHE_SIZE 0
+#define LV_SHADOW_CACHE_SIZE 48
 
 /* Set number of maximally cached circle data.
 * The circumference of 1/4 circle are saved for anti-aliasing
