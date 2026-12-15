@@ -119,6 +119,9 @@ extern const lv_img_dsc_t sunflower_logo_img;  /* custom/sunflower_logo.c：开�
 /* 本地校验开关：置 1 后运行会自动导出 w*.bmp 看效果，正常使用置 0 */
 #define WATCH_SHOT     0
 
+/* 空闲自动回表盘（20s 无触摸 → 息屏回表盘）：演示阶段关闭，后续需要再置 1 */
+#define WATCH_IDLE_SLEEP_ENABLE 0
+
 /**********************
  *      数据类型
  **********************/
@@ -219,7 +222,9 @@ static lv_obj_t *zoom_ovl;
 static void (*zoom_action)(void);
 
 /* ---- 息屏遮罩 ---- */
+#if WATCH_IDLE_SLEEP_ENABLE
 static lv_obj_t *dim_ovl;
+#endif
 
 static wheel_t wheel_apps;
 static wheel_t wheel_set;
@@ -1648,6 +1653,7 @@ static void zoom_ovl_del_ready(lv_anim_t * a)
     zoom_ovl_del();
 }
 
+#if WATCH_IDLE_SLEEP_ENABLE
 static void dim_ovl_del_ready(lv_anim_t * a)
 {
     (void)a;
@@ -1656,6 +1662,7 @@ static void dim_ovl_del_ready(lv_anim_t * a)
         dim_ovl = NULL;
     }
 }
+#endif
 
 /* 第二段：圆已铺满全屏 → 执行目标动作 → 淡出并回收遮罩 */
 static void zoom_cover_ready(lv_anim_t * a)
@@ -1720,6 +1727,7 @@ static void zoom_reveal(lv_obj_t * from, uint32_t color, void (*action)(void))
 }
 
 /* 息屏：黑遮罩渐暗到全黑 → 切回表盘 → 遮罩淡出，像抬腕亮屏 */
+#if WATCH_IDLE_SLEEP_ENABLE
 static void dim_opa_exec(void * var, int32_t v)
 {
     lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)v, 0);
@@ -1765,6 +1773,7 @@ static void dim_sleep(void)
     lv_anim_set_ready_cb(&an, dim_black_ready);
     lv_anim_start(&an);
 }
+#endif /* WATCH_IDLE_SLEEP_ENABLE */
 
 /* App 打开动作表（供圆形放大转场调用） */
 static void act_settings(void)  { lv_scr_load_anim(scr_settings, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false); }
@@ -8357,6 +8366,7 @@ static void wake_poll_cb(lv_timer_t * t)
 /**********************
  *   休眠：空闲自动回表盘（息屏时钟）
  **********************/
+#if WATCH_IDLE_SLEEP_ENABLE
 #define IDLE_SLEEP_MS   20000
 
 static void idle_check_cb(lv_timer_t * t)
@@ -8371,6 +8381,7 @@ static void idle_check_cb(lv_timer_t * t)
     /* 用户离开了：先渐黑，再亮回表盘当息屏时钟 */
     dim_sleep();
 }
+#endif /* WATCH_IDLE_SLEEP_ENABLE */
 
 /**********************
  *      初始化
@@ -8426,8 +8437,8 @@ void watch_ui_init(lv_ui * ui)
     /* 唤醒词：KWS 回调只置位，这里 100ms 轮询一次（不在 KWS 任务里碰 LVGL） */
     lv_timer_create(wake_poll_cb, 100, NULL);
 
-    /* 空闲检测：离开后自动回表盘（息屏时钟） */
-#if !WATCH_SHOT
+    /* 空闲检测：离开后自动回表盘（息屏时钟）；演示阶段已关闭 */
+#if !WATCH_SHOT && WATCH_IDLE_SLEEP_ENABLE
     lv_timer_create(idle_check_cb, 1000, NULL);
 #endif
 
