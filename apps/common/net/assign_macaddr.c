@@ -27,6 +27,7 @@ struct get_mac_oauth_ctx {
 static struct get_mac_oauth_ctx *get_mac_oauth_ctx;
 static int get_macaddr_task_pid;
 static char server_assign_macaddr_ok, get_macaddr_task_exit_flag;
+static volatile char get_macaddr_pause_flag;
 static char s_mac_addr[6];
 static OS_MUTEX mutex;
 
@@ -200,11 +201,24 @@ static void __get_macaddr_task(void *priv)
     sprintf(url, GET_GET_MACADDR, get_mac_oauth_ctx->auth_key, get_mac_oauth_ctx->code);
 
     while (!get_macaddr_task_exit_flag) {
+        if (get_macaddr_pause_flag) {
+            os_time_dly(10);
+            continue;
+        }
         ret = __https_get_mothed(url, oauth_get_macaddr, NULL);
+        if (get_macaddr_pause_flag || get_macaddr_task_exit_flag) {
+            continue;
+        }
 
         if (!ret) {
             sprintf(url, GET_GET_MACADDR_SUCC, get_mac_oauth_ctx->uuid);
             __https_get_mothed(url, NULL, NULL);
+            while (get_macaddr_pause_flag && !get_macaddr_task_exit_flag) {
+                os_time_dly(10);
+            }
+            if (get_macaddr_task_exit_flag) {
+                break;
+            }
             get_mac_oauth_ctx->callback();
             break;
         }
@@ -264,6 +278,19 @@ void cancel_server_assign_macaddr(void)
         thread_kill(&get_macaddr_task_pid, KILL_WAIT);
         get_macaddr_task_exit_flag = 0;
     } else {
+        os_mutex_post(&mutex);
+    }
+}
+
+void server_assign_macaddr_pause(int pause)
+{
+    get_macaddr_pause_flag = pause ? 1 : 0;
+    if (pause) {
+        /* 立即中止正在进行的 HTTPS，避免继续占带宽 */
+        os_mutex_pend(&mutex, 0);
+        if (get_mac_oauth_ctx) {
+            httpcli_cancel(&get_mac_oauth_ctx->ctx);
+        }
         os_mutex_post(&mutex);
     }
 }

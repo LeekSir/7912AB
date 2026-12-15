@@ -440,7 +440,7 @@ static void net_ota_task(void *priv)
 
         printf("[NET_OTA] dual-bank download: %s\n", o->url);
         o->state = NET_OTA_STATE_DOWNLOADING;
-        o->percent = 1;
+        o->percent = 0;     /* 0 表示仍在连接/准备，收到首块数据后再更新进度 */
 
         http_update_set_progress_cb(net_ota_dual_progress);
         ret = get_update_data(o->url);

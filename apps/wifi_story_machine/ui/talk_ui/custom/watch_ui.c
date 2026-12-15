@@ -60,6 +60,7 @@ extern void aisp_resume(void);
 extern int  aisp_is_ready(void);
 extern int  aisp_is_enc_open(void);
 extern volatile u8 app_kws_running;
+extern void server_assign_macaddr_pause(int pause);
 
 /*********************
  *      字体 / 图片
@@ -519,6 +520,7 @@ static char       ota_fail_msg[48];
 static uint8_t    ota_checked;                       /* 已检查到可升级版本 */
 static uint8_t    ota_fail_stage;                    /* 0=检查失败 1=下载失败 */
 static int        ota_pct_shown;
+static uint8_t    ota_bt_paused;                     /* 1=升级前暂停了蓝牙音乐 */
 
 /**********************
  *      前置声明
@@ -3230,8 +3232,8 @@ static void ota_state_apply(void)
             lv_label_set_text(ota_ver_lbl, new_ver);
             lv_obj_set_style_text_color(ota_ver_lbl, C_WHITE, 0);
         }
-        if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "正在下载 0%");
-        ota_set_btn("下载中");
+        if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "准备中…");
+        ota_set_btn("准备中");
         if(ota_prog) {
             lv_bar_set_value(ota_prog, 0, LV_ANIM_OFF);
             lv_obj_set_style_bg_color(ota_prog, C_ACCENT, LV_PART_INDICATOR);
@@ -3329,8 +3331,16 @@ static void ota_poll_cb(lv_timer_t * t)
             if(p > 99) p = 99;
             if(p != ota_pct_shown) {
                 ota_pct_shown = p;
-                if(ota_prog) lv_bar_set_value(ota_prog, p, LV_ANIM_OFF);
-                if(ota_state_lbl) lv_label_set_text_fmt(ota_state_lbl, "正在下载 %d%%", p);
+                if(p <= 0) {
+                    /* 还没收到首块有效数据：显示准备中，不要停在 0%/1% 让人以为卡住 */
+                    if(ota_prog) lv_bar_set_value(ota_prog, 0, LV_ANIM_OFF);
+                    if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "准备中…");
+                    ota_set_btn("准备中");
+                } else {
+                    if(ota_prog) lv_bar_set_value(ota_prog, p, LV_ANIM_OFF);
+                    if(ota_state_lbl) lv_label_set_text_fmt(ota_state_lbl, "正在下载 %d%%", p);
+                    ota_set_btn("下载中");
+                }
             }
         } else if(st == NET_OTA_STATE_DONE) {
             ota_step = OTA_STEP_DONE;
@@ -3348,12 +3358,51 @@ static void ota_poll_cb(lv_timer_t * t)
     }
 }
 
+/* 升级期间暂停其它占网络/射频的业务，避免抢带宽：
+   - 云端语音 agent（WS/PCM）
+   - 本地 KWS 编码器
+   - WiFi 扫描
+   - 杰理服务器 MAC 分配任务（会重试 HTTPS，成功后还会重启 STA）
+   - 蓝牙 A2DP 播放（BT 与 WiFi 共射频） */
+static void ota_pause_background(void)
+{
+    story_voice_stop_talk();
+    story_voice_suspend();
+    ai_kws_suspend();
+    wifi_scan_stop();
+    server_assign_macaddr_pause(1);
+    if(ui_st.src == UI_SRC_BT && mus_playing && get_total_connect_dev() > 0) {
+        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
+        mus_playing = false;
+        if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
+        ota_bt_paused = 1;
+    }
+}
+
+static void ota_resume_background(void)
+{
+    server_assign_macaddr_pause(0);
+    if(ota_bt_paused) {
+        ota_bt_paused = 0;
+        if(get_total_connect_dev() > 0) {
+            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PLAY, 0, NULL);
+            mus_playing = true;
+            if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PAUSE);
+        }
+    }
+}
+
+static int ota_step_busy(void)
+{
+    return ota_step == OTA_STEP_CHECKING || ota_step == OTA_STEP_DOWNLOADING ||
+           ota_step == OTA_STEP_DONE || net_ota_update_busy();
+}
+
 static void ota_begin_check(void)
 {
     int ret;
 
-    story_voice_stop_talk();
-    ai_kws_suspend();
+    ota_pause_background();
     ret = net_ota_check_latest();
     if(ret != 0) {
         ota_set_fail_msg(ret, 0);
@@ -3371,8 +3420,7 @@ static void ota_begin_download(void)
 {
     int ret;
 
-    story_voice_stop_talk();
-    ai_kws_suspend();
+    ota_pause_background();
     ret = net_ota_update_download();
     if(ret != 0) {
         ota_set_fail_msg(ret, 1);
@@ -3443,6 +3491,7 @@ static void ota_back_cb(lv_event_t * e)
         if(indev == NULL || lv_indev_get_gesture_dir(indev) != LV_DIR_RIGHT) return;
     }
     if(ai_kws_suspended) ai_kws_resume();
+    ota_resume_background();
     lv_scr_load_anim(scr_settings, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
 }
 
@@ -3541,7 +3590,7 @@ static void build_ota_screen(void)
 
     ota_step = OTA_STEP_IDLE;
     ota_state_apply();                  /* 归位初始态 */
-    lv_timer_create(ota_poll_cb, 200, NULL);
+    lv_timer_create(ota_poll_cb, 100, NULL);
 }
 
 /**********************
@@ -8595,6 +8644,8 @@ static void wake_poll_cb(lv_timer_t * t)
     lv_obj_t * act = lv_scr_act();
 
     if(!wake_word_req) {
+        /* 升级期间不要重开/恢复 KWS，避免占 CPU 和 MIC */
+        if(ota_step_busy()) return;
         /* 对齐旧豆包页 wf_wake_poll：空闲时周期性 aisp_resume()（幂等），
            防止被其他模块 suspend 后一直不再开麦。对话页内由 ai_voice_poll_cb 管。 */
         /* 开机动画结束后：open 失败或模型没起来时自动重试 */

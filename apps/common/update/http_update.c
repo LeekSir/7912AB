@@ -143,10 +143,9 @@ int get_update_data(const char *url)
             offset += ret;
         } while (remain != offset);
 
-        if (data_offset == 0) {
-            os_time_dly(500);	//此处延时是为了避免播放提示音时刷写flash导致卡音问题
-        }
-
+        /* 原 SDK 在这里 os_time_dly(500)（5 秒）等开机提示音播完，
+           避免刷 flash 卡音；OTA 页触发前已停语音，这里不再空等，
+           否则进度会长时间停在 1% 像是卡死。 */
         ret = net_fwrite(update_fd, buffer, offset, 0);
         if (ret != offset) {
             log_e("upgrade core error : 0x%x\n", ret);

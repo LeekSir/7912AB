@@ -349,6 +349,8 @@ void bt_music_set_volume(int volume)
 }
 int get_app_music_volume(void) { return sim_music_vol; }
 
+void server_assign_macaddr_pause(int pause) { (void)pause; }
+
 void user_send_cmd_prepare(int cmd, int param, void *arg)
 {
     (void)param; (void)arg;
