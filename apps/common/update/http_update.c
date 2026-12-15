@@ -33,6 +33,7 @@ const char *ota_http_build_get_header(const char *url, char *buf, int buf_size)
     const char *p;
     const char *host;
     const char *path;
+    char host_buf[128];
     int host_len;
     int n;
 
@@ -52,14 +53,20 @@ const char *ota_http_build_get_header(const char *url, char *buf, int buf_size)
         path = "/";
         host_len = (int)strlen(host);
     }
+    if (host_len >= (int)sizeof(host_buf)) {
+        host_len = (int)sizeof(host_buf) - 1;
+    }
+    memcpy(host_buf, host, host_len);
+    host_buf[host_len] = 0;
 
+    /* 不用 %.*s：SDK 打印库对精度 * 支持不稳，Host 用截断后的普通字符串 */
     n = snprintf(buf, buf_size,
                  "GET %s HTTP/1.1\r\n"
-                 "Host: %.*s\r\n"
+                 "Host: %s\r\n"
                  "%s\r\n"
                  "Connection: close\r\n"
                  "\r\n",
-                 path, host_len, host, CONFIG_OTA_HTTP_AUTH);
+                 path, host_buf, CONFIG_OTA_HTTP_AUTH);
     if (n <= 0 || n >= buf_size) {
         return NULL;
     }

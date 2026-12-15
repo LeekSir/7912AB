@@ -568,6 +568,9 @@ static int net_ota_manifest_get(const char *url, char *ver, int ver_size,
     httpcli_close(&ctx);
     if (ret != HERROR_OK || body.recv_len == 0) {
         printf("[NET_OTA] manifest get fail %d (%s)\n", ret, url);
+        if (ctx.user_http_header) {
+            printf("[NET_OTA] req hdr=[%s]\n", ctx.user_http_header);
+        }
         if (body.p != buf) {
             free(body.p);
         }
