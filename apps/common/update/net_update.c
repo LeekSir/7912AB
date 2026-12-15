@@ -11,6 +11,7 @@
 #include "os/os_api.h"
 #include "device/device.h"
 #include "asm/includes.h"
+#include "syscfg/syscfg_id.h"
 
 //=======================net_update==========================================================
 #define NET_UPDATE_STATE_NONE	0
@@ -107,6 +108,21 @@ static int net_update_check(JL_FILE_HEAD *head, const u8 *buf, const u32 len)
 
 static void net_update_system_reset(void *priv)
 {
+#if defined(CONFIG_BOARD_7912AB)
+    /* 7912AB: 不能用“软关机 + RTC 定时唤醒”复位。
+       board_power_init() 打开了 POWER_KEEP_RTC，SDK 默认会走
+       power_set_soft_poweroff(10)：PB7 保持外部供电不掉电，10ms 后 LPTMR 唤醒。
+       这样复位不彻底，WiFi/音频模拟域状态异常，升级后首次启动表现为
+       WiFi 扫描不到/连不上、本地唤醒词无响应，必须彻底断电重启才恢复。
+       双备份升级已烧好 boot info，改用软复位进 uboot 启动新 bank。
+       软复位会丢 RTC 时间，开机联网后 NTP 会自动重新校准。 */
+    {
+        u32 boot_flag = VM_STORY_OTA_REBOOT_MAGIC;
+        syscfg_write(VM_STORY_OTA_REBOOT_INDEX, &boot_flag, sizeof(boot_flag));
+    }
+    printf("cpu system_reset ....\n\n");
+    system_reset();
+#else
     if (get_power_keep_state() & POWER_KEEP_RTC) { //需要使用软关机唤醒的方式复位,否则系统复位会导致RTC时间掉
         printf("cpu by rtc reset soft_poweroff....\n\n");
         power_set_soft_poweroff(10);//first pwoer off 10ms will power on
@@ -114,6 +130,7 @@ static void net_update_system_reset(void *priv)
         printf("cpu system_reset ....\n\n");
         system_reset();
     }
+#endif
 }
 static int net_update_doing_callback(void *result)
 {
