@@ -164,9 +164,10 @@ static void sv_task(void *p)
                    story_voice_platform_name(from), story_voice_platform_name(to));
             sv_switching = 1;
 
-            /* 停掉旧平台：先置 inactive，它的任务会在 run_loop 里退出并释放资源 */
-            sv_agent_stop_talk(from);
+            /* 停掉旧平台：先置 inactive，它的任务会在 run_loop 里退出并释放资源；
+               再发 stop_talk（顺序反了会在 LISTEN 中走一轮 commit） */
             sv_agent_set_active(from, 0);
+            sv_agent_stop_talk(from);
 
             for (int i = 0; i < SV_SWITCH_TIMEOUT_MS / 20; i++) {
                 if (sv_agent_quiesced(from) && !sv_agent_playing(from)) {
@@ -244,10 +245,14 @@ int story_voice_suspend(void)
     }
     sv_suspended = 1;
     sv_pending = -1;
-    sv_agent_stop_talk(sv_selected);
+    /* 先置 inactive 再发 stop_talk：避免正在 LISTEN 的 agent 在收到 stop_talk
+       后还走一遍 commit/response.create（千问还会阻塞等 committed 1s），
+       拖慢退出并可能和 KWS 抢 MIC。run_loop 顶部会先检查 active 直接退出。 */
     sv_agent_set_active(sv_selected, 0);
-    /* agent 任务在自己的 run_loop 里关闭 WS/播放器，最多等 0.5s 让云端断开 */
-    for (int i = 0; i < 25; i++) {
+    sv_agent_stop_talk(sv_selected);
+    /* agent 在自己的 run_loop 里关闭 WS/播放器（收包线程退出最多等 1s，
+       ws_close 最长等 1.5s）；给足时间，确保 quiesced 后再恢复 KWS。 */
+    for (int i = 0; i < 120; i++) {
         if (sv_agent_quiesced(sv_selected) && !sv_agent_playing(sv_selected)) {
             break;
         }

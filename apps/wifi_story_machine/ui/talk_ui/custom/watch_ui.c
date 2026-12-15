@@ -7668,10 +7668,11 @@ static int ai_start_talk_now(void)
 static void ai_voice_release(void)
 {
     if (ai_real) {
-        story_voice_stop_talk();
         ai_talking = 0;
         /* 必须先挂起云端 agent（关掉它的 PCM/DAC 解码器），再恢复本地 KWS。
-           否则 PCM 解码器常开时 MIC ADC 采到全零，KWS 会一直听不到唤醒词。 */
+           否则 PCM 解码器常开时 MIC ADC 采到全零，KWS 会一直听不到唤醒词。
+           story_voice_suspend() 内部先置 inactive 再 stop_talk，避免退出时
+           还在 LISTEN 状态下触发一轮 commit。 */
         story_voice_suspend();
         ai_session = 0;
     }

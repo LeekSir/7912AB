@@ -957,6 +957,12 @@ static void jd_ws_close(void)
         return;
     }
 
+    /* 先让 recv 线程自己退出，再调 _exit 释放 SSL/socket：
+       收包线程此时可能正阻塞在 mbedtls_ssl_read 里，先 _exit 会立刻
+       free 掉 SSL 上下文，造成 use-after-free/踩堆 → 设备重启。
+       把 websocket_valid 置为非 ESTABLISHED，收包线程在下一次 recv 返回
+       （最长一个 recv_time_out=1s）后就会走正常退出路径。 */
+    jd_ws->websocket_valid = NOT_ESTABLISHED;
     if (jd_ws->recv_thread_id) {
         thread_kill(&jd_ws->recv_thread_id, KILL_REQ);
     }
@@ -964,10 +970,7 @@ static void jd_ws_close(void)
         thread_kill(&jd_ws->ping_thread_id, KILL_REQ);
     }
 
-    /* 关 socket 让 recv 的阻塞读返回，等线程真正退出后再 free；
-       KILL_REQ 后立即 free 会在切换平台时踩坏堆（HEAP_MEM） */
-    jd_ws->_exit(jd_ws);
-    for (int i = 0; i < 50 && !jd_ws_recv_exited; i++) {
+    for (int i = 0; i < 150 && !jd_ws_recv_exited; i++) {
         msleep(10);
     }
     if (!jd_ws_recv_exited) {
@@ -975,9 +978,11 @@ static void jd_ws_close(void)
         if (jd_ws->recv_thread_id) {
             thread_kill(&jd_ws->recv_thread_id, KILL_FORCE);
         }
-        msleep(20);
+        msleep(30);
     }
 
+    /* recv 线程已退出（或已强制终止），此时再释放 SSL/socket 资源 */
+    jd_ws->_exit(jd_ws);
     free(jd_ws);
     jd_ws = NULL;
     jd_ws_recv_exited = 1;
