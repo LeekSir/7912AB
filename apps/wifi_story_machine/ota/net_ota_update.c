@@ -478,6 +478,20 @@ static void net_ota_task(void *priv)
 
 #define NET_OTA_FW_PREFIX "WB-AC79-01_R01_"
 
+/* 拷贝 10 位版本号。不能用 snprintf("%.10s")：SDK 打印库对精度支持不稳，
+   会把后面的 "\nurl=" 一起写进来，导致 UI 的“新版本 v...”多出一行 url 压到进度条。 */
+static void net_ota_copy_ver(char *ver, int ver_size, const char *p)
+{
+    int n = ver_size - 1;
+    if (n > 10) n = 10;
+    if (n > 0) {
+        memcpy(ver, p, n);
+        ver[n] = 0;
+    } else if (ver_size > 0) {
+        ver[0] = 0;
+    }
+}
+
 /* 从 URL 文件名解析服务器版本：WB-AC79-01_R01_YYMMDDHHMM.ufw */
 static int net_ota_parse_version(const char *url, char *ver, int ver_size)
 {
@@ -498,7 +512,7 @@ static int net_ota_parse_version(const char *url, char *ver, int ver_size)
     if (p[10] != '.' && p[10] != '\0' && p[10] != '?') {
         return -1;
     }
-    snprintf(ver, ver_size, "%.10s", p);
+    net_ota_copy_ver(ver, ver_size, p);
     return 0;
 }
 
@@ -598,7 +612,7 @@ static int net_ota_manifest_get(const char *url, char *ver, int ver_size,
             return -1;
         }
     }
-    snprintf(ver, ver_size, "%.10s", p);
+    net_ota_copy_ver(ver, ver_size, p);
 
     p = strstr(buf, "url=");
     if (!p) {

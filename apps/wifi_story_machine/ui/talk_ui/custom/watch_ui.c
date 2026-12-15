@@ -3308,8 +3308,14 @@ static void ota_poll_cb(lv_timer_t * t)
         net_ota_get_check_status(&st, &err, srv, sizeof(srv));
         if(st == NET_OTA_CHECK_BUSY) return;
         if(srv[0]) {
-            strncpy(ota_server_ver, srv, sizeof(ota_server_ver) - 1);
-            ota_server_ver[sizeof(ota_server_ver) - 1] = 0;
+            /* 版本号只取数字，防止解析带出换行/url 等内容挤到界面 */
+            int vi = 0;
+            while(vi < (int)sizeof(ota_server_ver) - 1 &&
+                  srv[vi] >= '0' && srv[vi] <= '9') {
+                ota_server_ver[vi] = srv[vi];
+                vi++;
+            }
+            ota_server_ver[vi] = 0;
         }
         if(st == NET_OTA_CHECK_AVAILABLE) {
             ota_check_retry = 0;
