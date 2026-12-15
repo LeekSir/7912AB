@@ -49,6 +49,8 @@ def main():
     for name in UI_FILES:
         copy_file(UI_CUSTOM / name, OUT / "ui" / "talk_ui" / "custom" / name)
     copy_file(LLM / "story_voice.h", OUT / "llm" / "story_voice.h")
+    copy_file(ROOT / "apps/wifi_story_machine/ota/net_ota_update.h",
+              OUT / "ota" / "net_ota_update.h")
 
     # LVGL v8 源码（只要 lvgl.h + src/）
     copy_file(LVGL / "lvgl.h", OUT / "vendor" / "lvgl_v8" / "lvgl.h")

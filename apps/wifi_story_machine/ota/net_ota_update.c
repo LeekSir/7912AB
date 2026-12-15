@@ -1,15 +1,16 @@
 /*
- * 网络 OTA（单备份）：从 URL 直链流式拉取 update.ufw，交给升级 loader，
- * 成功后复位由 uboot 收尾。
+ * 网络 OTA：支持双备份（当前机型 CONFIG_DOUBLE_BANK_ENABLE=1）与单备份兜底。
  *
- * 数据通路：
- *   http_ops.read() -> update_op_api_t.f_read() -> ota.bin 升级 loader -> flash
+ * 双备份数据通路：
+ *   http_ops.read() -> get_update_data()/net_fwrite() -> dual_bank 写另一 bank
+ *   -> burn boot info -> 2s 后自动复位，uboot 启动新 bank。
+ * 单备份数据通路：
+ *   http_ops.read() -> update_op_api_t.f_read() -> NET_UFW_UPDATA loader -> uboot net_ota。
  *
  * 说明：
- *   - 本工程是单备份（CONFIG_DOUBLE_BANK_ENABLE=0），走 NET_UFW_UPDATA；
- *     不能用 http_update.c + net_update.c 那条 dual_bank 路径。
- *   - http_ops 支持 http/https 和 Range，服务端支持时 seek/重连可续传。
- *   - 复位前把 URL 写入 VM(VM_HTTP_SINGLE_UPDATE_URL)，uboot 的 net_ota 要用。
+ *   - 新升级页先异步检查 manifest（版本对比），确认新版本后再启动下载。
+ *   - 旧豆包页仍可调用 net_ota_update_start() 一步完成检查+下载。
+ *   - 双备份下载过程中通过 http_update_set_progress_cb() 回传百分比。
  */
 
 #include "system/includes.h"
@@ -42,6 +43,14 @@ struct net_ota_ctx {
     volatile u32 downloaded;
     volatile u32 payload_total;     /* loader 通知的升级内容大小 */
     volatile u32 payload_done;
+
+    /* 检查更新（版本对比） */
+    volatile u8 check_busy;
+    volatile u8 check_state;
+    volatile int check_err;
+    char check_url[512];
+    char fw_url[512];
+    char server_ver[16];
 
     char url[512];
     httpcli_ctx ctx;
@@ -403,6 +412,19 @@ static void net_ota_state_cbk(int type, u32 state, void *priv)
     }
 }
 
+static void net_ota_dual_progress(unsigned int done, unsigned int total)
+{
+    struct net_ota_ctx *o = &net_ota;
+    unsigned long long p;
+
+    if (!total) return;
+    o->total = total;
+    o->downloaded = done;
+    p = (unsigned long long)done * 100ULL / total;
+    if (p > 99) p = 99;     /* 100% 留给写启动信息/校验完成 */
+    if ((u32)p > o->percent) o->percent = (u8)p;
+}
+
 static void net_ota_task(void *priv)
 {
     struct net_ota_ctx *o = &net_ota;
@@ -417,7 +439,9 @@ static void net_ota_task(void *priv)
         o->state = NET_OTA_STATE_DOWNLOADING;
         o->percent = 1;
 
+        http_update_set_progress_cb(net_ota_dual_progress);
         ret = get_update_data(o->url);
+        http_update_set_progress_cb(NULL);
         if (ret == 0) {
             o->state = NET_OTA_STATE_DONE;
             o->percent = 100;
@@ -602,6 +626,195 @@ static int net_ota_manifest_get(const char *url, char *ver, int ver_size,
     return 0;
 }
 
+/* ---------------- 版本检查 + 新升级页 API ---------------- */
+
+const char *net_ota_get_current_version(void)
+{
+    static char vm_ver[16];
+    int n;
+
+    if (CONFIG_OTA_FW_VERSION[0]) {
+        return CONFIG_OTA_FW_VERSION;
+    }
+    memset(vm_ver, 0, sizeof(vm_ver));
+    n = syscfg_read(VM_STORY_OTA_VERSION_INDEX, vm_ver, sizeof(vm_ver) - 1);
+    if (n > 0) {
+        if (n > (int)sizeof(vm_ver) - 1) n = (int)sizeof(vm_ver) - 1;
+        vm_ver[n] = 0;
+        if (vm_ver[0]) return vm_ver;
+    }
+    return "";
+}
+
+static void net_ota_check_task(void *priv)
+{
+    struct net_ota_ctx *o = &net_ota;
+    char server_ver[16] = {0};
+    char fw_url[512] = {0};
+    const char *cur;
+    int ret;
+
+    (void)priv;
+    if (net_ota_is_manifest(o->check_url)) {
+        ret = net_ota_manifest_get(o->check_url, server_ver,
+                                   sizeof(server_ver), fw_url, sizeof(fw_url));
+        if (ret != 0) {
+            printf("[NET_OTA] check manifest fail\n");
+            o->check_err = -8;
+            o->check_state = NET_OTA_CHECK_FAIL;
+            o->check_busy = 0;
+            return;
+        }
+    } else {
+        if (net_ota_parse_version(o->check_url, server_ver, sizeof(server_ver)) != 0) {
+            printf("[NET_OTA] no version in url: %s\n", o->check_url);
+            o->check_err = -6;
+            o->check_state = NET_OTA_CHECK_FAIL;
+            o->check_busy = 0;
+            return;
+        }
+        snprintf(fw_url, sizeof(fw_url), "%s", o->check_url);
+    }
+
+    cur = net_ota_get_current_version();
+    if (!cur || !cur[0]) {
+        printf("[NET_OTA] current version not configured\n");
+        o->check_err = -7;
+        o->check_state = NET_OTA_CHECK_FAIL;
+        o->check_busy = 0;
+        return;
+    }
+    net_ota_version_sync();
+
+    snprintf(o->server_ver, sizeof(o->server_ver), "%s", server_ver);
+    snprintf(o->fw_url, sizeof(o->fw_url), "%s", fw_url);
+    o->check_err = 0;
+    if (strcmp(server_ver, cur) > 0) {
+        o->check_state = NET_OTA_CHECK_AVAILABLE;
+    } else if (strcmp(server_ver, cur) == 0) {
+        o->check_state = NET_OTA_CHECK_SAME;
+    } else {
+        o->check_state = NET_OTA_CHECK_OLDER;
+    }
+    o->check_busy = 0;
+    printf("[NET_OTA] check done: server=%s current=%s state=%u\n",
+           server_ver, cur, (unsigned)o->check_state);
+}
+
+int net_ota_check_latest(void)
+{
+    struct net_ota_ctx *o = &net_ota;
+
+    if (o->busy || o->check_busy) {
+        return -1;
+    }
+    if (!CONFIG_OTA_FW_URL[0]) {
+        return -3;
+    }
+    if (wifi_get_sta_connect_state() != WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
+        return -2;
+    }
+    if (!net_ota_get_current_version()[0]) {
+        printf("[NET_OTA] current version not configured\n");
+        return -7;
+    }
+    net_ota_version_sync();
+
+    snprintf(o->check_url, sizeof(o->check_url), "%s", CONFIG_OTA_FW_URL);
+    o->server_ver[0] = 0;
+    o->fw_url[0] = 0;
+    o->check_err = 0;
+    o->check_state = NET_OTA_CHECK_BUSY;
+    o->check_busy = 1;
+    if (thread_fork("net_ota_chk", 10, 8 * 1024, 0, NULL,
+                    net_ota_check_task, NULL) != OS_NO_ERR) {
+        o->check_busy = 0;
+        o->check_state = NET_OTA_CHECK_FAIL;
+        o->check_err = -4;
+        return -4;
+    }
+    return 0;
+}
+
+void net_ota_get_check_status(u8 *state, int *err, char *server_ver, int server_ver_size)
+{
+    struct net_ota_ctx *o = &net_ota;
+
+    if (state) *state = o->check_state;
+    if (err) *err = o->check_err;
+    if (server_ver && server_ver_size > 0) {
+        snprintf(server_ver, server_ver_size, "%s", o->server_ver);
+    }
+}
+
+void net_ota_check_reset(void)
+{
+    struct net_ota_ctx *o = &net_ota;
+
+    if (o->check_busy || o->busy) return;
+    o->check_state = NET_OTA_CHECK_IDLE;
+    o->check_err = 0;
+    o->server_ver[0] = 0;
+    o->fw_url[0] = 0;
+}
+
+static int net_ota_launch_download(const char *dl_url)
+{
+    struct net_ota_ctx *o = &net_ota;
+
+    if (o->busy) {
+        return -1;
+    }
+    if (!dl_url || !dl_url[0]) {
+        return -3;
+    }
+
+    o->state = NET_OTA_STATE_DOWNLOADING;
+    o->percent = 0;
+    o->err = 0;
+    o->total = 0;
+    o->downloaded = 0;
+    o->payload_total = 0;
+    o->payload_done = 0;
+    o->pos = 0;
+    o->want_pos = 0;
+    o->connected = 0;
+    o->net_len = 0;
+    o->net_pos = 0;
+    o->ops = &http_ops;
+    snprintf(o->url, sizeof(o->url), "%s", dl_url);
+    o->busy = 1;
+
+    /* 先落 VM：单备份兜底的 uboot net_ota 也能拿到 URL */
+    if (syscfg_write(VM_HTTP_SINGLE_UPDATE_URL, o->url, strlen(o->url) + 1) < 0) {
+        printf("[NET_OTA] warn: save url to vm fail\n");
+    }
+    if (thread_fork("net_ota", 10, 12 * 1024, 0, NULL, net_ota_task, NULL) != OS_NO_ERR) {
+        printf("[NET_OTA] thread create fail\n");
+        o->busy = 0;
+        o->state = NET_OTA_STATE_FAIL;
+        o->err = -4;
+        return -4;
+    }
+    return 0;
+}
+
+int net_ota_update_download(void)
+{
+    struct net_ota_ctx *o = &net_ota;
+
+    if (o->busy || o->check_busy) {
+        return -1;
+    }
+    if (!o->fw_url[0] || o->check_state != NET_OTA_CHECK_AVAILABLE) {
+        return -9;
+    }
+    if (wifi_get_sta_connect_state() != WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
+        return -2;
+    }
+    return net_ota_launch_download(o->fw_url);
+}
+
 int net_ota_update_start(const char *url)
 {
     struct net_ota_ctx *o = &net_ota;
@@ -644,24 +857,9 @@ int net_ota_update_start(const char *url)
     printf("[NET_OTA] version check ok: server %s, current %s\n",
            server_ver, CONFIG_OTA_FW_VERSION);
 
-    memset(o, 0, sizeof(*o));
-    snprintf(o->url, sizeof(o->url), "%s", dl_url);
-    o->ops = &http_ops;
-    o->busy = 1;
-    o->state = NET_OTA_STATE_DOWNLOADING;
-
-    /* 先落 VM：即使升级中途异常，uboot 也能拿到 URL */
-    if (syscfg_write(VM_HTTP_SINGLE_UPDATE_URL, o->url, strlen(o->url) + 1) < 0) {
-        printf("[NET_OTA] warn: save url to vm fail\n");
-    }
-
-    if (thread_fork("net_ota", 10, 12 * 1024, 0, NULL, net_ota_task, NULL) != OS_NO_ERR) {
-        printf("[NET_OTA] thread create fail\n");
-        o->busy = 0;
-        o->state = NET_OTA_STATE_FAIL;
-        return -4;
-    }
-    return 0;
+    snprintf(o->server_ver, sizeof(o->server_ver), "%s", server_ver);
+    snprintf(o->fw_url, sizeof(o->fw_url), "%s", dl_url);
+    return net_ota_launch_download(dl_url);
 }
 
 void net_ota_update_get_status(u8 *state, u8 *percent, int *err)

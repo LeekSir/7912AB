@@ -81,15 +81,22 @@ void set_lcd_te_pgio(u32 gpio)
 }
 
 /* LVGL 推屏与 TE 同步：等下一次 TE 沿再写 GRAM，避免撕裂。
-   没接 TE/中断未注册时最多等 ticks 个节拍后放行。 */
+   没接 TE/中断未注册时最多等 ticks 个节拍后放行。
+   返回 1 表示等到了 TE 沿，0 表示超时（无 TE 信号）。 */
 static OS_SEM lcd_lvgl_te_sem;
 static volatile u8 lcd_lvgl_te_waiting;
 
-void lcd_lvgl_wait_te(u32 ticks)
+u8 lcd_lvgl_wait_te(u32 ticks)
 {
+    int ret;
+
     lcd_lvgl_te_waiting = 1;
-    os_sem_pend(&lcd_lvgl_te_sem, ticks);
+    ret = os_sem_pend(&lcd_lvgl_te_sem, ticks);
     lcd_lvgl_te_waiting = 0;
+    /* 清掉可能迟到的 post，避免下一次等待直接误判为已到 TE */
+    while (os_sem_accept(&lcd_lvgl_te_sem) == 0) {
+    }
+    return (ret == 0) ? 1 : 0;
 }
 //两张相同尺寸的YUV图像合成 yuv420 合成背景纯黑
 void yuv_picture_compose(u8 *in, u8 *out, u16 w, u16 h)

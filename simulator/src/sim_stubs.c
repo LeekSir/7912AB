@@ -13,6 +13,7 @@
 #include "syscfg/syscfg_id.h"
 #include "btstack/avctp_user.h"
 #include "story_voice.h"
+#include "net_ota_update.h"
 
 /* ==================== syscfg ==================== */
 #define SIM_SYSCFG_MAX 320
@@ -497,6 +498,97 @@ const char *story_voice_state_str(void)
     case STORY_VOICE_STATE_THINKING: return "思考中";
     case STORY_VOICE_STATE_SPEAKING: return "回答中";
     default:                         return "空闲";
+    }
+}
+
+
+/* ==================== OTA 假升级 ==================== */
+static int sim_ota_chk_state = NET_OTA_CHECK_IDLE;
+static int sim_ota_chk_err;
+static u32 sim_ota_chk_tick;
+static int sim_ota_dl_state = NET_OTA_STATE_IDLE;
+static int sim_ota_dl_err;
+static int sim_ota_dl_pct;
+static u32 sim_ota_dl_start;
+
+const char *net_ota_get_current_version(void)
+{
+    return "2612151203";
+}
+
+int net_ota_check_latest(void)
+{
+    if (sim_ota_dl_state == NET_OTA_STATE_DOWNLOADING) return -1;
+    sim_ota_chk_err = 0;
+    sim_ota_chk_state = NET_OTA_CHECK_BUSY;
+    sim_ota_chk_tick = lv_tick_get();
+    printf("[SIM_OTA] check start\n");
+    return 0;
+}
+
+void net_ota_get_check_status(u8 *state, int *err, char *server_ver, int server_ver_size)
+{
+    if (sim_ota_chk_state == NET_OTA_CHECK_BUSY &&
+        (u32)(lv_tick_get() - sim_ota_chk_tick) >= 900) {
+        sim_ota_chk_state = NET_OTA_CHECK_AVAILABLE;
+        printf("[SIM_OTA] check done: server=2612151300 current=2612151203\n");
+    }
+    if (state) *state = (u8)sim_ota_chk_state;
+    if (err) *err = sim_ota_chk_err;
+    if (server_ver && server_ver_size > 0) {
+        const char *v = (sim_ota_chk_state == NET_OTA_CHECK_AVAILABLE ||
+                         sim_ota_chk_state == NET_OTA_CHECK_SAME) ? "2612151300" : "";
+        snprintf(server_ver, server_ver_size, "%s", v);
+    }
+}
+
+int net_ota_update_download(void)
+{
+    if (sim_ota_chk_state != NET_OTA_CHECK_AVAILABLE) return -9;
+    sim_ota_dl_err = 0;
+    sim_ota_dl_pct = 0;
+    sim_ota_dl_start = lv_tick_get();
+    sim_ota_dl_state = NET_OTA_STATE_DOWNLOADING;
+    printf("[SIM_OTA] download start\n");
+    return 0;
+}
+
+void net_ota_update_get_status(u8 *state, u8 *percent, int *err)
+{
+    if (sim_ota_dl_state == NET_OTA_STATE_DOWNLOADING) {
+        u32 dt = lv_tick_get() - sim_ota_dl_start;
+        if (dt >= 3500) {
+            sim_ota_dl_state = NET_OTA_STATE_DONE;
+            sim_ota_dl_pct = 100;
+            printf("[SIM_OTA] done, reset pending\n");
+        } else {
+            sim_ota_dl_pct = (int)(1 + dt * 98 / 3500);
+        }
+    }
+    if (state) *state = (u8)sim_ota_dl_state;
+    if (percent) *percent = (u8)sim_ota_dl_pct;
+    if (err) *err = sim_ota_dl_err;
+}
+
+int net_ota_update_busy(void)
+{
+    return sim_ota_dl_state == NET_OTA_STATE_DOWNLOADING;
+}
+
+void net_ota_update_reset(void)
+{
+    if (sim_ota_dl_state != NET_OTA_STATE_DOWNLOADING) {
+        sim_ota_dl_state = NET_OTA_STATE_IDLE;
+        sim_ota_dl_err = 0;
+        sim_ota_dl_pct = 0;
+    }
+}
+
+void net_ota_check_reset(void)
+{
+    if (sim_ota_dl_state != NET_OTA_STATE_DOWNLOADING) {
+        sim_ota_chk_state = NET_OTA_CHECK_IDLE;
+        sim_ota_chk_err = 0;
     }
 }
 

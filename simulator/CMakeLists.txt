@@ -80,6 +80,7 @@ target_include_directories(ai_speaker_sim PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/include"
     "${UI_CUSTOM_DIR}"
     "${UI_LLM_DIR}"
+    "${UI_CUSTOM_DIR}/../../../ota"
     "${LVGL_DIR}"
 )
 

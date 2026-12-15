@@ -113,7 +113,24 @@ void lv_port_disp_init(void)
     lv_disp_draw_buf_init(&draw_buf_dsc_2, buf_2_1, buf_2_2, MY_DISP_HOR_RES * 10);   /*Initialize the display buffer*/
 #endif
 
-#if 1
+#ifndef LVGL_DIRECT_FB
+#if defined(CONFIG_STORY_LCD_LANDSCAPE)
+#define LVGL_DIRECT_FB 1
+#else
+#define LVGL_DIRECT_FB 0
+#endif
+#endif
+
+#if LVGL_DIRECT_FB
+    /* 持久整屏显存 + direct_mode：
+       LVGL 只把本轮脏区域按绝对坐标画进这块显存（保留局部重绘的渲染性能），
+       flush_cb 在最后一块脏区域才等 TE 并整帧推送，一次面板刷新只写一整帧，
+       多个脏区域不会跨帧写入，拖动时不再撕裂。 */
+    static lv_color_t buf_direct[MY_DISP_HOR_RES * MY_DISP_VER_RES] __attribute__((aligned(4)));
+    static lv_disp_draw_buf_t draw_buf_dsc_direct;
+    lv_disp_draw_buf_init(&draw_buf_dsc_direct, buf_direct, NULL, NULL,
+                          MY_DISP_HOR_RES * MY_DISP_VER_RES);
+#else
     /* 整帧双缓冲：配合 TE + full_refresh，一次写完整屏，避免分片/撕裂 */
     static lv_color_t buf_3_1[MY_DISP_HOR_RES * MY_DISP_VER_RES] __attribute__((aligned(4)));            /*A screen sized buffer*/
     static lv_color_t buf_3_2[MY_DISP_HOR_RES * MY_DISP_VER_RES] __attribute__((aligned(4)));            /*Another screen sized buffer*/
@@ -141,11 +158,16 @@ void lv_port_disp_init(void)
     disp_drv.flush_cb = disp_flush;
 
     /*Set a display buffer*/
+#if LVGL_DIRECT_FB
+    disp_drv.draw_buf = &draw_buf_dsc_direct;
+    disp_drv.direct_mode = 1;
+#else
     disp_drv.draw_buf = &draw_buf_dsc_3;
+#endif
 
-    /* 整帧刷新：关闭后 LVGL 只重绘 invalidate 到的区域（按钮、时间数字、
-       状态栏只刷局部），避免任何小改动都整屏 296x240 重绘 + 整帧 SPI 30ms。
-       TE 仍在每次 flush 前等待，局部窗口写入同样防撕裂。 */
+    /* 局部重绘：关闭后 LVGL 只重绘 invalidate 到的区域（按钮、时间数字、
+       状态栏只刷局部），避免任何小改动都整屏 296x240 重绘。
+       LVGL_DIRECT_FB 下由 flush_cb 在最后一块脏区域整帧推送，兼得局部渲染与整帧防撕裂。 */
 #ifndef LVGL_FULL_REFRESH
 #define LVGL_FULL_REFRESH 0
 #endif
@@ -253,13 +275,96 @@ static void disp_init(void)
 /*Flush the content of the internal buffer the specific area on the display
  *You can use DMA or any hardware acceleration to do this operation in the background but
  *'lv_disp_flush_ready()' has to be called when finished.*/
+#ifndef LVGL_WAIT_TE
+#define LVGL_WAIT_TE 1
+#endif
+#ifndef LVGL_TE_TIMEOUT_TICKS
+#define LVGL_TE_TIMEOUT_TICKS 3   /* 100Hz tick => 30ms，足够覆盖一个面板帧 */
+#endif
+
 static void disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_t *color_p)
 {
     static u32 flush_ms_acc;
     static u32 flush_cnt;
+    static u32 te_wait_acc;
+    static u32 te_wait_cnt;
+    static u32 te_timeout_cnt;
+#if LVGL_DIRECT_FB
+    static lv_coord_t dirty_y1;
+    static lv_coord_t dirty_y2;
+    static u8 dirty_any;
+#endif
     u32 t0;
 
     if (disp_flush_enabled) {
+#if LVGL_DIRECT_FB
+        lv_disp_draw_buf_t *draw_buf = lv_disp_get_draw_buf(_lv_refr_get_disp_refreshing());
+        (void)color_p;
+
+        /* 记录本轮刷新所有脏区域的纵向并集：最后一块才等 TE，把并集行带整宽推送。
+           持久显存里未改动行本来就是最新画面，只推脏行减少 SPI 时间。 */
+        {
+            lv_coord_t ay1 = (area->y1 < 0) ? 0 : area->y1;
+            lv_coord_t ay2 = (area->y2 >= MY_DISP_VER_RES) ? (MY_DISP_VER_RES - 1) : area->y2;
+            if (!dirty_any) {
+                dirty_y1 = ay1;
+                dirty_y2 = ay2;
+                dirty_any = 1;
+            } else {
+                if (ay1 < dirty_y1) dirty_y1 = ay1;
+                if (ay2 > dirty_y2) dirty_y2 = ay2;
+            }
+        }
+
+        /* direct_mode 显存是整屏持久帧：前几块脏区域只画进显存，
+           最后一块刷完才等 TE 整帧/整带推屏（一次窗口写入，避免多区域跨帧撕裂） */
+        if (draw_buf->flushing_last) {
+            lv_coord_t y1 = dirty_any ? dirty_y1 : 0;
+            lv_coord_t y2 = dirty_any ? dirty_y2 : (MY_DISP_VER_RES - 1);
+            char *fb = (char *)draw_buf->buf_act;
+            u8 te_ok = 0;
+
+            dirty_any = 0;
+            if (y1 < 0) y1 = 0;
+            if (y2 >= MY_DISP_VER_RES) y2 = MY_DISP_VER_RES - 1;
+
+            t0 = timer_get_ms();
+#if LVGL_WAIT_TE
+            te_ok = lcd_lvgl_wait_te(LVGL_TE_TIMEOUT_TICKS);
+#endif
+            te_wait_acc += timer_get_ms() - t0;
+            te_wait_cnt++;
+            if (!te_ok) te_timeout_cnt++;
+
+            t0 = timer_get_ms();
+            if (y2 >= y1) {
+                fb += (u32)y1 * MY_DISP_HOR_RES * sizeof(lv_color_t);
+                lcd_lvgl_full(0, MY_DISP_HOR_RES - 1, y1, y2, fb);
+            }
+            flush_ms_acc += timer_get_ms() - t0;
+            flush_cnt++;
+
+            {
+                static u32 time_lapse_hdl;
+                static u8 fps_cnt;
+                ++fps_cnt;
+                u32 tdiff = time_lapse(&time_lapse_hdl, 1000);
+                if (tdiff) {
+                    printf("lv draw %d fps, flush %dms/%d avg %dms, te %dms to %d/%d\n",
+                           fps_cnt * 1000 / (int)tdiff, (int)flush_ms_acc, (int)flush_cnt,
+                           flush_cnt ? (int)(flush_ms_acc / flush_cnt) : 0,
+                           te_wait_cnt ? (int)(te_wait_acc / te_wait_cnt) : 0,
+                           (int)te_timeout_cnt, (int)te_wait_cnt);
+                    fps_cnt = 0;
+                    flush_ms_acc = 0;
+                    flush_cnt = 0;
+                    te_wait_acc = 0;
+                    te_wait_cnt = 0;
+                    te_timeout_cnt = 0;
+                }
+            }
+        }
+#else
         lv_disp_draw_buf_t *draw_buf = lv_disp_get_draw_buf(_lv_refr_get_disp_refreshing());
 
 #ifdef THREE_FB_ACCELERATION
@@ -267,11 +372,8 @@ static void disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_
         t0 = timer_get_ms();
 #else
         /* 等 TE 沿再写整帧，和面板扫描对齐 */
-#ifndef LVGL_WAIT_TE
-#define LVGL_WAIT_TE 1
-#endif
 #if LVGL_WAIT_TE
-        lcd_lvgl_wait_te(3);      /* 最多等 ~30ms，无 TE 时自动放行 */
+        (void)lcd_lvgl_wait_te(LVGL_TE_TIMEOUT_TICKS);
 #endif
         t0 = timer_get_ms();
         lcd_lvgl_full(area->x1, area->x2, area->y1, area->y2, color_p);
@@ -296,11 +398,12 @@ static void disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_
             /*return;//仅统计软件渲染性能*/
 #endif
         }
-
-        /*IMPORTANT!!!
-         *Inform the graphics library that you are ready with the flushing*/
-        lv_disp_flush_ready(disp_drv);
+#endif
     }
+
+    /*IMPORTANT!!!
+     *Inform the graphics library that you are ready with the flushing*/
+    lv_disp_flush_ready(disp_drv);
 }
 
 #else /*Enable this file at the top*/

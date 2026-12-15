@@ -187,8 +187,9 @@ u8 *lcd_req_buf(u32 *size);
 void lcd_req_buf_update(u8 *buf, u32 *size);
 int lcd_read_data(u8 *buf, u32 len);
 void init_TE(void (*cb)(u8 *buf, u32 buf_size));
-/* LVGL 推屏等 TE 沿（ticks 个节拍超时），无 TE 时自动放行 */
-void lcd_lvgl_wait_te(u32 ticks);
+/* LVGL 推屏等 TE 沿（ticks 个节拍超时），无 TE 时自动放行。
+   返回 1=等到 TE 沿，0=超时 */
+u8 lcd_lvgl_wait_te(u32 ticks);
 void user_lcd_init(void); //只初始化屏
 void user_ui_lcd_init(void); //调用该函数完成ui和LCD初始化
 void lcd_test_show_color(u32 color); //bring-up: 刷纯色验证屏

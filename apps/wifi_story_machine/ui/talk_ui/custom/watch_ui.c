@@ -41,6 +41,7 @@
 #include "syscfg/syscfg_id.h"
 #include "btstack/avctp_user.h"
 #include "../../../llm/story_voice.h"
+#include "../../../ota/net_ota_update.h"
 
 /* 真实 WiFi / 语音业务接口（wifi_app_task.c / story_voice.c） */
 extern void wifi_sta_connect(char *ssid, char *pwd, char save);
@@ -361,6 +362,8 @@ static lv_obj_t *  ai_plat_lbl[AI_PLATFORM_CNT];
 static uint8_t     ai_real;                          /* 1=已接真实语音 agent */
 static uint8_t     ai_talking;                       /* 1=正在采集上行 */
 static uint8_t     ai_kws_suspended;                 /* 1=已 aisp_suspend，退出时配对 resume */
+static uint8_t     ai_session;                       /* 1=云端 agent/WS 已激活（仅一轮对话期间） */
+static uint8_t     ai_listen_beep;                   /* 1=本次开麦前先播“叮咚”提示音 */
 static uint8_t     ai_open_pending;                  /* 1=点对话缺网去配网，连上后回对话页 */
 static uint8_t     ai_wake_start;                    /* 1=本次打开由唤醒词触发，就绪后直接听 */
 static volatile uint8_t wake_word_req;               /* KWS 回调置位，LVGL 定时器消费 */
@@ -505,11 +508,17 @@ static lv_obj_t * cal_day_lbl[42];
 /* ---- 系统升级 ---- */
 static lv_obj_t * ota_icon;                          /* 圆底图标 */
 static lv_obj_t * ota_icon_sym;                      /* 圆底内的符号 */
-static lv_obj_t * ota_ver_lbl;
+static lv_obj_t * ota_cur_lbl;                       /* 当前版本行 */
+static lv_obj_t * ota_ver_lbl;                       /* 新版本行 */
 static lv_obj_t * ota_state_lbl;
 static lv_obj_t * ota_prog;
 static lv_obj_t * ota_btn_lbl;
-static uint8_t    ota_step;                          /* 0=待检查 1=检查中 2=可更新 3=下载中 4=成功 5=失败 */
+static uint8_t    ota_step;                          /* OTA_STEP_* 见 4.2 */
+static char       ota_server_ver[16];                /* 检查到的新版本号 */
+static char       ota_fail_msg[48];
+static uint8_t    ota_checked;                       /* 已检查到可升级版本 */
+static uint8_t    ota_fail_stage;                    /* 0=检查失败 1=下载失败 */
+static int        ota_pct_shown;
 
 /**********************
  *      前置声明
@@ -539,8 +548,10 @@ static void wifi_scan_stop(void);
 static void wifi_layout_refresh(void);
 static void wifi_connect_start(void);
 static void wifi_status_poll_cb(lv_timer_t * t);
+static void ai_kws_suspend(void);
 static void ai_kws_resume(void);
 static void ota_state_apply(void);
+static void ota_open(void);
 static void wifi_open_pass(const char * ssid);
 static void build_music_screen(void);
 static void build_cc_screen(void);
@@ -854,7 +865,7 @@ static void kws_ensure_open(void)
     if(app_kws_running && !aisp_is_ready()) {
         /* 刚 open 还在加载模型，先给它 3s */
         if(now - kws_open_tick < 3000) return;
-        if(kws_retry_cnt >= 3) return;
+        if(kws_retry_cnt >= 10) return;
         if(now - kws_last_try < 1500) return;
         kws_retry_cnt++;
         printf("WATCH_UI: kws not ready, reopen (%u)\n", (unsigned)kws_retry_cnt);
@@ -2480,6 +2491,14 @@ static void settings_value_refresh(void)
                                     (bright_level == 2) ? UI_GREEN : C_SUB, 0);
     }
     if(set_val_lbl[7]) lv_label_set_text_fmt(set_val_lbl[7], "%d月%d日", clk_month, clk_day);
+
+    {
+        const char *cur = net_ota_get_current_version();
+        char vbuf[24];
+        lv_snprintf(vbuf, sizeof(vbuf), "v%s", (cur && cur[0]) ? cur : "--");
+        if(set_val_lbl[8]) lv_label_set_text(set_val_lbl[8], vbuf);   /* 系统更新 */
+        if(set_val_lbl[9]) lv_label_set_text(set_val_lbl[9], vbuf);   /* 关于本机 */
+    }
 }
 
 /* 音量浮层（− / 滑条 / 手机侧 AVRCP）改动后由 ui_speaker.c 回调 */
@@ -2577,8 +2596,7 @@ static void setting_item_cb(lv_event_t * e)
         lv_scr_load_anim(scr_datetime, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
         break;
     case 10:     /* 系统更新 */
-        ota_state_apply();
-        lv_scr_load_anim(scr_ota, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+        ota_open();
         break;
     case 11:     /* 日历 */
         calendar_open();
@@ -3111,23 +3129,71 @@ static void build_calendar_screen(void)
 }
 
 /**********************
- *   4.2 系统升级（OTA）
+ *   4.2 系统升级（OTA，双备份网络升级）
  **********************/
+enum {
+    OTA_STEP_IDLE = 0,       /* 待检查 */
+    OTA_STEP_CHECKING = 1,   /* 检查更新中 */
+    OTA_STEP_AVAILABLE = 2,  /* 有新版本 */
+    OTA_STEP_DOWNLOADING = 3,/* 下载/写入中 */
+    OTA_STEP_DONE = 4,       /* 成功，等待自动重启 */
+    OTA_STEP_FAIL = 5,       /* 检查或升级失败 */
+    OTA_STEP_LATEST = 6,     /* 已是最新版本 */
+};
+
 static void ota_set_btn(const char * txt)
 {
     if(ota_btn_lbl) lv_label_set_text(ota_btn_lbl, txt);
 }
 
-/* 统一三态视觉：圆底图标 + 版本行 + 状态行 + 按钮文案 */
+static void ota_format_cur_version(char * buf, int size)
+{
+    const char * v = net_ota_get_current_version();
+    lv_snprintf(buf, size, "v%s", (v && v[0]) ? v : "--");
+}
+
+static void ota_set_fail_msg(int code, uint8_t stage)
+{
+    ota_fail_stage = stage;
+    switch(code) {
+    case -1: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "正在升级中"); break;
+    case -2: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "请先连接网络"); break;
+    case -3: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "升级地址错误"); break;
+    case -4: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "启动升级失败"); break;
+    case -6: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "检查更新失败"); break;
+    case -7: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "本机版本未配置"); break;
+    case -8: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "检查更新失败"); break;
+    case -9: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "请先检查更新"); break;
+    default:
+        if(stage == 0)
+            lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "检查更新失败");
+        else
+            lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "升级失败(%d)", code);
+        break;
+    }
+}
+
+/* 统一视觉：当前版本行 + 新版本行 + 状态行 + 按钮；图标/进度条随状态变色 */
 static void ota_state_apply(void)
 {
     uint32_t c1 = 0x0A84FF, c2 = 0x0050E6;
     const char * sym = LV_SYMBOL_DOWNLOAD;
+    char cur[24];
+    char new_ver[32];
+
+    ota_format_cur_version(cur, sizeof(cur));
+    if(ota_cur_lbl) lv_label_set_text_fmt(ota_cur_lbl, "当前版本 %s", cur);
+
+    if(ota_server_ver[0]) lv_snprintf(new_ver, sizeof(new_ver), "新版本 v%s", ota_server_ver);
+    else                  lv_snprintf(new_ver, sizeof(new_ver), "最新版本 --");
 
     switch(ota_step) {
     default:
-    case 0:
-        if(ota_ver_lbl) lv_label_set_text(ota_ver_lbl, "本机版本 v1.0.0");
+    case OTA_STEP_IDLE:
+        if(ota_ver_lbl) {
+            lv_label_set_text(ota_ver_lbl, "最新版本 --");
+            lv_obj_set_style_text_color(ota_ver_lbl, C_SUB, 0);
+        }
         if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "点击检查更新");
         ota_set_btn("检查更新");
         if(ota_prog) {
@@ -3135,25 +3201,81 @@ static void ota_state_apply(void)
             lv_obj_set_style_bg_color(ota_prog, C_ACCENT, LV_PART_INDICATOR);
         }
         break;
-    case 2:
-        if(ota_ver_lbl) lv_label_set_text(ota_ver_lbl, "新版本 v1.1.0");
-        if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "有新版本 · 建议更新");
-        ota_set_btn("下载更新");
+    case OTA_STEP_CHECKING:
+        if(ota_ver_lbl) {
+            lv_label_set_text(ota_ver_lbl, "正在检查更新…");
+            lv_obj_set_style_text_color(ota_ver_lbl, C_SUB, 0);
+        }
+        if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "请稍候…");
+        ota_set_btn("检查中");
+        if(ota_prog) {
+            lv_bar_set_value(ota_prog, 0, LV_ANIM_OFF);
+            lv_obj_set_style_bg_color(ota_prog, C_ACCENT, LV_PART_INDICATOR);
+        }
         break;
-    case 4:      /* 成功 */
+    case OTA_STEP_AVAILABLE:
+        if(ota_ver_lbl) {
+            lv_label_set_text(ota_ver_lbl, new_ver);
+            lv_obj_set_style_text_color(ota_ver_lbl, C_WHITE, 0);
+        }
+        if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "发现新版本，建议更新");
+        ota_set_btn("下载更新");
+        if(ota_prog) {
+            lv_bar_set_value(ota_prog, 0, LV_ANIM_OFF);
+            lv_obj_set_style_bg_color(ota_prog, C_ACCENT, LV_PART_INDICATOR);
+        }
+        break;
+    case OTA_STEP_DOWNLOADING:
+        if(ota_ver_lbl) {
+            lv_label_set_text(ota_ver_lbl, new_ver);
+            lv_obj_set_style_text_color(ota_ver_lbl, C_WHITE, 0);
+        }
+        if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "正在下载 0%");
+        ota_set_btn("下载中");
+        if(ota_prog) {
+            lv_bar_set_value(ota_prog, 0, LV_ANIM_OFF);
+            lv_obj_set_style_bg_color(ota_prog, C_ACCENT, LV_PART_INDICATOR);
+        }
+        break;
+    case OTA_STEP_DONE:
         c1 = 0x32D74B; c2 = 0x1E9E36; sym = LV_SYMBOL_OK;
-        if(ota_ver_lbl) lv_label_set_text(ota_ver_lbl, "已升级到 v1.1.0");
-        if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "更新成功 · 已是最新版本");
-        ota_set_btn("重启设备");
+        if(ota_ver_lbl) {
+            lv_label_set_text(ota_ver_lbl, new_ver);
+            lv_obj_set_style_text_color(ota_ver_lbl, C_WHITE, 0);
+        }
+        if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "升级完成，正在重启…");
+        ota_set_btn("正在重启");
         if(ota_prog) {
             lv_bar_set_value(ota_prog, 100, LV_ANIM_OFF);
             lv_obj_set_style_bg_color(ota_prog, UI_GREEN, LV_PART_INDICATOR);
         }
         break;
-    case 5:      /* 失败：保留原版本，可重试 */
+    case OTA_STEP_LATEST:
+        c1 = 0x32D74B; c2 = 0x1E9E36; sym = LV_SYMBOL_OK;
+        if(ota_ver_lbl) {
+            lv_label_set_text(ota_ver_lbl, "已是最新版本");
+            lv_obj_set_style_text_color(ota_ver_lbl, UI_GREEN, 0);
+        }
+        if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "当前已是最新版本");
+        ota_set_btn("重新检查");
+        if(ota_prog) {
+            lv_bar_set_value(ota_prog, 100, LV_ANIM_OFF);
+            lv_obj_set_style_bg_color(ota_prog, UI_GREEN, LV_PART_INDICATOR);
+        }
+        break;
+    case OTA_STEP_FAIL:
         c1 = 0xFF453A; c2 = 0xC22A20; sym = LV_SYMBOL_CLOSE;
-        if(ota_ver_lbl) lv_label_set_text(ota_ver_lbl, "已保留原版本 v1.0.0");
-        if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "更新失败 · 请检查网络后重试");
+        if(ota_ver_lbl) {
+            if(ota_server_ver[0]) {
+                lv_label_set_text(ota_ver_lbl, new_ver);
+                lv_obj_set_style_text_color(ota_ver_lbl, C_WHITE, 0);
+            } else {
+                lv_label_set_text(ota_ver_lbl, "最新版本 --");
+                lv_obj_set_style_text_color(ota_ver_lbl, C_SUB, 0);
+            }
+        }
+        if(ota_state_lbl) lv_label_set_text(ota_state_lbl,
+                                            ota_fail_msg[0] ? ota_fail_msg : "升级失败，请检查网络后重试");
         ota_set_btn("重试");
         if(ota_prog) lv_obj_set_style_bg_color(ota_prog, UI_RED, LV_PART_INDICATOR);
         break;
@@ -3166,48 +3288,117 @@ static void ota_state_apply(void)
     if(ota_icon_sym) lv_label_set_text(ota_icon_sym, sym);
 }
 
-static void ota_done_reset_cb(lv_timer_t * t)
+static void ota_poll_cb(lv_timer_t * t)
 {
-    lv_timer_del(t);
-    ota_step = 0;
-    ota_state_apply();
-    lv_scr_load_anim(scr_clock, LV_SCR_LOAD_ANIM_FADE_ON, 300, 0, false);
+    (void)t;
+
+    if(ota_step == OTA_STEP_CHECKING) {
+        u8 st = NET_OTA_CHECK_IDLE;
+        int err = 0;
+        char srv[16] = { 0 };
+
+        net_ota_get_check_status(&st, &err, srv, sizeof(srv));
+        if(st == NET_OTA_CHECK_BUSY) return;
+        if(srv[0]) {
+            strncpy(ota_server_ver, srv, sizeof(ota_server_ver) - 1);
+            ota_server_ver[sizeof(ota_server_ver) - 1] = 0;
+        }
+        if(st == NET_OTA_CHECK_AVAILABLE) {
+            ota_checked = 1;
+            ota_step = OTA_STEP_AVAILABLE;
+            ota_state_apply();
+        } else if(st == NET_OTA_CHECK_SAME || st == NET_OTA_CHECK_OLDER) {
+            ota_checked = 0;
+            ota_step = OTA_STEP_LATEST;
+            ota_state_apply();
+        } else if(st == NET_OTA_CHECK_FAIL) {
+            ota_checked = 0;
+            ota_set_fail_msg(err, 0);
+            ota_step = OTA_STEP_FAIL;
+            ota_state_apply();
+        }
+    } else if(ota_step == OTA_STEP_DOWNLOADING) {
+        u8 st = NET_OTA_STATE_IDLE;
+        u8 pct = 0;
+        int err = 0;
+
+        net_ota_update_get_status(&st, &pct, &err);
+        if(st == NET_OTA_STATE_DOWNLOADING) {
+            int p = (int)pct;
+            if(p < 0) p = 0;
+            if(p > 99) p = 99;
+            if(p != ota_pct_shown) {
+                ota_pct_shown = p;
+                if(ota_prog) lv_bar_set_value(ota_prog, p, LV_ANIM_OFF);
+                if(ota_state_lbl) lv_label_set_text_fmt(ota_state_lbl, "正在下载 %d%%", p);
+            }
+        } else if(st == NET_OTA_STATE_DONE) {
+            ota_step = OTA_STEP_DONE;
+            ota_state_apply();
+        } else if(st == NET_OTA_STATE_SAME) {
+            ota_step = OTA_STEP_LATEST;
+            net_ota_update_reset();
+            ota_state_apply();
+        } else if(st == NET_OTA_STATE_FAIL) {
+            ota_set_fail_msg(err, 1);
+            ota_step = OTA_STEP_FAIL;
+            net_ota_update_reset();
+            ota_state_apply();
+        }
+    }
 }
 
-static void ota_found_cb(lv_timer_t * t)
+static void ota_begin_check(void)
 {
-    if(ota_step != 1) { lv_timer_del(t); return; }
-    lv_timer_del(t);
-    ota_step = 2;
-    ota_state_apply();
-}
+    int ret;
 
-static void ota_tick_cb(lv_timer_t * t)
-{
-    if(ota_step != 3) { lv_timer_del(t); return; }
-
-    int32_t v = ota_prog ? lv_bar_get_value(ota_prog) + 2 : 100;
-    if(v >= 100) {
-        lv_timer_del(t);
-        ota_step = 4;
+    story_voice_stop_talk();
+    ai_kws_suspend();
+    ret = net_ota_check_latest();
+    if(ret != 0) {
+        ota_set_fail_msg(ret, 0);
+        ota_step = OTA_STEP_FAIL;
         ota_state_apply();
         return;
     }
-    if(ota_state_lbl) lv_label_set_text_fmt(ota_state_lbl, "正在下载 %d%%", (int)v);
-    if(ota_prog) lv_bar_set_value(ota_prog, v, LV_ANIM_OFF);
+    ota_server_ver[0] = 0;
+    ota_checked = 0;
+    ota_step = OTA_STEP_CHECKING;
+    ota_state_apply();
 }
 
-static void ota_start_download(void)
+static void ota_begin_download(void)
 {
-    ota_step = 3;
-    if(ota_ver_lbl) lv_label_set_text(ota_ver_lbl, "新版本 v1.1.0");
-    if(ota_prog) {
-        lv_bar_set_value(ota_prog, 0, LV_ANIM_OFF);
-        lv_obj_set_style_bg_color(ota_prog, C_ACCENT, LV_PART_INDICATOR);
+    int ret;
+
+    story_voice_stop_talk();
+    ai_kws_suspend();
+    ret = net_ota_update_download();
+    if(ret != 0) {
+        ota_set_fail_msg(ret, 1);
+        ota_step = OTA_STEP_FAIL;
+        ota_state_apply();
+        return;
     }
-    if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "正在下载 0%");
-    ota_set_btn("下载中");
-    lv_timer_create(ota_tick_cb, 60, NULL);
+    ota_pct_shown = -1;
+    ota_step = OTA_STEP_DOWNLOADING;
+    ota_state_apply();
+}
+
+static void ota_open(void)
+{
+    if(!net_ota_update_busy() && ota_step != OTA_STEP_CHECKING && ota_step != OTA_STEP_DOWNLOADING) {
+        net_ota_update_reset();
+        net_ota_check_reset();
+        ota_step = OTA_STEP_IDLE;
+        ota_server_ver[0] = 0;
+        ota_fail_msg[0] = 0;
+        ota_fail_stage = 0;
+        ota_checked = 0;
+        ota_pct_shown = -1;
+        ota_state_apply();
+    }
+    lv_scr_load_anim(scr_ota, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
 }
 
 static void ota_btn_cb(lv_event_t * e)
@@ -3215,34 +3406,43 @@ static void ota_btn_cb(lv_event_t * e)
     (void)e;
 
     switch(ota_step) {
-    case 0:
-        ota_step = 1;
-        if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "正在检查更新…");
-        ota_set_btn("检查中");
-        lv_timer_create(ota_found_cb, 900, NULL);
+    case OTA_STEP_IDLE:
+    case OTA_STEP_LATEST:
+        if(!ui_st.wifi_ok) {
+            speaker_toast("请先连接网络");
+            return;
+        }
+        ota_begin_check();
         break;
-    case 2:
-        ota_start_download();
+    case OTA_STEP_AVAILABLE:
+        ota_begin_download();
         break;
-    case 4:
-        toast_show("正在重启…");
-        lv_timer_create(ota_done_reset_cb, 900, NULL);
-        break;
-    case 5:      /* 失败后重试 */
-        ota_start_download();
+    case OTA_STEP_FAIL:
+        if(ota_fail_stage == 1 && ota_checked && ota_server_ver[0]) {
+            ota_begin_download();
+        } else {
+            if(!ui_st.wifi_ok) {
+                speaker_toast("请先连接网络");
+                return;
+            }
+            ota_begin_check();
+        }
         break;
     default:
-        break;          /* 1/3：进行中，忽略连点 */
+        break;          /* 检查中/下载中/重启中：忽略连点 */
     }
 }
 
 static void ota_back_cb(lv_event_t * e)
 {
-    if(ota_step == 1 || ota_step == 3) return;      /* 检查/下载过程中不许退出 */
+    /* 检查/下载/等待重启过程中不许退出 */
+    if(ota_step == OTA_STEP_CHECKING || ota_step == OTA_STEP_DOWNLOADING ||
+       ota_step == OTA_STEP_DONE || net_ota_update_busy()) return;
     if(lv_event_get_code(e) == LV_EVENT_GESTURE) {
         lv_indev_t * indev = lv_event_get_indev(e);
         if(indev == NULL || lv_indev_get_gesture_dir(indev) != LV_DIR_RIGHT) return;
     }
+    if(ai_kws_suspended) ai_kws_resume();
     lv_scr_load_anim(scr_settings, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
 }
 
@@ -3291,15 +3491,21 @@ static void build_ota_screen(void)
     lv_obj_center(is);
     ota_icon_sym = is;                  /* 挂全局，供 ota_state_apply() 换符号 */
 
+    ota_cur_lbl = lv_label_create(scr_ota);
+    lv_obj_set_style_text_font(ota_cur_lbl, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(ota_cur_lbl, C_SUB, 0);
+    lv_label_set_text(ota_cur_lbl, "当前版本 --");
+    lv_obj_align(ota_cur_lbl, LV_ALIGN_TOP_MID, 0, 92);
+
     ota_ver_lbl = lv_label_create(scr_ota);
     lv_obj_set_style_text_font(ota_ver_lbl, &lv_font_watch_20, 0);
-    lv_obj_set_style_text_color(ota_ver_lbl, C_WHITE, 0);
-    lv_label_set_text(ota_ver_lbl, "本机版本 v1.0.0");
-    lv_obj_align(ota_ver_lbl, LV_ALIGN_TOP_MID, 0, 96);
+    lv_obj_set_style_text_color(ota_ver_lbl, C_SUB, 0);
+    lv_label_set_text(ota_ver_lbl, "最新版本 --");
+    lv_obj_align(ota_ver_lbl, LV_ALIGN_TOP_MID, 0, 110);
 
     ota_prog = lv_bar_create(scr_ota);
     lv_obj_set_size(ota_prog, 210, 6);
-    lv_obj_align(ota_prog, LV_ALIGN_TOP_MID, 0, 122);
+    lv_obj_align(ota_prog, LV_ALIGN_TOP_MID, 0, 138);
     lv_bar_set_range(ota_prog, 0, 100);
     lv_obj_set_style_bg_color(ota_prog, C_HL, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(ota_prog, LV_OPA_COVER, LV_PART_MAIN);
@@ -3312,7 +3518,7 @@ static void build_ota_screen(void)
     lv_obj_set_style_text_font(ota_state_lbl, &lv_font_watch_14, 0);
     lv_obj_set_style_text_color(ota_state_lbl, C_SUB, 0);
     lv_label_set_text(ota_state_lbl, "点击检查更新");
-    lv_obj_align(ota_state_lbl, LV_ALIGN_TOP_MID, 0, 134);
+    lv_obj_align(ota_state_lbl, LV_ALIGN_TOP_MID, 0, 150);
 
     lv_obj_t * btn = lv_obj_create(scr_ota);
     lv_obj_remove_style_all(btn);
@@ -3333,8 +3539,9 @@ static void build_ota_screen(void)
     lv_label_set_text(ota_btn_lbl, "检查更新");
     lv_obj_center(ota_btn_lbl);
 
-    ota_step = 0;
+    ota_step = OTA_STEP_IDLE;
     ota_state_apply();                  /* 归位初始态 */
+    lv_timer_create(ota_poll_cb, 200, NULL);
 }
 
 /**********************
@@ -5373,6 +5580,9 @@ static void build_about_screen(void)
     /* 信息卡：设备名称 / 型号 / 系统版本 */
     static const char * k[3] = { "设备名称", "型号", "系统版本" };
     static const char * v[3] = { "客厅音箱", "AI Speaker 1", "v1.0.0" };
+    const char * cur_ver = net_ota_get_current_version();
+    char ver_buf[24];
+    lv_snprintf(ver_buf, sizeof(ver_buf), "v%s", (cur_ver && cur_ver[0]) ? cur_ver : "--");
     lv_obj_t * card = lv_obj_create(scr_about);
     lv_obj_remove_style_all(card);
     lv_obj_set_size(card, 246, 90);
@@ -5392,7 +5602,7 @@ static void build_about_screen(void)
         lv_obj_t * vl = lv_label_create(card);
         lv_obj_set_style_text_font(vl, &lv_font_watch_14, 0);
         lv_obj_set_style_text_color(vl, C_WHITE, 0);
-        lv_label_set_text(vl, v[i]);
+        lv_label_set_text(vl, (i == 2) ? ver_buf : v[i]);
         lv_obj_align(vl, LV_ALIGN_TOP_RIGHT, -14, 10 + i * 27);
     }
 }
@@ -7156,7 +7366,7 @@ static void ai_auto_cb(lv_timer_t * t);
 static void ai_kws_suspend(void);
 static void ai_kws_resume(void);
 static int  ai_start_talk_now(void);
-static void ai_request_listen(void);
+static void ai_request_listen(uint8_t with_beep);
 
 /* 一圈涟漪：从圆核向外扩散并淡出，无限循环 */
 static void ai_ripple_start(lv_obj_t * r, uint32_t delay)
@@ -7223,9 +7433,9 @@ static void ai_set_state(uint8_t st)
                                     (st == AI_IDLE) ? C_SUB : lv_color_hex(ai_color), 0);
     }
 
-    /* KWS 和云端采集互斥：进入收音挂起 KWS，回到静止等待恢复 KWS */
-    if(st == AI_IDLE)        ai_kws_resume();
-    else if(st == AI_LISTEN) ai_kws_suspend();
+    /* KWS 与云端/PCM 的启停由 ai_request_listen / ai_voice_idle_suspend /
+       ai_close 显式控制，避免在 PCM/DAC 解码器还开着时恢复 KWS
+       （本板在这种状态下 MIC ADC 会采到数字静音）。 */
 
     if(ai_auto_tmr) { lv_timer_del(ai_auto_tmr); ai_auto_tmr = NULL; }
     if(ai_real) return;                     /* 接真实语音时由 ai_voice_poll_cb 推进状态 */
@@ -7306,15 +7516,53 @@ static void ai_kws_resume(void)
     }
 }
 
-/* 从静止等待进入「听」：挂起 KWS，agent 就绪后自动开麦 */
-static void ai_request_listen(void)
+/* 云端 agent 按需激活：进入对话页静止等待时只跑本地 KWS，
+   不连 WebSocket、不提前打开 PCM/DAC 播放器；触发说话后再激活。 */
+static void ai_voice_ensure_active(void)
+{
+    int plat = ai_plat_to_sv(ai_platform);
+
+    story_voice_init();                     /* 已挂起时会自动 resume */
+    if (story_voice_get_platform() != plat) {
+        story_voice_select(plat);
+    }
+    ai_session = 1;
+}
+
+/* 一轮对话结束 / 换平台 / 回到静止等待：
+   先断开云端（关掉 PCM/DAC 解码器），再恢复本地 KWS。
+   顺序不能反：本板 PCM 解码器开着时 MIC ADC 会采到全零。 */
+static void ai_voice_idle_suspend(void)
+{
+    ai_voice_stop();
+    if (ai_session) {
+        story_voice_suspend();
+        ai_session = 0;
+    }
+    ai_listen_beep = 0;
+    ai_talking = 0;
+    ai_set_state(AI_IDLE);
+    ai_kws_resume();
+}
+
+/* 从静止等待进入「听」：挂起 KWS、激活云端 agent，就绪后自动开麦。
+   with_beep=1（唤醒词触发）时开麦前先播本地“叮咚”提示音，和旧豆包页一致。 */
+static void ai_request_listen(uint8_t with_beep)
 {
     if(!ai_real || ai_state != AI_IDLE) return;
 
+    ai_listen_beep = with_beep;
     ai_set_state(AI_LISTEN);
     if(ai_state_lbl) label_set_text_if_changed(ai_state_lbl, "连接中...");
-    if(ai_start_talk_now() != 0) {
-        ai_poll_start();
+
+    /* 云端收音和本地 KWS 抢 MIC0：先停 KWS 再连接/开麦 */
+    ai_kws_suspend();
+
+    ai_voice_ensure_active();
+    ai_poll_start();
+
+    if (story_voice_get_state() == STORY_VOICE_STATE_READY) {
+        ai_start_talk_now();
     }
 }
 
@@ -7327,14 +7575,15 @@ static int ai_start_talk_now(void)
     }
 
     ai_kws_suspend();
-    printf("WATCH_UI: start talk (kws=%d suspended=%d)\n",
-           (int)app_kws_running, (int)ai_kws_suspended);
-    if (story_voice_start_talk() == 0) {
+    printf("WATCH_UI: start talk (kws=%d suspended=%d beep=%d)\n",
+           (int)app_kws_running, (int)ai_kws_suspended, (int)ai_listen_beep);
+    int ret = ai_listen_beep ? story_voice_start_talk_beep() : story_voice_start_talk();
+    if (ret == 0) {
+        ai_listen_beep = 0;
         ai_talking = 1;
         if (ai_state_lbl) label_set_text_if_changed(ai_state_lbl, "在听");
         return 0;
     }
-    ai_kws_resume();
     return -1;
 }
 
@@ -7346,8 +7595,10 @@ static void ai_voice_release(void)
         /* 必须先挂起云端 agent（关掉它的 PCM/DAC 解码器），再恢复本地 KWS。
            否则 PCM 解码器常开时 MIC ADC 采到全零，KWS 会一直听不到唤醒词。 */
         story_voice_suspend();
+        ai_session = 0;
     }
     ai_voice_stop();
+    ai_listen_beep = 0;
     ai_kws_resume();
     ai_real = 0;
 }
@@ -7373,9 +7624,9 @@ static void ai_voice_poll_cb(lv_timer_t * t)
                 printf("WATCH_UI: talk start (auto)\n");
             }
         } else if (ai_state == AI_THINK || ai_state == AI_REPLY) {
-            /* 回答播放结束（或本轮没有语音回答）：回到静止等待唤醒/触摸 */
+            /* 回答播放结束（或本轮没有语音回答）：断开云端、恢复 KWS，回到静止等待 */
             printf("WATCH_UI: answer done -> idle\n");
-            ai_set_state(AI_IDLE);
+            ai_voice_idle_suspend();
         }
         break;
     case STORY_VOICE_STATE_LISTEN:
@@ -7388,6 +7639,11 @@ static void ai_voice_poll_cb(lv_timer_t * t)
         if (ai_state != AI_THINK) ai_set_state(AI_THINK);
         break;
     case STORY_VOICE_STATE_SPEAKING:
+        /* 唤醒提示音阶段对外也算 SPEAKING，但此时还在 LISTEN 等待开麦，
+           不要切成“正在回答” */
+        if (ai_state == AI_LISTEN && ai_talking) {
+            break;
+        }
         ai_talking = 0;
         if (ai_state != AI_REPLY) ai_set_state(AI_REPLY);
         break;
@@ -7395,7 +7651,7 @@ static void ai_voice_poll_cb(lv_timer_t * t)
         ai_talking = 0;
         if (ai_state != AI_IDLE) {
             speaker_toast("语音连接失败");
-            ai_set_state(AI_IDLE);
+            ai_voice_idle_suspend();
         }
         break;
     default:
@@ -7451,18 +7707,20 @@ void watch_ui_ai_open(void)
 
     lv_scr_load(scr_ai);
 
-    /* 接真实云端语音：初始化 agent、选平台；页面默认静止等待唤醒/轻触 */
+    /* 进入对话页默认静止等待：不预连云端、不提前打开 PCM/DAC 播放器；
+       只有唤醒词/轻触真正开始说话时才连接云端（唤醒路径先播“叮咚”再开麦）。 */
     ai_real = 1;
-    story_voice_init();
-    story_voice_select(ai_plat_to_sv(ai_platform));
+    ai_talking = 0;
+    ai_session = 0;
+    ai_listen_beep = 0;
     ai_set_state(AI_IDLE);
-    ai_poll_start();
 
     if(start_on_open) {
         printf("WATCH_UI: open by wake word -> listen\n");
-        ai_request_listen();
+        ai_request_listen(1);
     } else {
         printf("WATCH_UI: open by touch -> idle\n");
+        ai_kws_resume();
     }
     speaker_statusbar_refresh();
 }
@@ -7473,8 +7731,8 @@ static void ai_tap_cb(lv_event_t * e)
 
     if (ai_real) {
         if (ai_state == AI_IDLE) {
-            /* 静止等待时轻触屏幕 -> 开始一轮收音 */
-            ai_request_listen();
+            /* 静止等待时轻触屏幕 -> 开始一轮收音（触摸路径不播提示音） */
+            ai_request_listen(0);
         } else if (ai_state == AI_LISTEN && ai_talking) {
             /* 收音中再点一下：结束采集，等云端回答 */
             story_voice_stop_talk();
@@ -7529,7 +7787,9 @@ static void ai_reconfig_cb(lv_event_t * e)
         story_voice_stop_talk();
         ai_talking = 0;
         story_voice_suspend();          /* 断开云端连接，配网期间不占资源 */
+        ai_session = 0;
     }
+    ai_listen_beep = 0;
     ai_kws_suspend();
     ai_real = 0;
     ai_state = AI_IDLE;
@@ -7630,10 +7890,12 @@ static void ai_plat_cb(lv_event_t * e)
     ai_plat_apply();
 
     if (ai_real) {
-        ai_voice_stop();
-        story_voice_select(ai_plat_to_sv(idx));
-        ai_set_state(AI_IDLE);      /* 换平台后回到静止等待，重新唤醒/轻触开始 */
-        ai_poll_start();
+        /* 换平台后回到静止等待：断开当前云端，下次唤醒/轻触再按新平台连接 */
+        if (ai_session || ai_state != AI_IDLE) {
+            ai_voice_idle_suspend();
+        } else {
+            ai_set_state(AI_IDLE);
+        }
     } else {
         ai_set_state(AI_IDLE);
     }
@@ -7789,7 +8051,7 @@ static void build_ai_screen(void)
     ai_wake_hint = lv_label_create(scr_ai);
     lv_obj_set_style_text_font(ai_wake_hint, &lv_font_music_16, 0);
     lv_obj_set_style_text_color(ai_wake_hint, C_SUB, 0);
-    lv_label_set_text(ai_wake_hint, "说“小杰小杰”或轻触说话");
+    lv_label_set_text(ai_wake_hint, "说“小李小李”或轻触说话");
     lv_obj_align(ai_wake_hint, LV_ALIGN_TOP_MID, 0, 64);
 
     /* 底部「重新配网」 */
@@ -8324,7 +8586,7 @@ static void wake_poll_cb(lv_timer_t * t)
         if(on != hint_on) {
             hint_on = on;
             lv_label_set_text(ai_wake_hint,
-                              on ? "说“小杰小杰”或轻触说话"
+                              on ? "说“小李小李”或轻触说话"
                                  : "唤醒词未就绪，轻触说话");
             lv_obj_set_style_text_color(ai_wake_hint, on ? C_SUB : C_ORANGE, 0);
         }
@@ -8339,7 +8601,8 @@ static void wake_poll_cb(lv_timer_t * t)
         if(act != scr_boot && (!app_kws_running || !aisp_is_ready())) {
             kws_ensure_open();
         }
-        if(app_kws_running && !ai_kws_suspended && act != scr_ai) {
+        if(app_kws_running && !ai_kws_suspended &&
+           (act != scr_ai || (ai_real && ai_state == AI_IDLE))) {
             aisp_resume();
         }
         return;
@@ -8353,8 +8616,8 @@ static void wake_poll_cb(lv_timer_t * t)
     if(ai_open_pending) return;
 
     if(act == scr_ai) {
-        /* 静止等待时唤醒词触发一轮收音；听/思考/回答中忽略 */
-        if(ai_real && ai_state == AI_IDLE) ai_request_listen();
+        /* 静止等待时唤醒词触发一轮收音（播提示音）；听/思考/回答中忽略 */
+        if(ai_real && ai_state == AI_IDLE) ai_request_listen(1);
         return;
     }
 

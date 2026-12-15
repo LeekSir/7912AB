@@ -1111,6 +1111,9 @@ static void vr_task(void *p)
             vr_pcm_close(vr_pcm);
             vr_pcm = NULL;
         }
+        /* 资源已释放完，允许挂起方（story_voice_suspend）立刻返回；
+           后面的 msleep 只是空闲轮询间隔，不应让等待方白等 500ms */
+        vr_quiesced = 1;
         msleep(500);
     }
 }

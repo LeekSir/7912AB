@@ -47,6 +47,7 @@ static int kws_peak_win_idx;
 #if CONFIG_STORY_KWS_LEVEL_LOG
 static u32 kws_meter_cnt;
 static u32 kws_meter_peak;
+static u32 kws_meter_start;
 #endif
 
 #ifdef CONFIG_AEC_ENC_ENABLE
@@ -333,9 +334,11 @@ static void aisp_task(void *priv)
                 kws_meter_peak = peak;
             }
             if (++kws_meter_cnt >= 1000) {
-                printf("[KWS] 10s peak=%u\n", kws_meter_peak);
+                printf("[KWS] 10s peak=%u frames_in=%ums\n",
+                       kws_meter_peak, timer_get_ms() - kws_meter_start);
                 kws_meter_cnt = 0;
                 kws_meter_peak = 0;
+                kws_meter_start = timer_get_ms();
             }
 #endif
 
@@ -360,6 +363,9 @@ static void aisp_task(void *priv)
                 printf("[KWS] wake low peak ret=%d peak=%d win_peak=%u gate=%d\n",
                        ret, peak, win_peak, CONFIG_STORY_KWS_PEAK_GATE);
                 jl_far_kws_model_reset(kws);
+            } else if (ret >= 0 && ret < 4) {
+                /* 库约定 0/1 不会出现（映射后应为 2..10）；若出现说明返回码又对不上 */
+                printf("[KWS] unexpected ret=%d peak=%d\n", ret, peak);
             }
         }
 
@@ -584,6 +590,7 @@ void aisp_resume(void)
 #if CONFIG_STORY_KWS_LEVEL_LOG
     kws_meter_cnt = 0;
     kws_meter_peak = 0;
+    kws_meter_start = timer_get_ms();
 #endif
     __this->run_flag = 1;
     os_sem_set(&__this->sem, 0);

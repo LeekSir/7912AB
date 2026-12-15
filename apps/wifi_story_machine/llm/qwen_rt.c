@@ -1129,6 +1129,7 @@ static void qw_task(void *p)
             qw_pcm_close(qw_pcm);
             qw_pcm = NULL;
         }
+        qw_quiesced = 1;
         msleep(500);
     }
 }

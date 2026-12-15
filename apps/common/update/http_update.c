@@ -4,6 +4,7 @@
 #include "fs/fs.h"
 #include "update/update_loader_download.h"
 #include "update/net_update.h"
+#include "update/http_update.h"
 
 #ifdef CONFIG_NET_ENABLE
 
@@ -16,6 +17,13 @@ static int __httpcli_cb(void *ctx, void *buf, unsigned int size, void *priv, htt
     return 0;
 }
 
+static http_update_progress_cb_t update_progress_cb;
+
+void http_update_set_progress_cb(http_update_progress_cb_t cb)
+{
+    update_progress_cb = cb;
+}
+
 int get_update_data(const char *url)
 {
     int error = 0;
@@ -26,6 +34,7 @@ int get_update_data(const char *url)
     u8 *buffer = NULL;
     int data_offset = 0;
     int total_len = 0;
+    int content_total = 0;
     const struct net_download_ops *ops = &http_ops;
     void *update_fd = NULL;
 
@@ -61,6 +70,10 @@ int get_update_data(const char *url)
     if (total_len <= 0) {
         goto __exit;
     }
+    content_total = total_len;
+    if (update_progress_cb) {
+        update_progress_cb(0, (unsigned int)content_total);
+    }
 
     while (total_len > 0) {
         if (total_len >= PER_RECV_SIZE) {
@@ -90,6 +103,9 @@ int get_update_data(const char *url)
         }
         data_offset += offset;
         offset = 0;
+        if (update_progress_cb) {
+            update_progress_cb((unsigned int)data_offset, (unsigned int)content_total);
+        }
     }
 
     error = 0;

@@ -1340,6 +1340,7 @@ static void jd_task(void *p)
             jd_pcm_close(jd_pcm);
             jd_pcm = NULL;
         }
+        jd_quiesced = 1;
         msleep(500);
     }
 }

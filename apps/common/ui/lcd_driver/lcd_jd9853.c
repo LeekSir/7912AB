@@ -25,6 +25,16 @@
 #define READ_ID 	0x04
 #define REGFLAG_DELAY 0x45
 
+/* NT1137G0020-V2 玻璃可见 296 列，但 JD9853 控制器 GRAM 横向是 320 列。
+   MADCTL 0x60 时可见区是 X=0..295；改成 0xA0（旋转 180°）后可见区翻到
+   X=24..319，0..23 不可见。所有 X 地址要加这个偏移，否则右边 24 列
+   （24/296 ≈ 1/8 屏）从没被写过，显示为竖条雪花。 */
+#if LCD_W > LCD_H || defined(CONFIG_STORY_LCD_LANDSCAPE)
+#define JD9853_X_OFFSET 24
+#else
+#define JD9853_X_OFFSET 0
+#endif
+
 void JD9853_SetRange(u16 xs, u16 xe, u16 ys, u16 ye)
 {
     /******UI每次发送数据都会调用开窗告诉屏幕要刷新那个区域***********/
@@ -159,7 +169,7 @@ static const InitCode code1[] = {
     {0x3A, 1, {0x05}},          // RGB565
 #if LCD_W > LCD_H || defined(CONFIG_STORY_LCD_LANDSCAPE)
     {0x36, 1, {0xA0}},          // MADCTL: MV|MY，横屏 296x240 且相对 0x60 旋转 180°（整机装配方向）
-    {0x2A, 4, {0x00, 0x00, 0x01, 0x27}},    // X 0..295
+    {0x2A, 4, {0x00, 0x18, 0x01, 0x3F}},    // X 24..319（0xA0 下可见区 296 列，偏移 24）
     {0x2B, 4, {0x00, 0x00, 0x00, 0xEF}},    // Y 0..239
 #else
     {0x2A, 4, {0x00, 0x00, 0x00, 0xEF}},    // 竖屏原生：X 0..239
@@ -232,6 +242,10 @@ static void JD9853_lvgl_Fill(u16 xs, u16 xe, u16 ys, u16 ye, char *img)
 
     lcd_interface_non_block_wait();
     len = (u32)(xe + 1 - xs) * (ye + 1 - ys) * 2;
+
+    /* LVGL 逻辑 X 0..295 → GRAM X 24..319（MADCTL 0xA0 可见区偏移） */
+    xs += JD9853_X_OFFSET;
+    xe += JD9853_X_OFFSET;
 
     WriteCOM(0x2A);
     WriteDAT_8(xs >> 8);
