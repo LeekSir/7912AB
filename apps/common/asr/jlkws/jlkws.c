@@ -28,6 +28,22 @@ extern void aisp_resume(void);
 #endif
 #define MIC_SR_LEN		(ONCE_SR_POINTS * 2)
 
+/* KWS 编码器 ADC 增益（0~100，SDK 内部映射到模拟 PGA 0~31）：
+ * 7912AB 板级 CONFIG_AISP_MIC_ADC_GAIN=100。之前为了和云端对话一致改成 70
+ * （云端是防削顶），但 KWS 远场需要更高信噪比：70 只对应寄存器 21/31，
+ * 实测唤醒距离明显变短。需要单独调时可在 app_config.h 覆盖此宏。 */
+#ifndef CONFIG_STORY_KWS_MIC_GAIN
+#define CONFIG_STORY_KWS_MIC_GAIN   CONFIG_AISP_MIC_ADC_GAIN
+#endif
+
+/* 临时授权（get_kws_auth_key()=="kws_test_key"）下，库内部在
+ * jl_far_kws_model_process() 累计 120000 帧（10ms/帧 ≈ 20 分钟）后
+ * 会直接返回 -1，唤醒词永久失效直到重新 init。在到限前周期性重建
+ * 模型，避免长时间开机/挂机后 KWS 静默死掉。 */
+#ifndef CONFIG_STORY_KWS_REINIT_FRAMES
+#define CONFIG_STORY_KWS_REINIT_FRAMES  100000
+#endif
+
 /* 唤醒灵敏度调参：
  * 模型命中时只取那一帧 10ms 的峰值做静音过滤，远场很容易刚好落在
  * 字间弱音节上被误杀；改成最近 1s 的窗口峰值后再比较门限。
@@ -74,6 +90,10 @@ static u32 kws_meter_start;
 
 static volatile int aisp_ready;
 static volatile int aisp_enc_open;
+/* 0=任务仍在初始化/运行，1=任务已退出（模型 init 失败或 aisp_close）。
+   aisp_open 只允许在旧任务确实退出后才重新 fork，防止模型加载偏慢时
+   kws_ensure_open 的超时重开把同一个静态实例重复初始化。 */
+static volatile int aisp_task_dead;
 volatile uint8_t kws_first_frame = 1;
 
 int aisp_is_ready(void)
@@ -123,6 +143,46 @@ enum {
     SONG_PREVIOUS_EVENT,
     SONG_NEXT_EVENT,
 };
+
+/* 分配模型堆并初始化 KWS 模型；启动和临时授权到期前的周期性重建共用 */
+static int aisp_kws_model_init(int model, void **kws_out, u8 **private_out, u8 **share_out)
+{
+    int model_size = 0, private_heap_size = 0, share_heap_size = 0;
+    u8 *private_heap = NULL, *share_heap = NULL;
+    void *kws;
+
+    jl_far_kws_model_get_heap_size(model, &model_size, &private_heap_size, &share_heap_size);
+    printf("[KWS] model=%d size=%d private=%d share=%d\n",
+           model, model_size, private_heap_size, share_heap_size);
+
+    private_heap = zalloc(private_heap_size);
+    if (!private_heap) {
+        printf("[KWS] private heap alloc fail\n");
+        return -1;
+    }
+
+    share_heap = zalloc(share_heap_size);
+    if (!share_heap) {
+        printf("[KWS] share heap alloc fail\n");
+        free(private_heap);
+        return -1;
+    }
+
+    kws = jl_far_kws_model_init(model, (char *)private_heap, private_heap_size,
+                                (char *)share_heap, share_heap_size, model_size,
+                                (float *)confidence, 0);
+    if (!kws) {
+        printf("[KWS] model init fail\n");
+        free(private_heap);
+        free(share_heap);
+        return -1;
+    }
+
+    *kws_out = kws;
+    *private_out = private_heap;
+    *share_out = share_heap;
+    return 0;
+}
 
 #if AEC_DATA_TO_SD
 void aec_mix_data_to_sd()
@@ -232,30 +292,12 @@ static void aisp_task(void *priv)
     u32 time = 0, time_cnt = 0, cnt = 0;
     int ret;
     int model = 0;
-    int model_size, private_heap_size, share_heap_size;
     void *kws = NULL;
     u8 *private_heap = NULL, *share_heap = NULL;
-    int online = 0;
+    u32 kws_frames = 0;
+    union audio_req exit_req = {0};
 
-    jl_far_kws_model_get_heap_size(model, &model_size, &private_heap_size, &share_heap_size);
-    printf("[KWS] model=%d size=%d private=%d share=%d\n",
-           model, model_size, private_heap_size, share_heap_size);
-
-    private_heap = zalloc(private_heap_size);
-    if (!private_heap) {
-        printf("[KWS] private heap alloc fail\n");
-        goto __exit;
-    }
-
-    share_heap	 = zalloc(share_heap_size);
-    if (!share_heap) {
-        printf("[KWS] share heap alloc fail\n");
-        goto __exit;
-    }
-
-    kws = jl_far_kws_model_init(model, private_heap, private_heap_size, share_heap, share_heap_size, model_size, confidence, online);
-    if (!kws) {
-        printf("[KWS] model init fail\n");
+    if (aisp_kws_model_init(model, &kws, &private_heap, &share_heap) < 0) {
         goto __exit;
     }
     aisp_ready = 1;
@@ -311,6 +353,7 @@ static void aisp_task(void *priv)
 
         time = timer_get_ms();
         ret = jl_far_kws_model_process(kws, model, (u8 *)near_data_buf, sizeof(near_data_buf));
+        kws_frames++;
 
         /* 每帧记录峰值，唤醒判定用最近 1s 的最大值：模型命中帧可能
            正好落在字间弱音节，单帧峰值做门限会把远场唤醒误杀。 */
@@ -438,6 +481,32 @@ static void aisp_task(void *priv)
             jl_far_kws_model_reset(kws);
         }
 
+        /* 临时授权帧数到限前重建模型，清掉库内 frame_sum 计数 */
+        if (kws_frames >= CONFIG_STORY_KWS_REINIT_FRAMES) {
+            printf("[KWS] model reinit after %u frames (temp license limit)\n", kws_frames);
+            kws_frames = 0;
+            if (kws) {
+                jl_far_kws_model_free(kws);
+                kws = NULL;
+            }
+            if (private_heap) {
+                free(private_heap);
+                private_heap = NULL;
+            }
+            if (share_heap) {
+                free(share_heap);
+                share_heap = NULL;
+            }
+            if (aisp_kws_model_init(model, &kws, &private_heap, &share_heap) < 0) {
+                printf("[KWS] model reinit fail\n");
+                goto __exit;
+            }
+            memset(kws_peak_win, 0, sizeof(kws_peak_win));
+            kws_peak_win_idx = 0;
+            cbuf_clear(&__this->mic_cbuf);
+            printf("[KWS] model reinit ok\n");
+        }
+
 #if (defined CONFIG_SXY_QYAI_ENABLE)
         extern int qyai_pcm_write(char *buf, int len, int sample_rate);
         qyai_pcm_write(near_data_buf, sizeof(near_data_buf), __this->sample_rate);
@@ -452,6 +521,12 @@ static void aisp_task(void *priv)
 
 __exit:
 
+    if (__this->run_flag && __this->mic_enc) {
+        exit_req.enc.cmd = AUDIO_ENC_STOP;
+        server_request(__this->mic_enc, AUDIO_REQ_ENC, &exit_req);
+        __this->run_flag = 0;
+    }
+
     if (kws) {
         jl_far_kws_model_free(kws);
     }
@@ -463,7 +538,9 @@ __exit:
     }
 
     __this->run_flag = 0;
+    aisp_enc_open = 0;
     aisp_ready = 0;
+    aisp_task_dead = 1;
 #if (defined CONFIG_SXY_QYAI_ENABLE)
     extern void qyai_pcm_uninit(void);
     qyai_pcm_uninit();
@@ -535,6 +612,9 @@ int aisp_open(u16 sample_rate)
         if (aisp_ready) {
             return 0;           /* 已经正常运行，避免重复起 KWS 任务 */
         }
+        if (!aisp_task_dead) {
+            return 0;           /* 任务还在初始化/运行，不要重复初始化 */
+        }
         /* 上次 open 后任务初始化失败退出：清掉残留句柄重来一次 */
         printf("[KWS] reopen after init fail\n");
         server_close(__this->mic_enc);
@@ -553,8 +633,20 @@ int aisp_open(u16 sample_rate)
     cbuf_init(&__this->mic_cbuf, __this->mic_buf, sizeof(__this->mic_buf));
     os_sem_create(&__this->sem, 0);
     __this->sample_rate = sample_rate;
+    aisp_ready = 0;
+    aisp_enc_open = 0;
+    aisp_task_dead = 0;
 
-    return thread_fork("aisp", 3, 2048, 0, &__this->pid, aisp_task, __this);
+    {
+        int pid = thread_fork("aisp", 3, 2048, 0, &__this->pid, aisp_task, __this);
+        if (pid < 0) {
+            printf("[KWS] task fork fail %d\n", pid);
+            server_close(__this->mic_enc);
+            __this->mic_enc = NULL;
+            return -1;
+        }
+        return pid;
+    }
 }
 
 void aisp_suspend(void)
@@ -600,10 +692,10 @@ void aisp_resume(void)
     req.enc.channel = 1;
     req.enc.channel_bit_map = BIT(CONFIG_AISP_MIC0_ADC_CHANNEL);
     req.enc.frame_size = ONCE_SR_POINTS * 2 * req.enc.channel;
-    /* KWS 与云端对话共用 MIC0，但唤醒要照顾远场：保持板级麦克风增益 100。
-       云端对话单独用 70 只为避免近场削顶，这里不能用同一个值，
-       否则唤醒距离会明显变差（小杰小杰无响应）。 */
-    req.enc.volume = CONFIG_AISP_MIC_ADC_GAIN;
+    /* KWS 独立增益：云端对话用 70 防削顶，本地唤醒远场需要更高信噪比。
+       默认回退到板级 CONFIG_AISP_MIC_ADC_GAIN（7912AB=100），可用
+       CONFIG_STORY_KWS_MIC_GAIN 单独覆盖。 */
+    req.enc.volume = CONFIG_STORY_KWS_MIC_GAIN;
     req.enc.sample_rate = __this->sample_rate;
     req.enc.format = "pcm";
 #if CONFIG_AUDIO_ENC_SAMPLE_SOURCE == AUDIO_ENC_SAMPLE_SOURCE_PLNK0
@@ -682,11 +774,12 @@ void aisp_resume(void)
 #endif
 
     /* 显式设置 MIC0 模拟增益（不依赖 ALL_ADC_CHANNEL_OPEN 开关）。
-       7912AB 已关掉 all_channel_open，但唤醒增益仍按板级配置 100 下发，
-       与之前实测可用的远场唤醒配置保持一致。 */
+       7912AB 已关掉 all_channel_open；req.enc.volume 也会经
+       sub_adc_streamon -> adc_set_gain("mic", volume) 下发，这里再显式
+       按同一 KWS 增益写 MIC0，与 12-02 实测可用的远场唤醒配置一致。 */
     {
         extern void adc_multiplex_set_gain(const char *source, u8 channel_bit_map, u8 gain);
-        adc_multiplex_set_gain("mic", BIT(CONFIG_AISP_MIC0_ADC_CHANNEL), CONFIG_AISP_MIC_ADC_GAIN);
+        adc_multiplex_set_gain("mic", BIT(CONFIG_AISP_MIC0_ADC_CHANNEL), CONFIG_STORY_KWS_MIC_GAIN);
     }
     {
         int err = server_request(__this->mic_enc, AUDIO_REQ_ENC, &req);

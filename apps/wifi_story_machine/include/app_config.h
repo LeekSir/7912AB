@@ -371,6 +371,9 @@
  * 设为 0 则恢复纯按键/触摸。 */
 #define CONFIG_STORY_WAKE_WORD_ENABLE           1
 #if CONFIG_STORY_WAKE_WORD_ENABLE
+/* board_7911B_dui_cfg.h 先定义了 CONFIG_ASR_ALGORITHM=AISP_ALGORITHM，
+   这里显式覆盖为 JLKWS，避免依赖头文件包含顺序。 */
+#undef CONFIG_ASR_ALGORITHM
 #define CONFIG_ASR_ALGORITHM                    JLKWS_ALGORITHM
 /* KWS 唤醒峰值门限（0~32767，取最近 1s 窗口峰值）：
  * 越大越不灵敏、误唤醒越少；远场唤醒差可降到 400/300。 */

@@ -866,7 +866,10 @@ static void kws_ensure_open(void)
 {
     const uint32_t now = lv_tick_get();
 
-    if(app_kws_running && aisp_is_ready()) return;
+    if(app_kws_running && aisp_is_ready()) {
+        kws_retry_cnt = 0;      /* 成功后清零，后续偶发重开仍允许重试 */
+        return;
+    }
 
     if(app_kws_running && !aisp_is_ready()) {
         /* 刚 open 还在加载模型，先给它 3s */
