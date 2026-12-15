@@ -600,8 +600,10 @@ void aisp_resume(void)
     req.enc.channel = 1;
     req.enc.channel_bit_map = BIT(CONFIG_AISP_MIC0_ADC_CHANNEL);
     req.enc.frame_size = ONCE_SR_POINTS * 2 * req.enc.channel;
-    /* 与云端对话同路 MIC 实测 70 不削顶，100 近场容易削平 */
-    req.enc.volume = 70;
+    /* KWS 与云端对话共用 MIC0，但唤醒要照顾远场：保持板级麦克风增益 100。
+       云端对话单独用 70 只为避免近场削顶，这里不能用同一个值，
+       否则唤醒距离会明显变差（小杰小杰无响应）。 */
+    req.enc.volume = CONFIG_AISP_MIC_ADC_GAIN;
     req.enc.sample_rate = __this->sample_rate;
     req.enc.format = "pcm";
 #if CONFIG_AUDIO_ENC_SAMPLE_SOURCE == AUDIO_ENC_SAMPLE_SOURCE_PLNK0
@@ -679,14 +681,13 @@ void aisp_resume(void)
     }
 #endif
 
-#ifdef CONFIG_ALL_ADC_CHANNEL_OPEN_ENABLE
-    /* 四路 ADC 全开时，各通道模拟增益需要显式设置；KWS 原来只有
-       enc.volume（ADC 增益）=100，MIC0 模拟增益一直是默认值，远场偏小。 */
+    /* 显式设置 MIC0 模拟增益（不依赖 ALL_ADC_CHANNEL_OPEN 开关）。
+       7912AB 已关掉 all_channel_open，但唤醒增益仍按板级配置 100 下发，
+       与之前实测可用的远场唤醒配置保持一致。 */
     {
         extern void adc_multiplex_set_gain(const char *source, u8 channel_bit_map, u8 gain);
         adc_multiplex_set_gain("mic", BIT(CONFIG_AISP_MIC0_ADC_CHANNEL), CONFIG_AISP_MIC_ADC_GAIN);
     }
-#endif
     {
         int err = server_request(__this->mic_enc, AUDIO_REQ_ENC, &req);
         if (err) {
@@ -695,7 +696,7 @@ void aisp_resume(void)
             __this->run_flag = 0;       /* 允许下次 aisp_resume() 重试 */
         } else {
             aisp_enc_open = 1;
-            printf("[KWS] mic open ok\n");
+            printf("[KWS] mic open ok vol=%d\n", req.enc.volume);
         }
     }
 
