@@ -22,9 +22,10 @@ extern void aisp_resume(void);
 
 #if (defined CONFIG_SXY_QYAI_ENABLE)
 #define ONCE_SR_POINTS   160
-#define AISP_BUF_SIZE	(ONCE_SR_POINTS * 2 * 2)	//跑不过来时适当加大倍数
+#define AISP_BUF_SIZE	(ONCE_SR_POINTS * 2 * 16)	//跑不过来时适当加大倍数
 #else
-#define AISP_BUF_SIZE	(ONCE_SR_POINTS * 2 * 2)	//跑不过来时适当加大倍数
+#define ONCE_SR_POINTS   160
+#define AISP_BUF_SIZE	(ONCE_SR_POINTS * 2 * 16)	//跑不过来时适当加大倍数
 #endif
 #define MIC_SR_LEN		(ONCE_SR_POINTS * 2)
 
@@ -64,6 +65,11 @@ static int kws_peak_win_idx;
 static u32 kws_meter_cnt;
 static u32 kws_meter_peak;
 static u32 kws_meter_start;
+static u32 kws_proc_ms;
+static u32 kws_drop_cnt;
+static u32 kws_cb_win_cnt;
+static u32 kws_cb_win_bytes;
+static u32 kws_cb_win_start;
 #endif
 
 #ifdef CONFIG_AEC_ENC_ENABLE
@@ -353,6 +359,9 @@ static void aisp_task(void *priv)
 
         time = timer_get_ms();
         ret = jl_far_kws_model_process(kws, model, (u8 *)near_data_buf, sizeof(near_data_buf));
+#if CONFIG_STORY_KWS_LEVEL_LOG
+        kws_proc_ms += timer_get_ms() - time;
+#endif
         kws_frames++;
 
         /* 每帧记录峰值，唤醒判定用最近 1s 的最大值：模型命中帧可能
@@ -377,10 +386,13 @@ static void aisp_task(void *priv)
                 kws_meter_peak = peak;
             }
             if (++kws_meter_cnt >= 1000) {
-                printf("[KWS] 10s peak=%u frames_in=%ums\n",
-                       kws_meter_peak, timer_get_ms() - kws_meter_start);
+                printf("[KWS] 10s peak=%u frames_in=%ums proc=%ums drop=%u\n",
+                       kws_meter_peak, timer_get_ms() - kws_meter_start,
+                       kws_proc_ms, kws_drop_cnt);
                 kws_meter_cnt = 0;
                 kws_meter_peak = 0;
+                kws_proc_ms = 0;
+                kws_drop_cnt = 0;
                 kws_meter_start = timer_get_ms();
             }
 #endif
@@ -585,8 +597,25 @@ static int aisp_vfs_fwrite(void *file, void *data, u32 len)
         printf("[KWS] mic first frame %u bytes peak %d\n", (unsigned)len, peak);
     }
 
+#if CONFIG_STORY_KWS_LEVEL_LOG
+    kws_cb_win_cnt++;
+    kws_cb_win_bytes += len;
+    if (kws_cb_win_cnt >= 200) {
+        u32 now = timer_get_ms();
+        printf("[KWS] cb %u frames %u bytes in %ums last_len=%u\n",
+               (unsigned)kws_cb_win_cnt, (unsigned)kws_cb_win_bytes,
+               (unsigned)(now - kws_cb_win_start), (unsigned)len);
+        kws_cb_win_cnt = 0;
+        kws_cb_win_bytes = 0;
+        kws_cb_win_start = now;
+    }
+#endif
+
     u32 wlen = cbuf_write(cbuf, data, len);
     if (wlen != len) {
+#if CONFIG_STORY_KWS_LEVEL_LOG
+        kws_drop_cnt++;
+#endif
         cbuf_clear(&__this->mic_cbuf);
         puts("busy!\n");
     }
@@ -663,6 +692,7 @@ void aisp_suspend(void)
     req.enc.cmd = AUDIO_ENC_STOP;
     server_request(__this->mic_enc, AUDIO_REQ_ENC, &req);
     cbuf_clear(&__this->mic_cbuf);
+    printf("[KWS] enc stop\n");
 }
 
 void aisp_resume(void)
@@ -683,6 +713,11 @@ void aisp_resume(void)
     kws_meter_cnt = 0;
     kws_meter_peak = 0;
     kws_meter_start = timer_get_ms();
+    kws_proc_ms = 0;
+    kws_drop_cnt = 0;
+    kws_cb_win_cnt = 0;
+    kws_cb_win_bytes = 0;
+    kws_cb_win_start = timer_get_ms();
 #endif
     __this->run_flag = 1;
     os_sem_set(&__this->sem, 0);
@@ -710,7 +745,12 @@ void aisp_resume(void)
     req.enc.sample_source = "mic";
 #endif
     req.enc.vfs_ops = &aisp_vfs_ops;
-    req.enc.output_buf_len = req.enc.frame_size * 5;
+    req.enc.output_buf_len = req.enc.frame_size * 16;
+    /* 必须置 1：audio_server 会把该位同时映射到 audio_format 的 dns_enable/
+       ch_detached 位；ch_detached=0 时 pcm_enc_response 会走
+       data_len = channel * len / 4 的截断分支（实测 KWS 只剩 25 帧/s、
+       音频被剪成 1/4 片段）。豆包/千问/京东三条 MIC 路径都设了 dns_enable=1。 */
+    req.enc.dns_enable = 1;
     req.enc.file = (FILE *)&__this->mic_cbuf;
 #ifdef CONFIG_AEC_ENC_ENABLE
     struct aec_s_attr aec_param = {0};
@@ -781,6 +821,10 @@ void aisp_resume(void)
         extern void adc_multiplex_set_gain(const char *source, u8 channel_bit_map, u8 gain);
         adc_multiplex_set_gain("mic", BIT(CONFIG_AISP_MIC0_ADC_CHANNEL), CONFIG_STORY_KWS_MIC_GAIN);
     }
+    printf("[KWS] enc open sr=%u frame=%u vol=%u map=0x%02x out_len=%u dns=%u\n",
+           (unsigned)req.enc.sample_rate, (unsigned)req.enc.frame_size,
+           (unsigned)req.enc.volume, (unsigned)req.enc.channel_bit_map,
+           (unsigned)req.enc.output_buf_len, (unsigned)req.enc.dns_enable);
     {
         int err = server_request(__this->mic_enc, AUDIO_REQ_ENC, &req);
         if (err) {
