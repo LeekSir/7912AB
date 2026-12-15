@@ -3165,7 +3165,11 @@ static void ota_set_fail_msg(int code, uint8_t stage)
 {
     ota_fail_stage = stage;
     switch(code) {
-    case -1: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "正在升级中"); break;
+    case -1:
+        /* 检查阶段 -1=已有升级任务在跑；下载阶段 -1=get_update_data 网络/断流失败 */
+        lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg),
+                    stage == 0 ? "正在升级中" : "下载失败，请检查网络");
+        break;
     case -2: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "请先连接网络"); break;
     case -3: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "升级地址错误"); break;
     case -4: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "启动升级失败"); break;
