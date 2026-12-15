@@ -60,6 +60,7 @@ static volatile int qw_session_ok;
 static volatile int qw_resp_started;    /* 本轮已收到 response.created / audio.delta */
 static volatile int qw_committed;       /* input_audio_buffer.committed 已收到 */
 static volatile int qw_beeping;         /* 正在播唤醒提示音 */
+static u32 qw_idle_pcm_ms;              /* 空闲关解码器前的尾音等待起点 */
 static int qw_rx_audio_pkts;
 static int qw_tx_frames;
 static int qw_tx_bytes;
@@ -941,10 +942,15 @@ static void qw_run_loop(void)
             if (qw_state == QWEN_RT_STATE_READY) {
                 /* 唤醒路径先播提示音；播放器必须先于开麦关掉，
                    所以等提示音播完（qw_play_beep 内部等待）再进收音流程 */
-                if (with_beep && qw_pcm) {
-                    qw_beeping = 1;
-                    qw_play_beep();
-                    qw_beeping = 0;
+                if (with_beep) {
+                    if (!qw_pcm) {
+                        qw_pcm = qw_pcm_open();
+                    }
+                    if (qw_pcm) {
+                        qw_beeping = 1;
+                        qw_play_beep();
+                        qw_beeping = 0;
+                    }
                 }
                 /* 原厂录音流程会先停掉播放（app_music_ai_listen_start 先 dec_stop），
                    这里如果 DAC 解码器还在跑，MIC ADC 会采到全零。收音期间先关解码器，
@@ -1046,6 +1052,26 @@ static void qw_run_loop(void)
             }
         }
 
+        /* 云端空闲（READY、无收音/播放）时关闭 PCM 解码器，把 MIC0 让给本地 KWS。
+           等播放缓存排空并留 150ms 尾音再关，避免截断最后一个音节。 */
+        if (qw_state == QWEN_RT_STATE_READY && qw_pcm && qw_talk_req == 0 && !qw_beeping) {
+            if (cbuf_get_data_size(&qw_pcm->cbuf) == 0) {
+                if (!qw_idle_pcm_ms) {
+                    qw_idle_pcm_ms = timer_get_ms();
+                } else if (timer_get_ms() - qw_idle_pcm_ms >= 150) {
+                    qw_pcm_t *old = qw_pcm;
+                    qw_pcm = NULL;
+                    qw_pcm_close(old);
+                    qw_idle_pcm_ms = 0;
+                    printf("%s pcm out closed idle\n", QW_TAG);
+                }
+            } else {
+                qw_idle_pcm_ms = 0;
+            }
+        } else {
+            qw_idle_pcm_ms = 0;
+        }
+
         os_time_dly(1);     /* 10ms */
     }
 }
@@ -1094,14 +1120,10 @@ static void qw_task(void *p)
                     qw_ws_close();
                     continue;
                 }
-                qw_pcm = qw_pcm_open();
-                if (qw_pcm) {
-                    qw_state = QWEN_RT_STATE_READY;
-                    printf("%s ready\n", QW_TAG);
-                } else {
-                    qw_ws_close();
-                    qw_state = QWEN_RT_STATE_ERROR;
-                }
+                /* 不在这里常开 PCM 解码器：DAC 解码器常开会令本板 MIC ADC 采到全零，
+                   静止等待时 KWS 需要用 MIC0 听唤醒词；提示音/回答播放时按需打开。 */
+                qw_state = QWEN_RT_STATE_READY;
+                printf("%s ready\n", QW_TAG);
             } else {
                 qw_ws_close();
                 qw_state = QWEN_RT_STATE_ERROR;
@@ -1205,8 +1227,9 @@ int qwen_rt_get_state(void)
        对外保持 SPEAKING 直到播完，避免 UI 提前回到 READY，
        也避免最后一次重绘和音频播放抢总线导致状态停在"思考中" */
     if (qw_beeping ||
-        (qw_state == QWEN_RT_STATE_READY && qw_pcm &&
-         cbuf_get_data_size(&qw_pcm->cbuf) > 0)) {
+        (qw_state == QWEN_RT_STATE_READY && qw_pcm)) {
+        /* READY 但播放器/尾音还没关完也按 SPEAKING 对外：UI 要等解码器
+           真正关闭（空闲子循环关闭后 qw_pcm=NULL）再回 IDLE 恢复 KWS。 */
         return QWEN_RT_STATE_SPEAKING;
     }
     return qw_state;

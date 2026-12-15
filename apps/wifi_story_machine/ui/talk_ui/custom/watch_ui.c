@@ -7509,7 +7509,7 @@ static void ai_set_state(uint8_t st)
                                     (st == AI_IDLE) ? C_SUB : lv_color_hex(ai_color), 0);
     }
 
-    /* KWS 与云端/PCM 的启停由 ai_request_listen / ai_voice_idle_suspend /
+    /* KWS 与云端/PCM 的启停由 ai_request_listen / ai_voice_back_to_idle /
        ai_close 显式控制，避免在 PCM/DAC 解码器还开着时恢复 KWS
        （本板在这种状态下 MIC ADC 会采到数字静音）。 */
 
@@ -7592,8 +7592,8 @@ static void ai_kws_resume(void)
     }
 }
 
-/* 云端 agent 按需激活：进入对话页静止等待时只跑本地 KWS，
-   不连 WebSocket、不提前打开 PCM/DAC 播放器；触发说话后再激活。 */
+/* 进入 AI 页即激活云端 agent / 建立 WebSocket；静止等待时不打开 PCM/DAC
+   播放器（由 agent 侧保证空闲关闭解码器，避免影响 KWS 采 MIC0）。 */
 static void ai_voice_ensure_active(void)
 {
     int plat = ai_plat_to_sv(ai_platform);
@@ -7605,18 +7605,17 @@ static void ai_voice_ensure_active(void)
     ai_session = 1;
 }
 
-/* 一轮对话结束 / 换平台 / 回到静止等待：
-   先断开云端（关掉 PCM/DAC 解码器），再恢复本地 KWS。
-   顺序不能反：本板 PCM 解码器开着时 MIC ADC 会采到全零。 */
-static void ai_voice_idle_suspend(void)
+/* 一轮对话结束 / 回到静止等待：
+   进入 AI 页面后云端保持连接，这里只停收音、恢复本地 KWS，不 suspend 云端。
+   （退出页面才在 ai_voice_release() 里 story_voice_suspend() 断开。）
+   agent 侧已保证空闲时关闭 PCM/DAC 解码器，否则本板 MIC ADC 会采到全零。 */
+static void ai_voice_back_to_idle(void)
 {
-    ai_voice_stop();
-    if (ai_session) {
-        story_voice_suspend();
-        ai_session = 0;
+    if (ai_talking) {
+        story_voice_stop_talk();
+        ai_talking = 0;
     }
     ai_listen_beep = 0;
-    ai_talking = 0;
     ai_set_state(AI_IDLE);
     ai_kws_resume();
 }
@@ -7700,9 +7699,9 @@ static void ai_voice_poll_cb(lv_timer_t * t)
                 printf("WATCH_UI: talk start (auto)\n");
             }
         } else if (ai_state == AI_THINK || ai_state == AI_REPLY) {
-            /* 回答播放结束（或本轮没有语音回答）：断开云端、恢复 KWS，回到静止等待 */
+            /* 回答播放结束（或本轮没有语音回答）：回到静止等待，云端连接保留 */
             printf("WATCH_UI: answer done -> idle\n");
-            ai_voice_idle_suspend();
+            ai_voice_back_to_idle();
         }
         break;
     case STORY_VOICE_STATE_LISTEN:
@@ -7727,7 +7726,7 @@ static void ai_voice_poll_cb(lv_timer_t * t)
         ai_talking = 0;
         if (ai_state != AI_IDLE) {
             speaker_toast("语音连接失败");
-            ai_voice_idle_suspend();
+            ai_voice_back_to_idle();
         }
         break;
     default:
@@ -7783,13 +7782,15 @@ void watch_ui_ai_open(void)
 
     lv_scr_load(scr_ai);
 
-    /* 进入对话页默认静止等待：不预连云端、不提前打开 PCM/DAC 播放器；
-       只有唤醒词/轻触真正开始说话时才连接云端（唤醒路径先播“叮咚”再开麦）。 */
+    /* 进入对话页立即建立云端连接（静止等待只跑 KWS，不打开 PCM/DAC 播放器）；
+       唤醒词/轻触再开始收音，退出页面时由 ai_voice_release() 断开云端。 */
     ai_real = 1;
     ai_talking = 0;
     ai_session = 0;
     ai_listen_beep = 0;
     ai_set_state(AI_IDLE);
+    ai_voice_ensure_active();
+    ai_poll_start();
 
     if(start_on_open) {
         printf("WATCH_UI: open by wake word -> listen\n");
@@ -7966,12 +7967,16 @@ static void ai_plat_cb(lv_event_t * e)
     ai_plat_apply();
 
     if (ai_real) {
-        /* 换平台后回到静止等待：断开当前云端，下次唤醒/轻触再按新平台连接 */
-        if (ai_session || ai_state != AI_IDLE) {
-            ai_voice_idle_suspend();
-        } else {
-            ai_set_state(AI_IDLE);
+        /* 换平台后保持连接：停掉当前一轮，切到新平台并立即建立云端连接 */
+        if (ai_talking) {
+            story_voice_stop_talk();
+            ai_talking = 0;
         }
+        ai_listen_beep = 0;
+        ai_set_state(AI_IDLE);
+        ai_voice_ensure_active();
+        ai_poll_start();
+        ai_kws_resume();
     } else {
         ai_set_state(AI_IDLE);
     }
@@ -8127,7 +8132,7 @@ static void build_ai_screen(void)
     ai_wake_hint = lv_label_create(scr_ai);
     lv_obj_set_style_text_font(ai_wake_hint, &lv_font_music_16, 0);
     lv_obj_set_style_text_color(ai_wake_hint, C_SUB, 0);
-    lv_label_set_text(ai_wake_hint, "说“小高小高”或轻触说话");
+    lv_label_set_text(ai_wake_hint, "说“小杰小杰”或轻触说话");
     lv_obj_align(ai_wake_hint, LV_ALIGN_TOP_MID, 0, 64);
 
     /* 底部「重新配网」 */
@@ -8662,7 +8667,7 @@ static void wake_poll_cb(lv_timer_t * t)
         if(on != hint_on) {
             hint_on = on;
             lv_label_set_text(ai_wake_hint,
-                              on ? "说“小高小高”或轻触说话"
+                              on ? "说“小杰小杰”或轻触说话"
                                  : "唤醒词未就绪，轻触说话");
             lv_obj_set_style_text_color(ai_wake_hint, on ? C_SUB : C_ORANGE, 0);
         }
