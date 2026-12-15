@@ -53,6 +53,7 @@ struct net_ota_ctx {
     char server_ver[16];
 
     char url[512];
+    char http_header[768];
     httpcli_ctx ctx;
     const struct net_download_ops *ops;
     u32 pos;            /* 已交给 loader 的 HTTP 流位置 */
@@ -101,7 +102,9 @@ static int net_ota_http_open_at(struct net_ota_ctx *o, u32 offset)
     o->ctx.cb = net_ota_http_cb;
     o->ctx.priv = o;
     o->ctx.connection = "close";
-    o->ctx.user_http_header = CONFIG_OTA_HTTP_AUTH[0] ? CONFIG_OTA_HTTP_AUTH : NULL;
+    /* user_http_header 是完整请求头，不能只传 Authorization 一行 */
+    o->ctx.user_http_header = ota_http_build_get_header(o->url, o->http_header,
+                                                       sizeof(o->http_header));
     o->ctx.timeout_millsec = NET_OTA_TIMEOUT_MS;
     /* 不用 HTTP Range：SDK http_ops 对 206 分片流的处理有问题，
        loader 二次 seek 后会立刻报错。这里每次 seek 重新整文件 GET，
@@ -542,6 +545,7 @@ static int net_ota_manifest_get(const char *url, char *ver, int ver_size,
     httpcli_ctx ctx = {0};
     http_body_obj body = {0};
     char buf[1024];
+    char http_header[768];
     const char *p;
     const char *e;
     int ret;
@@ -558,7 +562,7 @@ static int net_ota_manifest_get(const char *url, char *ver, int ver_size,
     ctx.timeout_millsec = 8000;
     ctx.priv = &body;
     ctx.connection = "close";
-    ctx.user_http_header = CONFIG_OTA_HTTP_AUTH[0] ? CONFIG_OTA_HTTP_AUTH : NULL;
+    ctx.user_http_header = ota_http_build_get_header(url, http_header, sizeof(http_header));
 
     ret = httpcli_get(&ctx);
     httpcli_close(&ctx);

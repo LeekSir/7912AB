@@ -10,6 +10,10 @@
 
 #include "http/http_cli.h"
 
+#ifndef CONFIG_OTA_HTTP_AUTH
+#define CONFIG_OTA_HTTP_AUTH ""
+#endif
+
 #define PER_RECV_SIZE   (8 * 1024)
 
 static int __httpcli_cb(void *ctx, void *buf, unsigned int size, void *priv, httpin_status status)
@@ -22,6 +26,44 @@ static http_update_progress_cb_t update_progress_cb;
 void http_update_set_progress_cb(http_update_progress_cb_t cb)
 {
     update_progress_cb = cb;
+}
+
+const char *ota_http_build_get_header(const char *url, char *buf, int buf_size)
+{
+    const char *p;
+    const char *host;
+    const char *path;
+    int host_len;
+    int n;
+
+    if (!url || !buf || buf_size <= 0) {
+        return NULL;
+    }
+    if (!CONFIG_OTA_HTTP_AUTH[0]) {
+        return NULL;
+    }
+
+    p = strstr(url, "://");
+    host = p ? p + 3 : url;
+    path = strchr(host, '/');
+    if (path) {
+        host_len = (int)(path - host);
+    } else {
+        path = "/";
+        host_len = (int)strlen(host);
+    }
+
+    n = snprintf(buf, buf_size,
+                 "GET %s HTTP/1.1\r\n"
+                 "Host: %.*s\r\n"
+                 "%s\r\n"
+                 "Connection: close\r\n"
+                 "\r\n",
+                 path, host_len, host, CONFIG_OTA_HTTP_AUTH);
+    if (n <= 0 || n >= buf_size) {
+        return NULL;
+    }
+    return buf;
 }
 
 int get_update_data(const char *url)
@@ -37,6 +79,7 @@ int get_update_data(const char *url)
     int content_total = 0;
     const struct net_download_ops *ops = &http_ops;
     void *update_fd = NULL;
+    char http_header[768];
 
     httpcli_ctx *ctx = (httpcli_ctx *)calloc(1, sizeof(httpcli_ctx));
     if (NULL == ctx) {
@@ -45,7 +88,8 @@ int get_update_data(const char *url)
 
     ctx->url = url;
     ctx->connection = "close";
-    ctx->user_http_header = CONFIG_OTA_HTTP_AUTH[0] ? CONFIG_OTA_HTTP_AUTH : NULL;
+    /* user_http_header 必须是完整请求头（含请求行/Host/空行），不能只传 Authorization 行 */
+    ctx->user_http_header = ota_http_build_get_header(url, http_header, sizeof(http_header));
     ctx->timeout_millsec = 10000;
     ctx->cb = __httpcli_cb;
 
