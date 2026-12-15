@@ -158,7 +158,7 @@ static const InitCode code1[] = {
     {0x35, 1, {0x00}},
     {0x3A, 1, {0x05}},          // RGB565
 #if LCD_W > LCD_H || defined(CONFIG_STORY_LCD_LANDSCAPE)
-    {0x36, 1, {0x60}},          // MADCTL: MV|MX，横屏 296x240（可见列 0..295）
+    {0x36, 1, {0xA0}},          // MADCTL: MV|MY，横屏 296x240 且相对 0x60 旋转 180°（整机装配方向）
     {0x2A, 4, {0x00, 0x00, 0x01, 0x27}},    // X 0..295
     {0x2B, 4, {0x00, 0x00, 0x00, 0xEF}},    // Y 0..239
 #else

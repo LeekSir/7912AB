@@ -24,13 +24,13 @@ static void lvgl_touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
     int rx = 0, ry = 0, down = 0;
 
-    /* 面板已用 MADCTL 横屏，LVGL 不再做软件旋转；
-       触摸仍是原生竖屏坐标，映射到 296x240 逻辑坐标。
-       实测当前面板方向与旧 sw_rotate ROT_90 相差 180°，两轴都取反：
-       logical x = ry, logical y = 239 - rx */
+    /* 面板已用 MADCTL 0xA0 横屏，LVGL 不再做软件旋转；
+       触摸仍是原生竖屏坐标（rx: 0..239, ry: 0..295），映射到 296x240 逻辑坐标。
+       整机装配方向相对 MADCTL 0x60 旋转了 180°，两轴都取反：
+       logical x = 295 - ry, logical y = rx */
     spt5113c_get_touch(&rx, &ry, &down);
-    data->point.x = ry;
-    data->point.y = 239 - rx;
+    data->point.x = 295 - ry;
+    data->point.y = rx;
     data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 

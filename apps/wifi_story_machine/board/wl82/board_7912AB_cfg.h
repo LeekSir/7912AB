@@ -69,7 +69,7 @@
 #define LCD_H                   240
 #endif
 
-/* LVGL 横屏：面板 MADCTL 0x60 直接输出 296x240，LVGL 不再做软件旋转。
+/* LVGL 横屏：面板 MADCTL 0xA0（MV|MY，相对 0x60 旋转 180°）直接输出 296x240，LVGL 不再做软件旋转。
    LCD_W/LCD_H 保持面板原生 240x296（触摸标定/驱动仍用原生坐标）。 */
 #define CONFIG_STORY_LCD_LANDSCAPE               1
 
