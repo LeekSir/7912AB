@@ -733,7 +733,7 @@ int net_ota_check_latest(void)
     o->check_err = 0;
     o->check_state = NET_OTA_CHECK_BUSY;
     o->check_busy = 1;
-    if (thread_fork("net_ota_chk", 10, 8 * 1024, 0, NULL,
+    if (thread_fork("net_ota_chk", 10, 16 * 1024, 0, NULL,
                     net_ota_check_task, NULL) != OS_NO_ERR) {
         o->check_busy = 0;
         o->check_state = NET_OTA_CHECK_FAIL;

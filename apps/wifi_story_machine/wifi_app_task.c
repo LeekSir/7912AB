@@ -408,6 +408,20 @@ int wifi_bringup_is_on_done(void)
     return wifi_bringup_on_done;
 }
 
+/* 扫描完成标志：UI 等 WIFI_EVENT_STA_SCAN_COMPLETED 后再取结果，
+   避免固定 3s 等待在扫描中途取到残缺列表（只显示 5 个左右） */
+static volatile u8 wifi_sta_scan_done_flag;
+
+void wifi_sta_scan_done_reset(void)
+{
+    wifi_sta_scan_done_flag = 0;
+}
+
+int wifi_sta_scan_done(void)
+{
+    return wifi_sta_scan_done_flag;
+}
+
 static int wifi_event_callback(void *network_ctx, enum WIFI_EVENT event)
 {
     int ret = 0;
@@ -565,6 +579,7 @@ static int wifi_event_callback(void *network_ctx, enum WIFI_EVENT event)
 
     case WIFI_EVENT_STA_SCAN_COMPLETED:
         puts("|network_user_callback->WIFI_STA_SCAN_COMPLETED\n");
+        wifi_sta_scan_done_flag = 1;
 #ifdef CONFIG_AIRKISS_NET_CFG
         airkiss_ssid_check();
 #endif

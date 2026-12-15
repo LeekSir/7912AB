@@ -822,7 +822,7 @@ static void wf_draw_doubao(void)
 #if CONFIG_STORY_WAKE_WORD_ENABLE
         if (st == STORY_VOICE_STATE_READY && wf_kws_ok) {
             wf_text_center(WF_SAFE_X, WF_W - WF_SAFE_X, 150,
-                           "说小李小李或按住说话", sc);
+                           "说小高小高或按住说话", sc);
         } else
 #endif
         {

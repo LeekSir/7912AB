@@ -96,7 +96,9 @@ const u8 WIFI_COLD_START_FAST_CONNECTION = 1; //启用WIFI冷启动快连, 0为�
 #if defined CONFIG_NO_SDRAM_ENABLE
 const u8 MAX_LEN_OF_BSS_TABLE = 2; //BSS table 个数设置用于存放扫描结果，最少为1个，不能为0，个数越多占用内存越大
 #else
-const u8 MAX_LEN_OF_BSS_TABLE = 4; //BSS table 个数设置用于存放扫描结果，最少为1个，不能为0，个数越多占用内存越大
+/* 扫描结果 BSS 表容量：默认 4 只能留下几个 AP，配网页要求最多显示 20 个，
+   调到 20（有 8MB SDRAM，多出的表项内存开销很小） */
+const u8 MAX_LEN_OF_BSS_TABLE = 20; //BSS table 个数设置用于存放扫描结果，最少为1个，不能为0，个数越多占用内存越大
 #endif
 
 const u8 CONFIG_WIFI_USE_TLSF_MEM = 0; //配置wifi使用独立的内存管理，与系统内存管理分割开

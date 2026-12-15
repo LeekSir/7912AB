@@ -159,6 +159,19 @@ int wifi_scan_req(void)
     return 0;
 }
 
+static int sim_scan_done_flag;
+
+void wifi_sta_scan_done_reset(void)
+{
+    sim_scan_done_flag = 0;
+}
+
+int wifi_sta_scan_done(void)
+{
+    if (sim_scan_active && lv_tick_get() >= sim_scan_ready_tick) sim_scan_done_flag = 1;
+    return sim_scan_done_flag;
+}
+
 struct wifi_scan_ssid_info *wifi_get_scan_result(u32 *cnt)
 {
     static const struct { const char *ssid; signed char rssi; } aps[] = {

@@ -47,6 +47,8 @@
 extern void wifi_sta_connect(char *ssid, char *pwd, char save);
 extern void wifi_and_network_on(void);
 extern void wifi_and_network_off(void);
+extern void wifi_sta_scan_done_reset(void);
+extern int  wifi_sta_scan_done(void);
 
 /* 真实电池 / 充电状态（app_power_manage.c） */
 extern int sys_power_get_battery_persent(void);
@@ -520,6 +522,7 @@ static char       ota_fail_msg[48];
 static uint8_t    ota_checked;                       /* 已检查到可升级版本 */
 static uint8_t    ota_fail_stage;                    /* 0=检查失败 1=下载失败 */
 static int        ota_pct_shown;
+static uint8_t    ota_check_retry;                   /* 检查失败自动重试一次 */
 static uint8_t    ota_bt_paused;                     /* 1=升级前暂停了蓝牙音乐 */
 
 /**********************
@@ -553,6 +556,7 @@ static void wifi_status_poll_cb(lv_timer_t * t);
 static void ai_kws_suspend(void);
 static void ai_kws_resume(void);
 static void ota_state_apply(void);
+static void ota_begin_check(void);
 static void ota_open(void);
 static void wifi_open_pass(const char * ssid);
 static void build_music_screen(void);
@@ -3288,6 +3292,8 @@ static void ota_state_apply(void)
         lv_obj_set_style_bg_grad_color(ota_icon, lv_color_hex(c2), 0);
     }
     if(ota_icon_sym) lv_label_set_text(ota_icon_sym, sym);
+    /* 状态切换后整屏重绘一次，避免旧状态文字残留与新文字叠在一起 */
+    if(scr_ota) lv_obj_invalidate(scr_ota);
 }
 
 static void ota_poll_cb(lv_timer_t * t)
@@ -3306,15 +3312,24 @@ static void ota_poll_cb(lv_timer_t * t)
             ota_server_ver[sizeof(ota_server_ver) - 1] = 0;
         }
         if(st == NET_OTA_CHECK_AVAILABLE) {
+            ota_check_retry = 0;
             ota_checked = 1;
             ota_step = OTA_STEP_AVAILABLE;
             ota_state_apply();
         } else if(st == NET_OTA_CHECK_SAME || st == NET_OTA_CHECK_OLDER) {
+            ota_check_retry = 0;
             ota_checked = 0;
             ota_step = OTA_STEP_LATEST;
             ota_state_apply();
         } else if(st == NET_OTA_CHECK_FAIL) {
             ota_checked = 0;
+            if(!ota_check_retry) {
+                /* 偶发网络/HTTPS 失败：自动再试一次，避免误报“检查更新失败” */
+                ota_check_retry = 1;
+                net_ota_check_reset();
+                ota_begin_check();
+                return;
+            }
             ota_set_fail_msg(err, 0);
             ota_step = OTA_STEP_FAIL;
             ota_state_apply();
@@ -3443,6 +3458,7 @@ static void ota_open(void)
         ota_fail_msg[0] = 0;
         ota_fail_stage = 0;
         ota_checked = 0;
+        ota_check_retry = 0;
         ota_pct_shown = -1;
         ota_state_apply();
     }
@@ -3473,6 +3489,7 @@ static void ota_btn_cb(lv_event_t * e)
                 speaker_toast("请先连接网络");
                 return;
             }
+            ota_check_retry = 0;
             ota_begin_check();
         }
         break;
@@ -3523,7 +3540,7 @@ static void build_ota_screen(void)
     lv_obj_t * ic = lv_obj_create(scr_ota);
     lv_obj_remove_style_all(ic);
     lv_obj_set_size(ic, 54, 54);
-    lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 36);
+    lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 32);
     lv_obj_set_style_radius(ic, 16, 0);
     lv_obj_set_style_bg_color(ic, lv_color_hex(0x0A84FF), 0);
     lv_obj_set_style_bg_grad_color(ic, lv_color_hex(0x0050E6), 0);
@@ -3550,11 +3567,11 @@ static void build_ota_screen(void)
     lv_obj_set_style_text_font(ota_ver_lbl, &lv_font_watch_20, 0);
     lv_obj_set_style_text_color(ota_ver_lbl, C_SUB, 0);
     lv_label_set_text(ota_ver_lbl, "最新版本 --");
-    lv_obj_align(ota_ver_lbl, LV_ALIGN_TOP_MID, 0, 110);
+    lv_obj_align(ota_ver_lbl, LV_ALIGN_TOP_MID, 0, 114);
 
     ota_prog = lv_bar_create(scr_ota);
     lv_obj_set_size(ota_prog, 210, 6);
-    lv_obj_align(ota_prog, LV_ALIGN_TOP_MID, 0, 138);
+    lv_obj_align(ota_prog, LV_ALIGN_TOP_MID, 0, 144);
     lv_bar_set_range(ota_prog, 0, 100);
     lv_obj_set_style_bg_color(ota_prog, C_HL, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(ota_prog, LV_OPA_COVER, LV_PART_MAIN);
@@ -3567,7 +3584,7 @@ static void build_ota_screen(void)
     lv_obj_set_style_text_font(ota_state_lbl, &lv_font_watch_14, 0);
     lv_obj_set_style_text_color(ota_state_lbl, C_SUB, 0);
     lv_label_set_text(ota_state_lbl, "点击检查更新");
-    lv_obj_align(ota_state_lbl, LV_ALIGN_TOP_MID, 0, 150);
+    lv_obj_align(ota_state_lbl, LV_ALIGN_TOP_MID, 0, 158);
 
     lv_obj_t * btn = lv_obj_create(scr_ota);
     lv_obj_remove_style_all(btn);
@@ -4788,6 +4805,7 @@ static void wifi_scan_poll_cb(lv_timer_t * t)
            按 SDK 说明只需等待结果，不能反复清结果、反复重发扫描请求。
            之前这里每 500ms 重试 + 清结果，会把已完成的扫描结果清掉，
            表现为 WiFi 列表永远扫不到东西。 */
+        wifi_sta_scan_done_reset();
         int ret = wifi_scan_req();
         printf("WATCH_UI: scan req ret=%d\n", ret);
         wifi_scan_req_sent = 1;
@@ -4795,8 +4813,11 @@ static void wifi_scan_poll_cb(lv_timer_t * t)
         return;
     }
 
-    if (++wifi_scan_ticks < 6) {
-        return;     /* 先等 3s 让扫描完成 */
+    wifi_scan_ticks++;
+    /* 等 WIFI_EVENT_STA_SCAN_COMPLETED 扫描完成事件再取结果：
+       固定 3s 时扫描可能只完成了一部分（列出 5 个左右），最多等 12s 兜底 */
+    if (!wifi_sta_scan_done() && wifi_scan_ticks < 24) {
+        return;
     }
     if (wifi_scan_collect()) {
         wifi_scan_stop();
@@ -8100,7 +8121,7 @@ static void build_ai_screen(void)
     ai_wake_hint = lv_label_create(scr_ai);
     lv_obj_set_style_text_font(ai_wake_hint, &lv_font_music_16, 0);
     lv_obj_set_style_text_color(ai_wake_hint, C_SUB, 0);
-    lv_label_set_text(ai_wake_hint, "说“小李小李”或轻触说话");
+    lv_label_set_text(ai_wake_hint, "说“小高小高”或轻触说话");
     lv_obj_align(ai_wake_hint, LV_ALIGN_TOP_MID, 0, 64);
 
     /* 底部「重新配网」 */
@@ -8635,7 +8656,7 @@ static void wake_poll_cb(lv_timer_t * t)
         if(on != hint_on) {
             hint_on = on;
             lv_label_set_text(ai_wake_hint,
-                              on ? "说“小李小李”或轻触说话"
+                              on ? "说“小高小高”或轻触说话"
                                  : "唤醒词未就绪，轻触说话");
             lv_obj_set_style_text_color(ai_wake_hint, on ? C_SUB : C_ORANGE, 0);
         }
