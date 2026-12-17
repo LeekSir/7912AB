@@ -69,9 +69,16 @@
 #define LCD_H                   240
 #endif
 
-/* LVGL 横屏：面板 MADCTL 0xA0（MV|MY，相对 0x60 旋转 180°）直接输出 296x240，LVGL 不再做软件旋转。
+/* LVGL 横屏：LVGL 逻辑分辨率 296x240，但面板保持原生竖屏 MADCTL 0x00 扫描；
+   lv_port_disp.c 在 flush 时把横屏脏行带转置成原生 240x296 再按行推送，
+   写入顺序与面板栅极扫描一致，TE 同步才能消除撕裂（MADCTL MV 硬件横屏会交叉扫描）。
    LCD_W/LCD_H 保持面板原生 240x296（触摸标定/驱动仍用原生坐标）。 */
 #define CONFIG_STORY_LCD_LANDSCAPE               1
+
+/* 充电检测：SoC pin19 = PB3 = CHR_PG（充电管理芯片状态脚）。
+   先按常见开漏输出、低电平=充电中尝试；若插拔表现相反，
+   把 TCFG_STORY_CHG_ACTIVE_LEVEL 改成 1 即可（板级会开内部上拉）。 */
+#define TCFG_STORY_CHG_ACTIVE_LEVEL              0
 
 /* SPT5113C 触摸坐标映射：默认按原厂屏幕坐标。
    实测 raw 为 12bit 时把 RAW_MAX 改成 4096；方向不对时改 SWAP/INVERT。 */

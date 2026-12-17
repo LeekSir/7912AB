@@ -639,7 +639,36 @@ void user_show_frame(int x, int y, int w, int h, u8 *img)//该接口主要用于
 
 void lcd_lvgl_full(u16 xs, u16 xe, u16 ys, u16 ye, u8 *img)
 {
-    lcd_dev->LCD_Lvgl_Full(xs, xe, ys, ye, img);
+    if (lcd_dev && lcd_dev->LCD_Lvgl_Full) {
+        lcd_dev->LCD_Lvgl_Full(xs, xe, ys, ye, img);
+    }
+}
+
+u8 lcd_lvgl_async_supported(void)
+{
+    return (lcd_dev && lcd_dev->LCD_Lvgl_SetWindow &&
+            lcd_dev->LCD_Lvgl_WriteAsync && lcd_dev->LCD_Lvgl_WaitDone) ? 1 : 0;
+}
+
+void lcd_lvgl_set_window(u16 xs, u16 xe, u16 ys, u16 ye)
+{
+    if (lcd_dev && lcd_dev->LCD_Lvgl_SetWindow) {
+        lcd_dev->LCD_Lvgl_SetWindow(xs, xe, ys, ye);
+    }
+}
+
+void lcd_lvgl_write_async(u8 *img, u32 len)
+{
+    if (lcd_dev && lcd_dev->LCD_Lvgl_WriteAsync) {
+        lcd_dev->LCD_Lvgl_WriteAsync(img, len);
+    }
+}
+
+void lcd_lvgl_wait_done(void)
+{
+    if (lcd_dev && lcd_dev->LCD_Lvgl_WaitDone) {
+        lcd_dev->LCD_Lvgl_WaitDone();
+    }
 }
 
 REGISTER_LCD_INTERFACE(lcd) = {

@@ -360,8 +360,18 @@ int udisk_storage_device_format(int id)
 
 static u8 incharge;
 
+/* 板级可覆盖：直接读充电状态脚（CHR_PG）；返回 -1 表示未实现，退回 OTG 事件 */
+__attribute__((weak)) int board_charge_detected(void)
+{
+    return -1;
+}
+
 int sys_power_is_charging(void)
 {
+    int det = board_charge_detected();
+    if (det >= 0) {
+        return det;
+    }
     return incharge;
 }
 

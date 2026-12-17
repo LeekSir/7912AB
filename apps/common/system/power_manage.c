@@ -64,25 +64,44 @@ u16 get_vbat_value(void)
 
 u8 get_vbat_percent(void)
 {
+    static u16 vbat_filt = 0;
+    static u8 last_percent = 50;    /* 首次读数异常时别直接报 0% 触发低电提醒 */
     u16 tmp_bat_val;
-    u16 bat_val = get_vbat_level();
+    u16 level = get_vbat_level();
+
+    /* 过滤异常读数（未校准/扫描未完成时可能是 0 或 0xffff）并做滑动平均，
+       避免每秒读一次 UI 电量时因负载/充电波动来回跳变。 */
+    if (level < 250 || level > 500) {
+        if (vbat_filt == 0) {
+            return last_percent;
+        }
+        level = vbat_filt;
+    } else if (vbat_filt == 0) {
+        vbat_filt = level;
+    } else {
+        vbat_filt = (u16)((level + (u32)vbat_filt * 3) / 4);
+    }
+    level = vbat_filt;
+    bat_val = vbat_filt;
 
     if (battery_full_value == 0) {
         battery_full_value = 420;
     }
 
-    if (bat_val <= LOW_POWER_OFF_VAL) {
+    if (level <= LOW_POWER_OFF_VAL) {
+        last_percent = 0;
         return 0;
     }
 
-    tmp_bat_val = remap_calculate_vbat_percent(bat_val);
+    tmp_bat_val = remap_calculate_vbat_percent(level);
     if (!tmp_bat_val) {
-        tmp_bat_val = ((u32)bat_val - LOW_POWER_OFF_VAL) * 100 / (battery_full_value - LOW_POWER_OFF_VAL);
+        tmp_bat_val = ((u32)level - LOW_POWER_OFF_VAL) * 100 / (battery_full_value - LOW_POWER_OFF_VAL);
         if (tmp_bat_val > 100) {
             tmp_bat_val = 100;
         }
     }
-    return (u8)tmp_bat_val;
+    last_percent = (u8)tmp_bat_val;
+    return last_percent;
 }
 
 bool get_vbat_need_shutdown(void)

@@ -26,14 +26,11 @@
 #define REGFLAG_DELAY 0x45
 
 /* NT1137G0020-V2 玻璃可见 296 列，但 JD9853 控制器 GRAM 横向是 320 列。
-   MADCTL 0x60 时可见区是 X=0..295；改成 0xA0（旋转 180°）后可见区翻到
-   X=24..319，0..23 不可见。所有 X 地址要加这个偏移，否则右边 24 列
-   （24/296 ≈ 1/8 屏）从没被写过，显示为竖条雪花。 */
-#if LCD_W > LCD_H || defined(CONFIG_STORY_LCD_LANDSCAPE)
-#define JD9853_X_OFFSET 24
-#else
+   横屏（MADCTL MV）读/写扫描方向互相垂直，TE 同步无法消除撕裂；
+   因此 LVGL 横屏画面在 lv_port_disp.c 的 flush 中转置成原生竖屏后按原生
+   MADCTL 0x00 推屏（见 lv_port_disp.c disp_flush）。本驱动所有坐标均为
+   面板原生竖屏 240x296，不再需要 X 偏移。 */
 #define JD9853_X_OFFSET 0
-#endif
 
 void JD9853_SetRange(u16 xs, u16 xe, u16 ys, u16 ye)
 {
@@ -167,11 +164,12 @@ static const InitCode code1[] = {
     {0xDE, 1, {0x00}},
     {0x35, 1, {0x00}},
     {0x3A, 1, {0x05}},          // RGB565
-#if LCD_W > LCD_H || defined(CONFIG_STORY_LCD_LANDSCAPE)
-    {0x36, 1, {0xA0}},          // MADCTL: MV|MY，横屏 296x240 且相对 0x60 旋转 180°（整机装配方向）
-    {0x2A, 4, {0x00, 0x18, 0x01, 0x3F}},    // X 24..319（0xA0 下可见区 296 列，偏移 24）
+#if LCD_W > LCD_H
+    {0x36, 1, {0x60}},          // MADCTL: MV|MX，原生横屏
+    {0x2A, 4, {0x00, 0x00, 0x01, 0x3F}},    // X 0..319
     {0x2B, 4, {0x00, 0x00, 0x00, 0xEF}},    // Y 0..239
 #else
+    {0x36, 1, {0x00}},          // MADCTL: 原生竖屏（无 MV，写/读扫描同向，配合 TE 防撕裂）
     {0x2A, 4, {0x00, 0x00, 0x00, 0xEF}},    // 竖屏原生：X 0..239
     {0x2B, 4, {0x00, 0x00, 0x01, 0x27}},    // 竖屏原生：Y 0..295
 #endif
@@ -235,15 +233,25 @@ static int JD9853_init(void)
 }
 
 
-/* LVGL 推屏：坐标按面板原生竖屏 (X 0..LCD_W-1, Y 0..LCD_H-1) */
-static void JD9853_lvgl_Fill(u16 xs, u16 xe, u16 ys, u16 ye, char *img)
+/* LVGL 推屏：坐标按面板原生竖屏 (X 0..LCD_W-1, Y 0..LCD_H-1)，数据行主序。
+   LVGL 横屏脏区已在 lv_port_disp.c 中转置成原生竖屏布局后送入。
+   支持异步三段式：SetWindow 开窗 -> WriteAsync 启动 DMA 立即返回 -> WaitDone 等待完成。 */
+static u8 jd9853_lvgl_pending;
+
+static void JD9853_lvgl_WaitDone(void)
 {
-    u32 len;
+    if (jd9853_lvgl_pending) {
+        lcd_interface_non_block_wait();
+        lcd_cs_pinstate(1);
+        jd9853_lvgl_pending = 0;
+    }
+}
 
+static void JD9853_lvgl_SetWindow(u16 xs, u16 xe, u16 ys, u16 ye)
+{
+    JD9853_lvgl_WaitDone();
     lcd_interface_non_block_wait();
-    len = (u32)(xe + 1 - xs) * (ye + 1 - ys) * 2;
 
-    /* LVGL 逻辑 X 0..295 → GRAM X 24..319（MADCTL 0xA0 可见区偏移） */
     xs += JD9853_X_OFFSET;
     xe += JD9853_X_OFFSET;
 
@@ -258,7 +266,23 @@ static void JD9853_lvgl_Fill(u16 xs, u16 xe, u16 ys, u16 ye, char *img)
     WriteDAT_8(ye >> 8);
     WriteDAT_8(ye);
     WriteCOM(0x2c);
-    WriteDAT_DMA(img, len);
+}
+
+static void JD9853_lvgl_WriteAsync(u8 *img, u32 len)
+{
+    lcd_cs_pinstate(0);
+    lcd_rs_pinstate(1);//dat
+    lcd_send_map(img, len);
+    jd9853_lvgl_pending = 1;
+}
+
+static void JD9853_lvgl_Fill(u16 xs, u16 xe, u16 ys, u16 ye, char *img)
+{
+    u32 len = (u32)(xe + 1 - xs) * (ye + 1 - ys) * 2;
+
+    JD9853_lvgl_SetWindow(xs, xe, ys, ye);
+    JD9853_lvgl_WriteAsync((u8 *)img, len);
+    JD9853_lvgl_WaitDone();
 }
 
 REGISTER_LCD_DEV(LCD_JD9853) = {
@@ -274,6 +298,9 @@ REGISTER_LCD_DEV(LCD_JD9853) = {
     .LCD_Draw_1        = JD9853_draw_1,
     .LCD_DrawToDev     = JD9853_Fill,//应用层直接到设备接口层，需要做好缓冲区共用互斥，慎用！
     .LCD_Lvgl_Full     = JD9853_lvgl_Fill,//LVGL发送数据接口
+    .LCD_Lvgl_SetWindow = JD9853_lvgl_SetWindow,
+    .LCD_Lvgl_WriteAsync = JD9853_lvgl_WriteAsync,
+    .LCD_Lvgl_WaitDone = JD9853_lvgl_WaitDone,
     .LCD_ClearScreen   = JD9853_clear_screen,
     .Reset             = JD9853_reset,
     .BackLightCtrl     = JD9853_led_ctrl,

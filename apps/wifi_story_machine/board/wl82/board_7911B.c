@@ -1292,9 +1292,35 @@ void board_early_init()
     devices_init();
 }
 
+#if defined(CONFIG_BOARD_7912AB)
+#define STORY_CHG_DETECT_IO     IO_PORTB_03     /* SoC pin19 CHR_PG */
+#ifndef TCFG_STORY_CHG_ACTIVE_LEVEL
+#define TCFG_STORY_CHG_ACTIVE_LEVEL 0
+#endif
+
+static void story_charge_detect_init(void)
+{
+    gpio_direction_input(STORY_CHG_DETECT_IO);
+    gpio_set_die(STORY_CHG_DETECT_IO, 1);
+    gpio_set_pull_up(STORY_CHG_DETECT_IO, 1);
+    gpio_set_pull_down(STORY_CHG_DETECT_IO, 0);
+    printf("STORY_CHG: detect pin PB3 init, level=%d active_level=%d\n",
+           gpio_read(STORY_CHG_DETECT_IO), TCFG_STORY_CHG_ACTIVE_LEVEL);
+}
+
+int board_charge_detected(void)
+{
+    int level = gpio_read(STORY_CHG_DETECT_IO) ? 1 : 0;
+    return (level == TCFG_STORY_CHG_ACTIVE_LEVEL) ? 1 : 0;
+}
+#endif
+
 void board_init()
 {
     board_power_init();
+#if defined(CONFIG_BOARD_7912AB)
+    story_charge_detect_init();
+#endif
 
 #ifdef CONFIG_STORY_BRINGUP
     power_key_init();
@@ -1336,5 +1362,32 @@ void board_init()
     cfg_file_parse();
 #endif
 }
+
+#if defined(CONFIG_BOARD_7912AB)
+/* 锂电池电压 -> 电量百分比（bat_val 单位 10mV）。
+   线性 3.3~4.2V 映射会明显偏离锂电放电曲线（3.7V 在线性表里是 44%，
+   实际约 20~30%），这里按典型 4.2V 锂电 OCV 曲线分段线性插值。 */
+u8 remap_calculate_vbat_percent(u16 bat_val)
+{
+    static const u16 curve[][2] = {
+        {330, 0},  {340, 2},  {350, 5},  {360, 10}, {370, 18}, {375, 24},
+        {380, 31}, {385, 39}, {390, 47}, {395, 55}, {400, 63}, {405, 71},
+        {410, 80}, {415, 89}, {420, 100},
+    };
+    const u8 n = (u8)(sizeof(curve) / sizeof(curve[0]));
+
+    if (bat_val <= curve[0][0]) return 0;
+    if (bat_val >= curve[n - 1][0]) return 100;
+
+    for(u8 i = 1; i < n; i++) {
+        if(bat_val <= curve[i][0]) {
+            u16 v0 = curve[i - 1][0], v1 = curve[i][0];
+            u16 p0 = curve[i - 1][1], p1 = curve[i][1];
+            return (u8)(p0 + (u32)(bat_val - v0) * (p1 - p0) / (v1 - v0));
+        }
+    }
+    return 100;
+}
+#endif
 
 #endif

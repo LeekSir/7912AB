@@ -137,6 +137,11 @@ struct lcd_device {
     void (*LCD_Draw_2)(int x, int y, int w, int h, char *img);
     void (*LCD_DrawToDev)(u8 *map, u32 size);
     void (*LCD_Lvgl_Full)(u16 xs, u16 xe, u16 ys, u16 ye, char *img);
+    /* 异步推屏三步：SetWindow(等上一包完成+开窗) -> WriteAsync(启动DMA立即返回) -> WaitDone(等DMA完成+CS拉高)。
+       LVGL 可在 DMA 发送期间继续渲染下一帧，避免 14ms SPI 传输阻塞渲染。 */
+    void (*LCD_Lvgl_SetWindow)(u16 xs, u16 xe, u16 ys, u16 ye);
+    void (*LCD_Lvgl_WriteAsync)(u8 *img, u32 len);
+    void (*LCD_Lvgl_WaitDone)(void);
     void (*LCD_ClearScreen)(u32 color);
     void (*Reset)(void);
     void (*BackLightCtrl)(u8);
@@ -211,6 +216,10 @@ u8 ReadDAT_8(void);
 u8 ReadDAT_16(void);
 int lcd_TE_wakeup_send_data_task_init(void);//数据发送初始化
 void lcd_lvgl_full(u16 xs, u16 xe, u16 ys, u16 ye, u8 *img);
+u8 lcd_lvgl_async_supported(void);
+void lcd_lvgl_set_window(u16 xs, u16 xe, u16 ys, u16 ye);
+void lcd_lvgl_write_async(u8 *img, u32 len);
+void lcd_lvgl_wait_done(void);
 
 #endif
 

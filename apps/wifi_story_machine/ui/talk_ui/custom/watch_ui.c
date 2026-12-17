@@ -29,7 +29,9 @@
 #include <string.h>
 #include <stdarg.h>
 #include <math.h>
+#include <time.h>
 #include "lvgl.h"
+#include "src/extra/others/snapshot/lv_snapshot.h"
 #include "gui_guider.h"
 #include "custom.h"
 #include "ui_theme.h"
@@ -37,11 +39,17 @@
 /* stdbool.h 已把 bool 定义成 _Bool，SDK 的 cpu.h 会再 typedef unsigned char bool，
    必须在包含 SDK 头前定义该宏跳过它 */
 #define BOOL_DEFINE_CONFLICT
+#include "os/os_api.h"
+#include "device/device.h"
+#include "system/sys_time.h"
 #include "wifi/wifi_connect.h"
 #include "syscfg/syscfg_id.h"
 #include "btstack/avctp_user.h"
 #include "../../../llm/story_voice.h"
 #include "../../../ota/net_ota_update.h"
+
+/* SDK lwIP 自带的 NTP 接口：单次查询（返回 UTC struct tm），用于校时 */
+extern int ntp_client_get_time_once(const char *host, struct tm *s_tm, int recv_to);
 
 /* 真实 WiFi / 语音业务接口（wifi_app_task.c / story_voice.c） */
 extern void wifi_sta_connect(char *ssid, char *pwd, char save);
@@ -63,6 +71,8 @@ extern int  aisp_is_ready(void);
 extern int  aisp_is_enc_open(void);
 extern volatile u8 app_kws_running;
 extern void server_assign_macaddr_pause(int pause);
+/* LVGL 软件 transform 快速混合开关：环形轮盘滑动期间置 1 走最近邻 */
+extern volatile uint8_t lv_sw_transform_no_aa;
 
 /*********************
  *      字体 / 图片
@@ -160,7 +170,13 @@ typedef struct {
     int16_t    spread;
     uint8_t    win;         /* >0：只显示中心 ±win 项并收进容器，防止边缘项外溢 */
     int32_t    drag;        /* 本次按下累计滑动距离，用来抑制误触点击 */
-    int32_t    vel;         /* 最近一次拖动速度，松手后换算成惯性距离 */
+    int32_t    vel;         /* 平滑后的拖动速度（像素/10ms） */
+    uint32_t   last_move_tick; /* 最近一次有效位移的时间戳，松手停顿后不再惯性跳格 */
+    int16_t    press_x, press_y; /* 按下位置，松手时算总位移抑制误触 */
+    uint8_t    click_guard; /* 1=本次手势发生过拖动，忽略随后的 CLICKED */
+    uint8_t    moving;      /* 1=拖动/吸附动画中 */
+    uint8_t    keep_fx;     /* 1=保留环形缩放/透明特效（应用轮盘），运动时用快速最近邻混合 */
+    uint8_t    plain;       /* 1=纯垂直菜单：线性排布，不做缩放/透明 */
 } wheel_t;
 
 /* 蜂窝网格里的一个图标 */
@@ -173,6 +189,8 @@ typedef struct {
     int16_t    extra;       /* 额外缩放增益：256 = 正常，弹入/按压动画改它 */
     uint8_t    fresh;       /* 1 = 还没摆过位置，首帧直接到位不要插值 */
     uint8_t    hid;         /* 上一次的 HIDDEN 状态，0=显示；避免每帧重复 add/clear flag */
+    lv_img_dsc_t *snap;     /* 离屏预渲染的图标位图（含外发光），右滑时只做贴图 */
+    int16_t    pad;         /* 位图比图标本体大的边距（外发光扩展） */
 } grid_item_t;
 
 /**********************
@@ -287,6 +305,8 @@ static lv_coord_t  g_drag_x0, g_drag_y0;             /* 按下点 */
 static lv_coord_t  g_off_x0;                         /* 按下瞬间的偏移 */
 static bool        g_drag_on;
 static int32_t     g_moved;                          /* 本次按下累计位移，用来区分点击/拖动 */
+static uint8_t     g_click_guard;                    /* 1=本次手势滑动过，忽略随后的点击 */
+#define UI_TAP_SLOP 10                               /* 点击容忍位移(px)：小于它才算点击 */
 static int32_t     g_vel_x;                          /* 松手瞬间的速度，用来区分快速轻扫 */
 static lv_coord_t  g_last_px;                        /* 上一帧触点 */
 static uint8_t     g_page;                           /* 当前页 0..GRID_PAGES-1 */
@@ -545,6 +565,7 @@ static void build_wifi_state_screen(void);
 static void build_about_screen(void);
 static lv_obj_t * alarm_make_switch(lv_obj_t * parent);
 static void settings_value_refresh(void);
+static void dt_sync(void);
 static void bt_refresh(void);
 static void wifi_refresh(void);
 static void wifi_state_apply(void);
@@ -616,6 +637,53 @@ static void wheel_update(wheel_t * w)
 
     const int32_t cy   = h / 2;
     const int32_t half = h / 2;
+
+    /* 纯垂直列表（设置页）：普通滚动列表，不居中锁定、不等分吸附、不高亮单个条目。
+       pos 即列表滚动偏移：0=第一项贴上边沿，max_pos=最后一项贴下边沿。 */
+    if(w->plain) {
+        int32_t content_h = (int32_t)(w->cnt - 1) * w->pitch + w->item_h;
+        int32_t max_scroll = content_h - (int32_t)h;
+        if(max_scroll < 0) max_scroll = 0;
+        w->max_pos = max_scroll;
+        if(w->pos < 0) w->pos = 0;
+        if(w->pos > max_scroll) w->pos = max_scroll;
+
+        for(uint16_t i = 0; i < w->cnt; i++) {
+            lv_obj_t *it = lv_obj_get_child(w->cont, i);
+            if(it == NULL) break;
+            int32_t top = (int32_t)i * w->pitch - w->pos;
+            int32_t bottom = top + w->item_h;
+            uint8_t hide = (bottom <= 0 || top >= h) ? 1 : 0;
+            if(hide) {
+                if(!lv_obj_has_flag(it, LV_OBJ_FLAG_HIDDEN))
+                    lv_obj_add_flag(it, LV_OBJ_FLAG_HIDDEN);
+                continue;
+            }
+            if(lv_obj_has_flag(it, LV_OBJ_FLAG_HIDDEN))
+                lv_obj_clear_flag(it, LV_OBJ_FLAG_HIDDEN);
+
+            lv_obj_set_pos(it, (cw - lv_obj_get_width(it)) / 2, (lv_coord_t)top);
+            /* 确保没有任何缩放/透明残留（设置页从不做菜单缩放） */
+            if(lv_obj_get_style_transform_zoom(it, 0) != 256)
+                lv_obj_set_style_transform_zoom(it, 256, 0);
+            if(lv_obj_get_style_opa(it, 0) != LV_OPA_COVER)
+                lv_obj_set_style_opa(it, LV_OPA_COVER, 0);
+        }
+        return;
+    }
+
+    /* 环形轮盘：运动时保留缩放特效的轮盘用快速最近邻 transform 混合，
+       停稳后切回抗锯齿并重绘一次（否则静止画面会保留锯齿缩放）。 */
+    uint8_t need_redraw = 0;
+    if(w->keep_fx) {
+        if(w->moving) {
+            lv_sw_transform_no_aa = 1;
+        } else if(lv_sw_transform_no_aa) {
+            lv_sw_transform_no_aa = 0;
+            need_redraw = 1;
+        }
+    }
+
     /* 窗口模式下用来判断"谁是当前中心项" */
     const int32_t ni   = (w->pos + w->pitch / 2) / w->pitch;
 
@@ -632,13 +700,11 @@ static void wheel_update(wheel_t * w)
         int32_t d = (int32_t)i * w->pitch - w->pos;
 
         /* 窗口模式：超出中心 ±win 的项直接隐藏，避免画到容器外面 */
+        uint8_t hide = 0;
         if(w->win) {
             int32_t dd = (int32_t)i - ni;
             if(dd < 0) dd = -dd;
-            if(dd > (int32_t)w->win) {
-                lv_obj_set_style_opa(it, LV_OPA_TRANSP, 0);
-                continue;
-            }
+            if(dd > (int32_t)w->win) hide = 1;
         }
 
         int32_t t = d * 1000 / half;                 /* 到边缘 = ±1000 */
@@ -660,6 +726,19 @@ static void wheel_update(wheel_t * w)
             if(y > hi_y) y = hi_y;
         }
 
+        /* 已经转到背面的项 / 完全在容器外的项：HIDDEN 隐藏（只在状态变化时改 flag），
+           避免像以前那样每帧对所有项（闹钟滚轮有 60 项）反复写 opa/zoom 触发标脏 */
+        if(LV_ABS(t) > 1100) hide = 1;
+        if(!w->win && (y + w->item_h <= 0 || y - w->item_h >= h)) hide = 1;
+
+        if(hide) {
+            if(!lv_obj_has_flag(it, LV_OBJ_FLAG_HIDDEN))
+                lv_obj_add_flag(it, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        if(lv_obj_has_flag(it, LV_OBJ_FLAG_HIDDEN))
+            lv_obj_clear_flag(it, LV_OBJ_FLAG_HIDDEN);
+
         /* 近大远小：cos 映射到 [zoom_min, zoom_max]，再平方一次让落差更明显 */
         int32_t k = (c - cos_s) * 1000 / (32767 - cos_s);
         if(k < 0) k = 0;
@@ -669,19 +748,28 @@ static void wheel_update(wheel_t * w)
         int32_t zoom = w->zoom_min + (w->zoom_max - w->zoom_min) * k / 1000;
         int32_t opa  = w->opa_min + (255 - (int32_t)w->opa_min) * k / 1000;
 
-        /* 已经转到背面的项直接隐藏，省得贴在边缘一条暗线 */
-        if(LV_ABS(t) > 1100) opa = 0;
+        /* 不保留特效的轮盘（闹钟滚轮）运动期间降级为固定尺寸+不透明；
+           应用轮盘 keep_fx=1，运动中也保留缩放/透明（混合走快速最近邻）。 */
+        if(w->moving && !w->keep_fx) {
+            zoom = 256;
+            opa  = LV_OPA_COVER;
+        }
 
         lv_obj_set_pos(it, (cw - lv_obj_get_width(it)) / 2, y - w->item_h / 2);
-        lv_obj_set_style_transform_zoom(it, zoom, 0);
-        lv_obj_set_style_opa(it, (lv_opa_t)opa, 0);
+        if(lv_obj_get_style_transform_zoom(it, 0) != zoom)
+            lv_obj_set_style_transform_zoom(it, zoom, 0);
+        if(lv_obj_get_style_opa(it, 0) != (lv_opa_t)opa)
+            lv_obj_set_style_opa(it, (lv_opa_t)opa, 0);
 
         if(w->hl) {
             /* 中间那项底色提亮（越靠中心越亮），形成"选中"感 */
-            lv_obj_set_style_bg_color(it,
-                                      lv_color_mix(lv_color_hex(w->hl), C_BG, (uint8_t)(255 * k / 1000)), 0);
+            lv_color_t nc = lv_color_mix(lv_color_hex(w->hl), C_BG, (uint8_t)(255 * k / 1000));
+            if(lv_obj_get_style_bg_color(it, 0).full != nc.full)
+                lv_obj_set_style_bg_color(it, nc, 0);
         }
     }
+
+    if(need_redraw) lv_obj_invalidate(w->cont);
 }
 
 static void wheel_anim_cb(void * var, int32_t v)
@@ -691,6 +779,14 @@ static void wheel_anim_cb(void * var, int32_t v)
     wheel_update(w);
 }
 
+static void wheel_snap_ready(lv_anim_t * a)
+{
+    wheel_t * w = (wheel_t *)a->var;
+    if(w == NULL) return;
+    w->moving = 0;
+    wheel_update(w);        /* 停稳后恢复近大远小/透明度样式 */
+}
+
 static void wheel_snap(wheel_t * w, int32_t extra)
 {
     int32_t p = w->pos + extra;
@@ -698,17 +794,27 @@ static void wheel_snap(wheel_t * w, int32_t extra)
 
     if(target < 0) target = 0;
     if(target > w->max_pos) target = w->max_pos;
-    if(target == w->pos) return;
+    if(target == w->pos) {
+        if(w->moving) {
+            w->moving = 0;
+            wheel_update(w);
+        }
+        return;
+    }
 
     lv_anim_del(w, NULL);
+    w->moving = 1;
     lv_anim_t a;
     lv_anim_init(&a);
     lv_anim_set_var(&a, w);
     lv_anim_set_values(&a, w->pos, target);
-    /* 有惯性时给足时间，收尾仍是 ease_out，不会冲过头再弹回 */
-    lv_anim_set_time(&a, extra != 0 ? 320 : 260);
+    /* 有惯性时给足时间，收尾仍是 ease_out，不会冲过头再弹回；
+       垂直菜单吸附时间短一些，跟手不拖沓 */
+    lv_anim_set_time(&a, w->plain ? (extra != 0 ? 200 : 160)
+                                  : (extra != 0 ? 320 : 260));
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
     lv_anim_set_exec_cb(&a, wheel_anim_cb);
+    lv_anim_set_ready_cb(&a, wheel_snap_ready);
     lv_anim_start(&a);
 }
 
@@ -717,6 +823,16 @@ static void wheel_pressed_cb(lv_event_t * e)
     wheel_t * w = (wheel_t *)lv_event_get_user_data(e);
     w->drag = 0;
     w->vel  = 0;
+    w->last_move_tick = lv_tick_get();
+    w->click_guard = w->moving ? 1 : 0;   /* 吸附动画中途按下只当作“抓停”，不触发点击 */
+    lv_indev_t * indev = lv_event_get_indev(e);
+    if(indev == NULL) indev = lv_indev_get_act();
+    if(indev) {
+        lv_point_t p;
+        lv_indev_get_point(indev, &p);
+        w->press_x = (int16_t)p.x;
+        w->press_y = (int16_t)p.y;
+    }
     lv_anim_del(w, NULL);
 }
 
@@ -735,8 +851,27 @@ static void wheel_drag_cb(lv_event_t * e)
     if(np > w->max_pos) np = w->max_pos;
 
     w->drag += LV_ABS(v.y);
-    w->vel   = -v.y;        /* 与 pos 增量同号：往下拖是回到前面的项 */
+    if(w->drag > UI_TAP_SLOP) w->click_guard = 1;
+
+    /* 速度按真实时间归一化到「像素/10ms」并做低通平滑。
+       原来直接把单次采样 delta 当速度（且停顿期间不清零），轻度滑动后只要
+       最后一下采样偏大，松手就会惯性多跳 2~3 格。 */
+    uint32_t now = lv_tick_get();
+    uint32_t dt = now - w->last_move_tick;
+    if(dt == 0) dt = 1;
+    if(dt > 100) {
+        /* 停顿后重新起手：速度历史清零，不能拿停顿前的速度做惯性 */
+        w->vel = 0;
+        dt = 100;
+    }
+    int32_t inst = (int32_t)((-v.y * 10) / (int32_t)dt);
+    if(inst > 60) inst = 60;
+    if(inst < -60) inst = -60;
+    w->vel = (w->vel + inst) / 2;
+    w->last_move_tick = now;
+
     w->pos = np;
+    if(!w->moving) w->moving = 1;
     wheel_update(w);
 }
 
@@ -744,9 +879,36 @@ static void wheel_released_cb(lv_event_t * e)
 {
     wheel_t * w = (wheel_t *)lv_event_get_user_data(e);
 
-    /* 临界阻尼惯性：按松手速度多滑一段，最多再走 2 格；
-       超过边界的部分由 wheel_snap 直接夹住，不会来回弹 */
-    int32_t extra = w->vel * 6;
+    /* 松手时再按总位移兜底：触摸采样可能漏掉最后一次 PRESSING，
+       只靠累计 drag 会漏判快速滑动导致松手误触。 */
+    lv_indev_t * indev = lv_event_get_indev(e);
+    if(indev == NULL) indev = lv_indev_get_act();
+    if(indev) {
+        lv_point_t p;
+        lv_indev_get_point(indev, &p);
+        int32_t dx = (int32_t)p.x - (int32_t)w->press_x;
+        int32_t dy = (int32_t)p.y - (int32_t)w->press_y;
+        if(dx < 0) dx = -dx;
+        if(dy < 0) dy = -dy;
+        if(dx + dy > UI_TAP_SLOP) w->click_guard = 1;
+    }
+
+    /* 设置页普通列表：松手就停在当前位置，不吸附居中、不做惯性跳格；
+       越界时直接夹在首/尾（第一项贴上边沿、最后一项贴下边沿）。 */
+    if(w->plain) {
+        if(w->pos < 0) w->pos = 0;
+        if(w->pos > w->max_pos) w->pos = w->max_pos;
+        w->moving = 0;
+        wheel_update(w);
+        return;
+    }
+
+    /* 松手前已经停顿超过 80ms：不产生惯性，只吸附到最近项 */
+    int32_t vel = w->vel;
+    if((uint32_t)(lv_tick_get() - w->last_move_tick) > 80) vel = 0;
+
+    /* 环形轮盘保持原来的 2 格惯性上限 */
+    int32_t extra = vel * 6;
     if(extra >  w->pitch * 2) extra =  w->pitch * 2;
     if(extra < -w->pitch * 2) extra = -w->pitch * 2;
 
@@ -767,6 +929,14 @@ static void wheel_init(wheel_t * w, lv_obj_t * cont, lv_coord_t pitch, lv_coord_
     w->spread   = WHEEL_SPREAD;
     w->pos      = 0;
     w->drag     = 0;
+    w->vel      = 0;
+    w->last_move_tick = 0;
+    w->press_x  = 0;
+    w->press_y  = 0;
+    w->click_guard = 0;
+    w->moving   = 0;
+    w->keep_fx  = 0;
+    w->plain    = 0;
     w->max_pos  = (int32_t)(cnt - 1) * pitch;
 
     /* 先把布局算出来，否则 lv_obj_get_width/height 还是 0，摆位会全错 */
@@ -1205,16 +1375,207 @@ static void clock_refresh(void)
         label_set_text_if_changed(face4_m, tbuf);
     }
 
-    /* 闹钟图标随时钟开关联动 */
+    /* 闹钟图标随时钟开关联动（状态没变不碰控件，避免每秒标脏） */
     if(clock_alarm_ic) {
-        if(ui_st.alarm_on) lv_obj_clear_flag(clock_alarm_ic, LV_OBJ_FLAG_HIDDEN);
-        else               lv_obj_add_flag(clock_alarm_ic, LV_OBJ_FLAG_HIDDEN);
+        if(ui_st.alarm_on) {
+            if(lv_obj_has_flag(clock_alarm_ic, LV_OBJ_FLAG_HIDDEN))
+                lv_obj_clear_flag(clock_alarm_ic, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            if(!lv_obj_has_flag(clock_alarm_ic, LV_OBJ_FLAG_HIDDEN))
+                lv_obj_add_flag(clock_alarm_ic, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+/* ---------------- RTC / 网络校时 ----------------
+ * RTC 里存的是北京时间（SDK NTP 写入方式：UTC+8 的本地日期时间字段）。
+ * 网络校时（SDK lwIP 自动 NTP + 本文件 NTP 兜底）写 RTC 后，
+ * UI 每秒轮询 RTC，发现日期/时间变化就同步表盘和设置页。 */
+static u8 clock_rtc_read(struct sys_time * st)
+{
+    if(st == NULL) return 0;
+    void *fd = dev_open("rtc", NULL);
+    if(fd == NULL) return 0;
+    memset(st, 0, sizeof(*st));
+    dev_ioctl(fd, IOCTL_GET_SYS_TIME, (u32)st);
+    dev_close(fd);
+    return 1;
+}
+
+static u8 clock_rtc_write(const struct sys_time * st)
+{
+    void *fd = dev_open("rtc", NULL);
+    if(fd == NULL) return 0;
+    dev_ioctl(fd, IOCTL_SET_SYS_TIME, (u32)st);
+    dev_close(fd);
+    return 1;
+}
+
+static u8 clock_rtc_valid(const struct sys_time * st)
+{
+    /* 低于 2025 视为未校时的 RTC 默认值（SDK 编译时间） */
+    if(st->year < 2025 || st->year > 2099) return 0;
+    if(st->month < 1 || st->month > 12) return 0;
+    if(st->day < 1 || st->day > days_in_month(st->year, st->month)) return 0;
+    if(st->hour > 23 || st->min > 59 || st->sec > 59) return 0;
+    return 1;
+}
+
+static void clock_apply_rtc_time(const struct sys_time * st, bool refresh_ui)
+{
+    clk_year  = st->year;
+    clk_month = st->month;
+    clk_day   = st->day;
+    clk_wday  = calc_wday(clk_year, clk_month, clk_day);
+    clk_base_min = (int32_t)st->hour * 60 + st->min;
+    /* 用秒数回拨基准 tick，让 UI 秒数与 RTC 对齐 */
+    clock_base_tick = lv_tick_get() - (uint32_t)st->sec * 1000u;
+    clock_last_min = clk_base_min;      /* 校时不播放分钟翻页动画 */
+
+    if(refresh_ui) {
+        clock_refresh();
+        clock_seconds_refresh(clock_current_sec());
+        /* 正在编辑日期时间页时不要用后台校时结果覆盖用户的编辑值 */
+        if(scr_datetime == NULL || lv_scr_act() != scr_datetime)
+            dt_sync();
+        settings_value_refresh();
+    }
+}
+
+/* 把当前 UI 时间写回 RTC（手动设置日期/时间时调用，掉电保留） */
+static void clock_save_rtc(void)
+{
+    int32_t total = clk_base_min + (int32_t)((lv_tick_get() - clock_base_tick) / 60000);
+    total %= 24 * 60;
+    if(total < 0) total += 24 * 60;
+
+    struct sys_time st;
+    memset(&st, 0, sizeof(st));
+    st.year  = (u16)clk_year;
+    st.month = (u8)clk_month;
+    st.day   = (u8)clk_day;
+    st.hour  = (u8)(total / 60);
+    st.min   = (u8)(total % 60);
+    st.sec   = 0;
+    clock_rtc_write(&st);
+}
+
+static void clock_poll_rtc(void)
+{
+    struct sys_time st;
+    if(!clock_rtc_read(&st) || !clock_rtc_valid(&st)) return;
+
+    int32_t ui_total = clk_base_min + (int32_t)((lv_tick_get() - clock_base_tick) / 60000);
+    ui_total %= 24 * 60;
+    if(ui_total < 0) ui_total += 24 * 60;
+
+    int32_t rtc_total = (int32_t)st.hour * 60 + st.min;
+    int32_t diff = rtc_total - ui_total;
+    if(diff > 12 * 60) diff -= 24 * 60;
+    if(diff < -12 * 60) diff += 24 * 60;
+
+    int32_t ui_sec = clock_current_sec();
+    int32_t sec_diff = (int32_t)st.sec - ui_sec;
+    if(sec_diff > 30) sec_diff -= 60;
+    if(sec_diff < -30) sec_diff += 60;
+
+    bool date_diff = (st.year != clk_year || st.month != clk_month || st.day != clk_day);
+    if(date_diff || diff != 0 || sec_diff > 2 || sec_diff < -2) {
+        printf("[CLOCK] sync RTC: %04d-%02d-%02d %02d:%02d:%02d (min_diff=%d sec_diff=%d)\n",
+               st.year, st.month, st.day, st.hour, st.min, st.sec, (int)diff, (int)sec_diff);
+        clock_apply_rtc_time(&st, true);
+    }
+}
+
+/* 网络校时任务：连上 WiFi 后向国内 NTP 服务器取时间并写入 RTC。
+   SDK lwIP 自带的 ntp.c 也会在 DHCP 成功时查询（默认 s2*.time.edu.cn），
+   这里用阿里/腾讯 NTP 再做一层兜底，成功后 UI 的 RTC 轮询会自动更新表盘。 */
+/* 向国内 NTP 服务器查询一次时间，返回北京时间字段；成功返回 true */
+static OS_SEM clock_ntp_lock;
+static u8 clock_ntp_lock_ready;
+
+static bool clock_ntp_query_inner(struct sys_time * out, uint8_t attempts, int recv_ms)
+{
+    static const char * const hosts[] = {
+        "ntp.aliyun.com",
+        "ntp.tencent.com",
+        "ntp1.aliyun.com",
+        "cn.pool.ntp.org",
+    };
+    if(out == NULL) return false;
+
+    struct tm utc_tm;
+    for(uint8_t attempt = 0; attempt < attempts; attempt++) {
+        for(uint8_t i = 0; i < (uint8_t)(sizeof(hosts) / sizeof(hosts[0])); i++) {
+            if(wifi_get_sta_connect_state() != WIFI_STA_NETWORK_STACK_DHCP_SUCC)
+                return false;
+            memset(&utc_tm, 0, sizeof(utc_tm));
+            if(ntp_client_get_time_once(hosts[i], &utc_tm, recv_ms) == 0) {
+                int y = utc_tm.tm_year + 1900;
+                if(y >= 2025 && y <= 2099) {
+                    /* NTP 返回 UTC，RTC 存北京时间字段（与 SDK ntp.c 的写法保持一致） */
+                    time_t utc_ts = mktime(&utc_tm);
+                    time_t bj_ts  = utc_ts + 28800;
+                    struct tm local_tm;
+                    memset(&local_tm, 0, sizeof(local_tm));
+                    localtime_r(&bj_ts, &local_tm);
+
+                    struct sys_time st;
+                    memset(&st, 0, sizeof(st));
+                    st.year  = (u16)(local_tm.tm_year + 1900);
+                    st.month = (u8)(local_tm.tm_mon + 1);
+                    st.day   = (u8)local_tm.tm_mday;
+                    st.hour  = (u8)local_tm.tm_hour;
+                    st.min   = (u8)local_tm.tm_min;
+                    st.sec   = (u8)local_tm.tm_sec;
+                    if(clock_rtc_valid(&st)) {
+                        *out = st;
+                        return true;
+                    }
+                }
+            }
+        }
+        if(attempt + 1 < attempts) os_time_dly(300);
+    }
+    return false;
+}
+
+/* 串行化 NTP 查询：lwIP gethostbyname 使用静态 hostent，不能并发调用 */
+static bool clock_ntp_query(struct sys_time * out, uint8_t attempts, int recv_ms)
+{
+    bool ok;
+
+    if(clock_ntp_lock_ready) os_sem_pend(&clock_ntp_lock, 0);
+    ok = clock_ntp_query_inner(out, attempts, recv_ms);
+    if(clock_ntp_lock_ready) os_sem_post(&clock_ntp_lock);
+    return ok;
+}
+
+static void clock_ntp_sync_task(void * priv)
+{
+    (void)priv;
+    struct sys_time st;
+    while(1) {
+        while(wifi_get_sta_connect_state() != WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
+            os_time_dly(100);       /* 1s */
+        }
+
+        if(clock_ntp_query(&st, 2, 3000) && clock_rtc_write(&st)) {
+            printf("[CLOCK] NTP sync ok: %04d-%02d-%02d %02d:%02d:%02d\n",
+                   st.year, st.month, st.day, st.hour, st.min, st.sec);
+            (void)time(NULL);       /* 让 SDK time() 首次缓存直接读到刚写入的 RTC */
+            return;     /* 每次启动同步一次即可 */
+        }
+
+        /* 已连网但 NTP 暂时不可达：30s 后继续重试，直到成功一次 */
+        os_time_dly(3000);
     }
 }
 
 static void clock_tick_cb(lv_timer_t * t)
 {
     (void)t;
+    clock_poll_rtc();
     clock_refresh();
     clock_seconds_refresh(clock_current_sec());
 
@@ -1224,6 +1585,8 @@ static void clock_tick_cb(lv_timer_t * t)
         if(bp < 0 || bp > 100) bp = ui_st.batt_pct;
         bool chg = (sys_power_is_charging() != 0);
         if((uint8_t)bp != ui_st.batt_pct || chg != ui_st.charging) {
+            if(chg != ui_st.charging)
+                printf("[POWER] charging %d -> %d, batt %d%%\n", ui_st.charging, chg, bp);
             ui_st.batt_pct = (uint8_t)bp;
             ui_st.charging = chg;
             speaker_statusbar_refresh();
@@ -1294,20 +1657,6 @@ static void face_dots_refresh(void)
     }
 }
 
-static void face_zoom_exec(void * var, int32_t v)
-{
-    lv_obj_set_style_transform_zoom((lv_obj_t *)var, (lv_coord_t)v, 0);
-}
-
-static void face_hide_ready(lv_anim_t * a)
-{
-    if(a == NULL || a->var == NULL) return;
-    for(int i = 0; i < FACE_CNT; i++) {
-        if(clock_face[i] == (lv_obj_t *)a->var && i == face_idx) return;   /* 又切回来了 */
-    }
-    lv_obj_add_flag((lv_obj_t *)a->var, LV_OBJ_FLAG_HIDDEN);
-}
-
 static void face_show(int8_t idx, bool anim)
 {
     if(idx < 0) idx = FACE_CNT - 1;
@@ -1321,41 +1670,40 @@ static void face_show(int8_t idx, bool anim)
     clock_seconds_refresh(clock_current_sec());
     if(nw == NULL) return;
 
+    /* 先把所有表盘上的旧动画停掉，并把非当前表盘立即隐藏/复位：
+       原来对整个 296x240 表盘做 transform_zoom 224→256 + 旧表盘淡出，
+       每帧整屏 layer 缩放混合 + 两张表盘全屏重绘，实测只有 ~10fps。 */
+    for(int i = 0; i < FACE_CNT; i++) {
+        lv_obj_t * f = clock_face[i];
+        if(f == NULL) continue;
+        lv_anim_del(f, clock_fade_exec);
+        if(lv_obj_get_style_transform_zoom(f, 0) != 256)
+            lv_obj_set_style_transform_zoom(f, 256, 0);
+        if(lv_obj_get_style_translate_y(f, 0) != 0)
+            lv_obj_set_style_translate_y(f, 0, 0);
+        if(i != idx) {
+            if(!lv_obj_has_flag(f, LV_OBJ_FLAG_HIDDEN))
+                lv_obj_add_flag(f, LV_OBJ_FLAG_HIDDEN);
+            if(lv_obj_get_style_opa(f, 0) != LV_OPA_COVER)
+                lv_obj_set_style_opa(f, LV_OPA_COVER, 0);
+        }
+    }
+
     lv_obj_clear_flag(nw, LV_OBJ_FLAG_HIDDEN);
 
     if(!anim || old == NULL || old == nw) {
-        for(int i = 0; i < FACE_CNT; i++) {
-            if(i != idx) lv_obj_add_flag(clock_face[i], LV_OBJ_FLAG_HIDDEN);
-        }
         lv_obj_set_style_opa(nw, LV_OPA_COVER, 0);
-        lv_obj_set_style_transform_zoom(nw, 256, 0);
-        lv_obj_set_style_translate_y(nw, 0, 0);
         return;
     }
 
+    /* 只对新表盘做一个短淡入（无 layer、旧表盘已隐藏，单屏重绘） */
+    lv_obj_set_style_opa(nw, LV_OPA_TRANSP, 0);
     lv_anim_t a;
     lv_anim_init(&a);
-    lv_anim_set_var(&a, old);
-    lv_anim_set_values(&a, 255, 0);
-    lv_anim_set_time(&a, 150);
-    lv_anim_set_exec_cb(&a, clock_fade_exec);
-    lv_anim_set_ready_cb(&a, face_hide_ready);
-    lv_anim_start(&a);
-
-    lv_obj_set_style_opa(nw, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_transform_zoom(nw, 224, 0);
-    lv_anim_init(&a);
     lv_anim_set_var(&a, nw);
-    lv_anim_set_values(&a, 224, 256);
-    lv_anim_set_time(&a, 260);
-    lv_anim_set_exec_cb(&a, face_zoom_exec);
+    lv_anim_set_values(&a, LV_OPA_TRANSP, LV_OPA_COVER);
+    lv_anim_set_time(&a, 140);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-    lv_anim_start(&a);
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, nw);
-    lv_anim_set_values(&a, 0, 255);
-    lv_anim_set_time(&a, 220);
-    lv_anim_set_delay(&a, 40);
     lv_anim_set_exec_cb(&a, clock_fade_exec);
     lv_anim_start(&a);
 }
@@ -1373,7 +1721,7 @@ static void clock_gesture_cb(lv_event_t * e)
         face_show((int8_t)(face_idx - 1), true);
         break;
     case LV_DIR_TOP:
-        lv_scr_load_anim(scr_apps, LV_SCR_LOAD_ANIM_OVER_TOP, 260, 0, false);
+        lv_scr_load_anim(scr_apps, LV_SCR_LOAD_ANIM_OVER_TOP, 240, 0, false);
         break;
     case LV_DIR_BOTTOM:
         cc_open();               /* 下滑呼出控制中心 */
@@ -1705,45 +2053,13 @@ static void zoom_cover_ready(lv_anim_t * a)
     }
 }
 
-/* Apple Watch 打开 App：从被点的图标位置，同色圆放大铺满，再切屏 */
+/* 原 Apple Watch 打开 App 的整屏圆形放大动画（800x800 transform_zoom layer，
+   每帧创建大 layer + 逐像素缩放混合，点应用明显掉帧），改为直接执行动作。 */
 static void zoom_reveal(lv_obj_t * from, uint32_t color, void (*action)(void))
 {
-    if(from == NULL) {
-        if(action) action();
-        return;
-    }
-
-    zoom_ovl_del();
-
-    lv_area_t a;
-    lv_obj_get_coords(from, &a);
-    const lv_coord_t cx = (a.x1 + a.x2) / 2;
-    const lv_coord_t cy = (a.y1 + a.y2) / 2;
-
-    zoom_action = action;
-
-    lv_obj_t * o = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(o);
-    lv_obj_set_size(o, ZOOM_D, ZOOM_D);
-    lv_obj_set_pos(o, cx - ZOOM_D / 2, cy - ZOOM_D / 2);
-    lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
-    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_transform_pivot_x(o, lv_pct(50), 0);
-    lv_obj_set_style_transform_pivot_y(o, lv_pct(50), 0);
-    lv_obj_set_style_transform_zoom(o, 18, 0);   /* 18/256 ≈ 56px，正好是图标大小 */
-    zoom_ovl = o;
-
-    lv_anim_t an;
-    lv_anim_init(&an);
-    lv_anim_set_var(&an, o);
-    lv_anim_set_values(&an, 18, 256);
-    lv_anim_set_time(&an, 320);
-    lv_anim_set_exec_cb(&an, zoom_scale_exec);
-    lv_anim_set_path_cb(&an, lv_anim_path_ease_out);
-    lv_anim_set_ready_cb(&an, zoom_cover_ready);
-    lv_anim_start(&an);
+    (void)from;
+    (void)color;
+    if(action) action();
 }
 
 /* 息屏：黑遮罩渐暗到全黑 → 切回表盘 → 遮罩淡出，像抬腕亮屏 */
@@ -1836,10 +2152,10 @@ static void app_click_real_cb(lv_event_t * e)
 
     /* 刚才是滑动就不算点击：两种风格各自的位移量分开看 */
     if(g_mode == APPS_MODE_GRID) {
-        if(g_moved > 14) return;
+        if(g_click_guard || g_moved > UI_TAP_SLOP) return;
     }
     else {
-        if(wheel_apps.drag > 14) return;
+        if(wheel_apps.click_guard || wheel_apps.drag > UI_TAP_SLOP) return;
     }
 
     /* 从被点的图标放大进入，颜色跟着图标主色走 */
@@ -2015,15 +2331,6 @@ static void press_feedback(lv_obj_t * obj)
     lv_obj_add_event_cb(obj, press_up_cb,   LV_EVENT_PRESS_LOST, NULL);
 }
 
-/* 弹入 / 按下 / 松开的缩放动画：只改增益，
- * 位置和基础缩放仍由 grid_refresh 每帧统一算，两者不会打架 */
-static void grid_extra_anim_cb(void * var, int32_t v)
-{
-    grid_item_t * it = (grid_item_t *)var;
-    it->extra = (int16_t)v;
-    if(lv_scr_act() == scr_apps) grid_refresh();
-}
-
 /* 页点指示器：当前页亮白，其它页暗灰 */
 static void grid_dots_refresh(void)
 {
@@ -2064,7 +2371,8 @@ static void grid_refresh(void)
             if(ddy > 1 || ddy < -1) cur_y += ddy * 78 / 100; else cur_y = ty;
         }
         if(cur_x != (int32_t)it->lx || cur_y != (int32_t)it->ly) {
-            lv_obj_set_pos(it->obj, (lv_coord_t)cur_x, (lv_coord_t)cur_y);
+            lv_obj_set_pos(it->obj, (lv_coord_t)(cur_x - it->pad),
+                           (lv_coord_t)(cur_y - it->pad));
             it->lx = (lv_coord_t)cur_x;
             it->ly = (lv_coord_t)cur_y;
         }
@@ -2079,55 +2387,7 @@ static void grid_refresh(void)
             if (hid) lv_obj_add_flag(it->obj, LV_OBJ_FLAG_HIDDEN);
             else     lv_obj_clear_flag(it->obj, LV_OBJ_FLAG_HIDDEN);
         }
-
-        /* 缩放只由 extra 决定（弹入 / 按压反馈），常态恒为 256 */
-        if(it->extra != it->lz) {
-            lv_obj_set_style_transform_zoom(it->obj, it->extra, 0);
-            it->lz = it->extra;
-        }
     }
-}
-
-/* 按下：先放大一点，手上有反馈 */
-static void app_pressed_cb(lv_event_t * e)
-{
-    grid_item_t * it = (grid_item_t *)lv_event_get_user_data(e);
-    lv_anim_del(it, grid_extra_anim_cb);
-    it->extra = 292;
-    grid_refresh();
-}
-
-/* 松开：弹回原大小 */
-static void app_released_cb(lv_event_t * e)
-{
-    grid_item_t * it = (grid_item_t *)lv_event_get_user_data(e);
-    if(it->extra == 256) return;
-
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, it);
-    lv_anim_set_values(&a, it->extra, 256);
-    lv_anim_set_time(&a, 280);
-    lv_anim_set_exec_cb(&a, grid_extra_anim_cb);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-    lv_anim_start(&a);
-}
-
-/* 进场：从 0.15 倍弹出来，逐个错开 26ms，末尾带一点过冲 */
-static void grid_pop_in(uint8_t i)
-{
-    grid_item_t * it = &g_gi[i];
-    lv_anim_del(it, grid_extra_anim_cb);
-
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, it);
-    lv_anim_set_values(&a, 38, 256);
-    lv_anim_set_time(&a, 430);
-    lv_anim_set_delay(&a, (uint32_t)(i % GRID_PER_PAGE) * 26);   /* 按页内序号错开 */
-    lv_anim_set_exec_cb(&a, grid_extra_anim_cb);
-    lv_anim_set_path_cb(&a, lv_anim_path_overshoot);
-    lv_anim_start(&a);
 }
 
 static void grid_press_cb(lv_event_t * e)
@@ -2145,6 +2405,7 @@ static void grid_press_cb(lv_event_t * e)
     g_drag_y0  = p.y;
     g_last_px  = p.x;
     g_off_x0   = g_off_x;
+    g_click_guard = g_anim_on ? 1 : 0;   /* 吸附动画中按下只停住翻页，不开应用 */
     g_anim_on  = false;
 }
 
@@ -2160,6 +2421,7 @@ static void grid_pressing_cb(lv_event_t * e)
     int32_t ddx = (int32_t)p.x - (int32_t)g_drag_x0;
     int32_t ddy = (int32_t)p.y - (int32_t)g_drag_y0;
     g_moved = (ddx < 0 ? -ddx : ddx) + (ddy < 0 ? -ddy : ddy);
+    if(g_moved > UI_TAP_SLOP) g_click_guard = 1;
 
     /* 采样速度，松手后靠它判断"快速轻扫" */
     g_vel_x = (int32_t)p.x - (int32_t)g_last_px;
@@ -2174,10 +2436,25 @@ static void grid_pressing_cb(lv_event_t * e)
 /* 松手：按位移/速度决定翻到哪一页，然后吸附过去 */
 static void grid_released_cb(lv_event_t * e)
 {
-    (void)e;
     if(!g_drag_on) return;
     g_drag_on = false;
     if(g_mode != APPS_MODE_GRID) return;
+
+    /* 松手时按总位移兜底判滑动（触摸采样/最后一次 PRESSING 可能没覆盖到） */
+    {
+        lv_indev_t * indev = lv_event_get_indev(e);
+        if(indev == NULL) indev = lv_indev_get_act();
+        if(indev) {
+            lv_point_t p;
+            lv_indev_get_point(indev, &p);
+            int32_t dx = (int32_t)p.x - (int32_t)g_drag_x0;
+            int32_t dy = (int32_t)p.y - (int32_t)g_drag_y0;
+            if(dx < 0) dx = -dx;
+            if(dy < 0) dy = -dy;
+            if(dx + dy > g_moved) g_moved = dx + dy;
+        }
+        if(g_moved > UI_TAP_SLOP) g_click_guard = 1;
+    }
 
     const int32_t base  = -(int32_t)g_page * GRID_PAGE_W;
     const int32_t delta = (int32_t)g_off_x - base;
@@ -2262,12 +2539,11 @@ static void apps_loaded_cb(lv_event_t * e)
     }
 
     if(g_mode == APPS_MODE_GRID) {
+        /* 去掉九宫格逐项弹入缩放动画：每项会创建 transform layer + 过冲混合，
+           进页面卡顿；现在直接落位绘制。 */
         for(uint8_t i = 0; i < APP_CNT; i++) {
             if(g_gi[i].obj) {
                 g_gi[i].fresh = 1;
-                g_gi[i].extra = 256;
-                g_gi[i].lz    = 0;
-                grid_pop_in(i);
             }
         }
         grid_refresh();
@@ -2331,6 +2607,40 @@ static lv_obj_t * make_wheel_item(lv_obj_t * parent, const app_def_t * a, uint8_
     return it;
 }
 
+/* 把网格图标离屏渲染成一张不透明 RGB565 位图并替换成 lv_img：
+   滑动翻页时每帧只需整块 memcpy 贴图，不再重复绘制圆角渐变/阴影/字体。
+   失败则保留原控件（不影响功能）。 */
+static lv_obj_t * grid_snapshot_replace(uint8_t id, lv_obj_t * o)
+{
+    g_gi[id].snap = NULL;
+    g_gi[id].pad  = 0;
+
+    lv_img_dsc_t * dsc = lv_snapshot_take(o, LV_IMG_CF_TRUE_COLOR);
+    if(dsc == NULL || dsc->data == NULL) {
+        if(dsc) lv_snapshot_free(dsc);
+        return o;
+    }
+
+    int16_t pad = (int16_t)(((int32_t)dsc->header.w - GRID_ICON) / 2);
+    if(pad < 0) pad = 0;
+
+    lv_obj_t * parent = lv_obj_get_parent(o);
+    lv_obj_t * img = lv_img_create(parent);
+    lv_img_set_src(img, dsc);
+    lv_obj_set_size(img, dsc->header.w, dsc->header.h);
+    lv_obj_set_pos(img, (lv_coord_t)(g_gi[id].bx - pad),
+                        (lv_coord_t)(g_gi[id].by - pad));
+    lv_obj_add_flag(img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_clear_flag(img, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_ext_click_area(img, 4);
+    lv_obj_add_event_cb(img, app_click_real_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)id);
+
+    lv_obj_del(o);
+    g_gi[id].snap = dsc;
+    g_gi[id].pad  = pad;
+    return img;
+}
+
 /* 应用当前风格：两套容器互斥显示 */
 static void apps_apply_mode(void)
 {
@@ -2392,6 +2702,7 @@ static void build_apps_screen(void)
 
     wheel_init(&wheel_apps, g_wheel_box, APP_PITCH, APP_ITEM_H, APP_CNT,
                APP_ZOOM_MAX, APP_ZOOM_MIN, APP_OPA_MIN, 0x1C1C1E);
+    wheel_apps.keep_fx = 1;         /* 应用轮盘保留环形缩放/淡出特效 */
     wheel_update(&wheel_apps);
 
     /* ---------- 风格二：6 格分页网格（3 列 × 2 行） ---------- */
@@ -2418,11 +2729,14 @@ static void build_apps_screen(void)
         g_gi[i].extra = 256;
         g_gi[i].fresh = 1;
         lv_obj_set_pos(o, g_gi[i].lx, g_gi[i].ly);
+    }
 
-        /* 按住放大、松手回弹，use_data 指向自己的槽位 */
-        lv_obj_add_event_cb(o, app_pressed_cb,  LV_EVENT_PRESSED,    &g_gi[i]);
-        lv_obj_add_event_cb(o, app_released_cb, LV_EVENT_RELEASED,   &g_gi[i]);
-        lv_obj_add_event_cb(o, app_released_cb, LV_EVENT_PRESS_LOST, &g_gi[i]);
+    /* 布局完成后把每个图标预渲染成位图，横向翻页/切换时只贴图 */
+    lv_obj_update_layout(scr_apps);
+    for(uint8_t i = 0; i < APP_CNT; i++) {
+        if(g_gi[i].obj) {
+            g_gi[i].obj = grid_snapshot_replace(i, g_gi[i].obj);
+        }
     }
 
     /* ---------- 底部页点：4 页 ---------- */
@@ -2554,7 +2868,7 @@ static void setting_item_cb(lv_event_t * e)
 {
     const uint8_t id = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
     if(id >= SET_CNT) return;
-    if(wheel_set.drag > 12) return;
+    if(wheel_set.click_guard || wheel_set.drag > UI_TAP_SLOP) return;
 
     switch(settings[id].action) {
     case 1:      /* 闹钟 */
@@ -2717,6 +3031,7 @@ static void build_settings_screen(void)
 
     wheel_init(&wheel_set, cont, SET_PITCH, SET_ITEM_H, SET_CNT,
                SET_ZOOM_MAX, SET_ZOOM_MIN, SET_OPA_MIN, 0x3A3A3C);
+    wheel_set.plain = 1;            /* 设置页改为纯垂直菜单：线性滚动，不做缩放 */
     wheel_update(&wheel_set);
 
     /* 返回键永远在最上层，防止轮盘项/内容盖住点击 */
@@ -2726,32 +3041,113 @@ static void build_settings_screen(void)
 /**********************
  *   4.1 日期与时间设置
  **********************/
-static int dt_hour, dt_min;
+static int dt_year, dt_month, dt_day, dt_hour, dt_min;
+static lv_obj_t * dt_net_btn_lbl;
+static volatile u8 dt_net_state;        /* 0=无结果 2=成功 3=失败 */
+static u8 dt_net_syncing;               /* 1=正在网络同步 */
+static uint32_t dt_net_start_tick;
 
 static void dt_refresh_labels(void)
 {
-    if(dt_val_lbl[0]) lv_label_set_text_fmt(dt_val_lbl[0], "%d", clk_year);
-    if(dt_val_lbl[1]) lv_label_set_text_fmt(dt_val_lbl[1], "%d", clk_month);
-    if(dt_val_lbl[2]) lv_label_set_text_fmt(dt_val_lbl[2], "%d", clk_day);
+    if(dt_val_lbl[0]) lv_label_set_text_fmt(dt_val_lbl[0], "%d", dt_year);
+    if(dt_val_lbl[1]) lv_label_set_text_fmt(dt_val_lbl[1], "%d", dt_month);
+    if(dt_val_lbl[2]) lv_label_set_text_fmt(dt_val_lbl[2], "%d", dt_day);
     if(dt_val_lbl[3]) lv_label_set_text_fmt(dt_val_lbl[3], "%02d", dt_hour);
     if(dt_val_lbl[4]) lv_label_set_text_fmt(dt_val_lbl[4], "%02d", dt_min);
 }
 
-/* 进页面时从当前表盘时间同步一次，避免显示的是打开页面前的旧值 */
+/* 进页面时从当前表盘时间同步一份编辑值；
+   点“确定”前只改编辑值，不改系统时钟，返回/右滑视为放弃修改。 */
 static void dt_sync(void)
 {
     int32_t total = clk_base_min + (int32_t)((lv_tick_get() - clock_base_tick) / 60000);
     total %= 24 * 60;
     if(total < 0) total += 24 * 60;
-    dt_hour = (int)(total / 60);
-    dt_min  = (int)(total % 60);
+    dt_year  = clk_year;
+    dt_month = clk_month;
+    dt_day   = clk_day;
+    dt_hour  = (int)(total / 60);
+    dt_min   = (int)(total % 60);
     dt_refresh_labels();
+}
+
+static void dt_update_net_btn(void)
+{
+    if(dt_net_btn_lbl)
+        lv_label_set_text(dt_net_btn_lbl, dt_net_syncing ? "同步中..." : "网络同步");
+}
+
+static void dt_ntp_worker(void * priv)
+{
+    (void)priv;
+    struct sys_time st;
+    bool ok = clock_ntp_query(&st, 1, 2500);
+    if(ok) ok = clock_rtc_write(&st);
+    if(ok) {
+        printf("[CLOCK] manual NTP sync ok: %04d-%02d-%02d %02d:%02d:%02d\n",
+               st.year, st.month, st.day, st.hour, st.min, st.sec);
+        (void)time(NULL);
+        dt_net_state = 2;
+    } else {
+        printf("[CLOCK] manual NTP sync fail\n");
+        dt_net_state = 3;
+    }
+}
+
+static void dt_net_poll_cb(lv_timer_t * t)
+{
+    if(dt_net_state == 0) {
+        if((uint32_t)(lv_tick_get() - dt_net_start_tick) > 15000) {
+            lv_timer_del(t);
+            dt_net_syncing = 0;
+            dt_update_net_btn();
+            toast_show("同步超时，请检查网络");
+        }
+        return;
+    }
+
+    u8 res = dt_net_state;
+    dt_net_state = 0;
+    lv_timer_del(t);
+    dt_net_syncing = 0;
+    dt_update_net_btn();
+
+    if(res == 2) {
+        clock_poll_rtc();
+        dt_sync();              /* 网络同步后把编辑页数值也刷成最新时间 */
+        toast_show("网络时间已同步");
+    } else {
+        toast_show("同步失败，请检查网络");
+    }
+}
+
+static void dt_net_btn_cb(lv_event_t * e)
+{
+    (void)e;
+    if(dt_net_syncing) return;
+    if(wifi_get_sta_connect_state() != WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
+        toast_show("请先连接 WiFi");
+        return;
+    }
+
+    dt_net_syncing = 1;
+    dt_net_state = 0;
+    dt_net_start_tick = lv_tick_get();
+    dt_update_net_btn();
+    if(thread_fork("dt_ntp", 8, 3 * 1024, 0, NULL, dt_ntp_worker, NULL) != 0) {
+        dt_net_syncing = 0;
+        dt_update_net_btn();
+        toast_show("同步启动失败");
+        return;
+    }
+    lv_timer_create(dt_net_poll_cb, 100, NULL);
 }
 
 static void dt_loaded_cb(lv_event_t * e)
 {
     (void)e;
     dt_sync();
+    dt_update_net_btn();
 }
 
 static void dt_shift(int field, int dir);
@@ -2766,19 +3162,19 @@ static void dt_shift(int field, int dir)
 {
     switch(field) {
     case 0:
-        clk_year += dir;
-        if(clk_year < 2000) clk_year = 2000;
-        if(clk_year > 2099) clk_year = 2099;
+        dt_year += dir;
+        if(dt_year < 2025) dt_year = 2025;   /* 与 RTC / NTP 有效年份下限一致 */
+        if(dt_year > 2099) dt_year = 2099;
         break;
     case 1:
-        clk_month += dir;
-        if(clk_month < 1) clk_month = 12;
-        if(clk_month > 12) clk_month = 1;
+        dt_month += dir;
+        if(dt_month < 1) dt_month = 12;
+        if(dt_month > 12) dt_month = 1;
         break;
     case 2:
-        clk_day += dir;
-        if(clk_day < 1) clk_day = days_in_month(clk_year, clk_month);
-        if(clk_day > days_in_month(clk_year, clk_month)) clk_day = 1;
+        dt_day += dir;
+        if(dt_day < 1) dt_day = days_in_month(dt_year, dt_month);
+        if(dt_day > days_in_month(dt_year, dt_month)) dt_day = 1;
         break;
     case 3:
         dt_hour = (dt_hour + dir + 24) % 24;
@@ -2791,14 +3187,34 @@ static void dt_shift(int field, int dir)
     }
 
     /* 年/月改了，日可能越界 */
-    if(clk_day > days_in_month(clk_year, clk_month)) clk_day = days_in_month(clk_year, clk_month);
-    clk_wday = calc_wday(clk_year, clk_month, clk_day);
-
-    /* 立刻写回表盘：重新定基准，走时从新时间继续 */
-    clk_base_min = (int32_t)(dt_hour * 60 + dt_min);
-    clock_base_tick = lv_tick_get();
-    clock_refresh();
+    if(dt_day > days_in_month(dt_year, dt_month))
+        dt_day = days_in_month(dt_year, dt_month);
     dt_refresh_labels();
+}
+
+/* 点“确定”才真正把编辑值写入系统时钟 + RTC，并给出成功反馈 */
+static void dt_confirm_cb(lv_event_t * e)
+{
+    (void)e;
+
+    if(dt_day > days_in_month(dt_year, dt_month))
+        dt_day = days_in_month(dt_year, dt_month);
+
+    clk_year  = dt_year;
+    clk_month = dt_month;
+    clk_day   = dt_day;
+    clk_wday  = calc_wday(clk_year, clk_month, clk_day);
+    clk_base_min = (int32_t)dt_hour * 60 + dt_min;
+    clock_base_tick = lv_tick_get();
+    clock_last_min = clk_base_min;
+    clock_save_rtc();               /* 写回 RTC，重启/掉电后保留 */
+
+    clock_refresh();
+    clock_seconds_refresh(clock_current_sec());
+    settings_value_refresh();
+
+    toast_show("日期时间已更新");
+    lv_scr_load_anim(scr_settings, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
 }
 
 static lv_obj_t * dt_make_btn(lv_obj_t * parent, int field, int dir)
@@ -2863,8 +3279,8 @@ static void build_datetime_screen(void)
     for(int i = 0; i < 5; i++) {
         lv_obj_t * row = lv_obj_create(scr_datetime);
         lv_obj_remove_style_all(row);
-        lv_obj_set_size(row, 246, 32);
-        lv_obj_set_pos(row, 25, 42 + i * 35);
+        lv_obj_set_size(row, 246, 28);
+        lv_obj_set_pos(row, 25, 40 + i * 31);
         lv_obj_set_style_radius(row, 12, 0);
         lv_obj_set_style_bg_color(row, C_ROW, 0);
         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
@@ -2888,6 +3304,47 @@ static void build_datetime_screen(void)
         lv_obj_t * plus = dt_make_btn(row, i, 1);
         lv_obj_align(plus, LV_ALIGN_RIGHT_MID, -10, 0);
     }
+
+    /* 底部左侧：网络同步按钮（联网时向 NTP 服务器取时间并写入 RTC） */
+    lv_obj_t * net = lv_obj_create(scr_datetime);
+    lv_obj_remove_style_all(net);
+    lv_obj_set_size(net, 116, 28);
+    lv_obj_align(net, LV_ALIGN_BOTTOM_MID, -52, -4);
+    lv_obj_set_style_radius(net, 14, 0);
+    lv_obj_set_style_bg_color(net, C_HL, 0);
+    lv_obj_set_style_bg_opa(net, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(net, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(net, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(net, 6);
+    lv_obj_add_event_cb(net, dt_net_btn_cb, LV_EVENT_CLICKED, NULL);
+    press_feedback(net);
+
+    lv_obj_t * netl = lv_label_create(net);
+    lv_obj_set_style_text_font(netl, &lv_font_watch_20, 0);
+    lv_obj_set_style_text_color(netl, C_WHITE, 0);
+    lv_label_set_text(netl, "网络同步");
+    lv_obj_center(netl);
+    dt_net_btn_lbl = netl;
+
+    /* 底部右侧：“确定”按钮：点击后提交并返回设置页，同时弹出“日期时间已更新”提示 */
+    lv_obj_t * ok = lv_obj_create(scr_datetime);
+    lv_obj_remove_style_all(ok);
+    lv_obj_set_size(ok, 96, 28);
+    lv_obj_align(ok, LV_ALIGN_BOTTOM_MID, 62, -4);
+    lv_obj_set_style_radius(ok, 14, 0);
+    lv_obj_set_style_bg_color(ok, C_ACCENT, 0);
+    lv_obj_set_style_bg_opa(ok, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(ok, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ok, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(ok, 6);
+    lv_obj_add_event_cb(ok, dt_confirm_cb, LV_EVENT_CLICKED, NULL);
+    press_feedback(ok);
+
+    lv_obj_t * okl = lv_label_create(ok);
+    lv_obj_set_style_text_font(okl, &lv_font_watch_20, 0);
+    lv_obj_set_style_text_color(okl, C_WHITE, 0);
+    lv_label_set_text(okl, "确定");
+    lv_obj_center(okl);
 
     dt_sync();
 }
@@ -2941,7 +3398,7 @@ static void cal_shift_month(int dir)
     cal_month += dir;
     if(cal_month < 1)  { cal_month = 12; cal_year--; }
     if(cal_month > 12) { cal_month = 1;  cal_year++; }
-    if(cal_year < 2000) cal_year = 2000;
+    if(cal_year < 2025) cal_year = 2025;
     if(cal_year > 2099) cal_year = 2099;
     cal_refresh();
 }
@@ -2977,6 +3434,7 @@ static void cal_day_cb(lv_event_t * e)
     clk_wday  = calc_wday(clk_year, clk_month, clk_day);
     clk_base_min    = total;              /* 保留当前时分，秒从 0 走 */
     clock_base_tick = lv_tick_get();
+    clock_save_rtc();
 
     clock_refresh();
     settings_value_refresh();
@@ -8744,6 +9202,17 @@ void watch_ui_init(lv_ui * ui)
 {
     gui = ui;
 
+    /* 开机先从 RTC 取时间（上次同步/手动设置会保留）；未校时则保持默认值，
+       等连上 WiFi 后由 NTP 任务更新时间。 */
+    {
+        struct sys_time st;
+        if(clock_rtc_read(&st) && clock_rtc_valid(&st)) {
+            clock_apply_rtc_time(&st, false);
+            printf("[CLOCK] boot RTC: %04d-%02d-%02d %02d:%02d:%02d\n",
+                   st.year, st.month, st.day, st.hour, st.min, st.sec);
+        }
+    }
+
     build_boot_screen();
     build_clock_screen();
     build_apps_screen();
@@ -8780,6 +9249,11 @@ void watch_ui_init(lv_ui * ui)
     /* 真实 WiFi 状态同步（状态栏 / 设置页 / WiFi 页） */
     wifi_status_poll_cb(NULL);
     lv_timer_create(wifi_status_poll_cb, 500, NULL);
+
+    /* 联网后自动校时（写入 RTC，clock_tick_cb 每秒轮询同步到 UI） */
+    os_sem_create(&clock_ntp_lock, 1);
+    clock_ntp_lock_ready = 1;
+    thread_fork("clock_ntp", 8, 3 * 1024, 0, NULL, clock_ntp_sync_task, NULL);
 
     /* 经典蓝牙作为音源：延时到 btstack_init 完成后再打开可发现/回连 */
     lv_timer_create(bt_enable_cb, 3000, NULL);

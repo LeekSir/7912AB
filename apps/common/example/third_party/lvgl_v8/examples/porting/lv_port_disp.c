@@ -124,8 +124,11 @@ void lv_port_disp_init(void)
 #if LVGL_DIRECT_FB
     /* 持久整屏显存 + direct_mode：
        LVGL 只把本轮脏区域按绝对坐标画进这块显存（保留局部重绘的渲染性能），
-       flush_cb 在最后一块脏区域才等 TE 并整帧推送，一次面板刷新只写一整帧，
-       多个脏区域不会跨帧写入，拖动时不再撕裂。 */
+       flush_cb 在最后一块脏区域才等 TE 转换并推送。
+       注意：面板必须保持原生竖屏扫描（MADCTL 不带 MV），横屏 296x240 的脏行带
+       在 flush 时转置成原生 240x296 布局再按行推送，写入顺序与面板栅极扫描顺序一致，
+       TE 同步才能真正消除撕裂；若用 MADCTL MV 让面板硬件横屏，写/读方向互相垂直，
+       TE 无效，会出现斜向撕裂/像素条拼接。 */
     static lv_color_t buf_direct[MY_DISP_HOR_RES * MY_DISP_VER_RES] __attribute__((aligned(4)));
     static lv_disp_draw_buf_t draw_buf_dsc_direct;
     lv_disp_draw_buf_init(&draw_buf_dsc_direct, buf_direct, NULL, NULL,
@@ -289,44 +292,96 @@ static void disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_
     static u32 te_wait_acc;
     static u32 te_wait_cnt;
     static u32 te_timeout_cnt;
-#if LVGL_DIRECT_FB
-    static lv_coord_t dirty_y1;
-    static lv_coord_t dirty_y2;
-    static u8 dirty_any;
-#endif
     u32 t0;
 
     if (disp_flush_enabled) {
 #if LVGL_DIRECT_FB
         lv_disp_draw_buf_t *draw_buf = lv_disp_get_draw_buf(_lv_refr_get_disp_refreshing());
+        /* 双缓冲转置缓冲：一块给正在进行的 SPI DMA 发送，另一块给下一帧转置，
+           这样渲染下一帧 + 转置可以与上一帧 14ms 的 SPI 传输重叠。
+           每块最多整屏 296x240（与显存同尺寸）。 */
+        static lv_color_t buf_native[2][MY_DISP_HOR_RES * MY_DISP_VER_RES] __attribute__((aligned(4)));
+        static u8 native_cur;
         (void)color_p;
 
-        /* 记录本轮刷新所有脏区域的纵向并集：最后一块才等 TE，把并集行带整宽推送。
-           持久显存里未改动行本来就是最新画面，只推脏行减少 SPI 时间。 */
-        {
-            lv_coord_t ay1 = (area->y1 < 0) ? 0 : area->y1;
-            lv_coord_t ay2 = (area->y2 >= MY_DISP_VER_RES) ? (MY_DISP_VER_RES - 1) : area->y2;
-            if (!dirty_any) {
-                dirty_y1 = ay1;
-                dirty_y2 = ay2;
-                dirty_any = 1;
-            } else {
-                if (ay1 < dirty_y1) dirty_y1 = ay1;
-                if (ay2 > dirty_y2) dirty_y2 = ay2;
-            }
-        }
-
-        /* direct_mode 显存是整屏持久帧：前几块脏区域只画进显存，
-           最后一块刷完才等 TE 整帧/整带推屏（一次窗口写入，避免多区域跨帧撕裂） */
+        /* direct_mode 下 flush_cb 的 area 参数是整屏 buf_area，不是真实脏区；
+           直接取本轮 inv_areas 求脏矩形并集，最后一块脏区域才等 TE 推送。
+           持久显存里未改动区域本来就是最新画面，只推脏矩形减少转置和 SPI 时间。 */
         if (draw_buf->flushing_last) {
-            lv_coord_t y1 = dirty_any ? dirty_y1 : 0;
-            lv_coord_t y2 = dirty_any ? dirty_y2 : (MY_DISP_VER_RES - 1);
-            char *fb = (char *)draw_buf->buf_act;
+            lv_coord_t x1 = 0, y1 = 0;
+            lv_coord_t x2 = MY_DISP_HOR_RES - 1, y2 = MY_DISP_VER_RES - 1;
             u8 te_ok = 0;
+            u8 do_push = 0;
+            u8 any = 0;
+            lv_coord_t v1 = 0, v2 = 0;
+            u32 len = 0;
+            lv_disp_t *d = _lv_refr_get_disp_refreshing();
 
-            dirty_any = 0;
+            if (d != NULL && d->inv_p > 0) {
+                for (uint16_t i = 0; i < d->inv_p; i++) {
+                    const lv_area_t *a = &d->inv_areas[i];
+                    if (a->x2 < 0 || a->x1 >= MY_DISP_HOR_RES ||
+                        a->y2 < 0 || a->y1 >= MY_DISP_VER_RES) {
+                        continue;
+                    }
+                    lv_coord_t ax1 = (a->x1 < 0) ? 0 : a->x1;
+                    lv_coord_t ax2 = (a->x2 >= MY_DISP_HOR_RES) ? (MY_DISP_HOR_RES - 1) : a->x2;
+                    lv_coord_t ay1 = (a->y1 < 0) ? 0 : a->y1;
+                    lv_coord_t ay2 = (a->y2 >= MY_DISP_VER_RES) ? (MY_DISP_VER_RES - 1) : a->y2;
+                    if (!any) {
+                        x1 = ax1; x2 = ax2; y1 = ay1; y2 = ay2;
+                        any = 1;
+                    } else {
+                        if (ax1 < x1) x1 = ax1;
+                        if (ax2 > x2) x2 = ax2;
+                        if (ay1 < y1) y1 = ay1;
+                        if (ay2 > y2) y2 = ay2;
+                    }
+                }
+            } else {
+                any = 1;        /* 无脏区列表（异常兜底）：按整屏推送 */
+            }
+
+            if (!any) {         /* 所有脏区都在屏外：不推屏 */
+                x1 = 0; x2 = -1; y1 = 0; y2 = -1;
+            }
+            if (x1 < 0) x1 = 0;
+            if (x2 >= MY_DISP_HOR_RES) x2 = MY_DISP_HOR_RES - 1;
             if (y1 < 0) y1 = 0;
             if (y2 >= MY_DISP_VER_RES) y2 = MY_DISP_VER_RES - 1;
+
+            /* 横屏脏矩形 x1..x2, y1..y2 → 原生竖屏 u = y1..y2, v = 295-x2 .. 295-x1。
+               先在等 TE 之前完成转置和开窗，TE 后只剩启动 DMA，不浪费写入窗口。 */
+            t0 = timer_get_ms();
+            if (y2 >= y1 && x2 >= x1) {
+                const lv_color_t *fb = (const lv_color_t *)draw_buf->buf_act;
+                lv_color_t *dst = buf_native[native_cur];
+                v1 = MY_DISP_HOR_RES - 1 - x2;
+                v2 = MY_DISP_HOR_RES - 1 - x1;
+
+                /* 按 v 行主序转置：每行 u 方向连续，和面板原生栅极扫描顺序一致 */
+                for (lv_coord_t v = v1; v <= v2; v++) {
+                    const lv_color_t *col = fb + (MY_DISP_HOR_RES - 1 - v);
+                    lv_coord_t y = y1;
+                    for (; y + 1 <= y2; y += 2) {
+                        dst[0] = col[(u32)y * MY_DISP_HOR_RES];
+                        dst[1] = col[(u32)(y + 1) * MY_DISP_HOR_RES];
+                        dst += 2;
+                    }
+                    if (y <= y2) {
+                        *dst++ = col[(u32)y * MY_DISP_HOR_RES];
+                    }
+                }
+                len = (u32)(y2 - y1 + 1) * (u32)(v2 - v1 + 1) * sizeof(lv_color_t);
+                do_push = 1;
+
+                /* 等上一帧异步 DMA 完成，然后提前发窗口命令（不等 TE） */
+                lcd_lvgl_wait_done();
+                if (lcd_lvgl_async_supported()) {
+                    lcd_lvgl_set_window(y1, y2, v1, v2);
+                }
+            }
+            flush_ms_acc += timer_get_ms() - t0;
 
             t0 = timer_get_ms();
 #if LVGL_WAIT_TE
@@ -337,9 +392,14 @@ static void disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_
             if (!te_ok) te_timeout_cnt++;
 
             t0 = timer_get_ms();
-            if (y2 >= y1) {
-                fb += (u32)y1 * MY_DISP_HOR_RES * sizeof(lv_color_t);
-                lcd_lvgl_full(0, MY_DISP_HOR_RES - 1, y1, y2, fb);
+            if (do_push) {
+                if (lcd_lvgl_async_supported()) {
+                    /* 启动数据 DMA 后立即返回，LVGL 可并行渲染下一帧 */
+                    lcd_lvgl_write_async((u8 *)buf_native[native_cur], len);
+                } else {
+                    lcd_lvgl_full(y1, y2, v1, v2, (char *)buf_native[native_cur]);
+                }
+                native_cur ^= 1;
             }
             flush_ms_acc += timer_get_ms() - t0;
             flush_cnt++;
@@ -350,11 +410,12 @@ static void disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_
                 ++fps_cnt;
                 u32 tdiff = time_lapse(&time_lapse_hdl, 1000);
                 if (tdiff) {
-                    printf("lv draw %d fps, flush %dms/%d avg %dms, te %dms to %d/%d\n",
+                    printf("lv draw %d fps, flush %dms/%d avg %dms, te %dms to %d/%d, band %dx%d\n",
                            fps_cnt * 1000 / (int)tdiff, (int)flush_ms_acc, (int)flush_cnt,
                            flush_cnt ? (int)(flush_ms_acc / flush_cnt) : 0,
                            te_wait_cnt ? (int)(te_wait_acc / te_wait_cnt) : 0,
-                           (int)te_timeout_cnt, (int)te_wait_cnt);
+                           (int)te_timeout_cnt, (int)te_wait_cnt,
+                           (int)(y2 - y1 + 1), (int)(v2 - v1 + 1));
                     fps_cnt = 0;
                     flush_ms_acc = 0;
                     flush_cnt = 0;

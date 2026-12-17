@@ -80,7 +80,10 @@ const u8 IPV4_ADDR_CONFLICT_DETECT = 1;  //开启静态ip冲突检测
 const u8 IPV4_ADDR_CONFLICT_DETECT = 0;
 #endif
 
-const u8 ntp_get_time_init = 1;	//连上网后调用ntp向ntp_host列表所有服务器获取时间, 0为关闭, 1为开启
+/* 本工程由表盘 UI 的 clock_ntp_sync_task 统一校时（阿里/腾讯 NTP + 写 RTC + UI 刷新），
+   关闭 SDK lwIP 自带的自动 NTP：避免 s2*.time.edu.cn 与自定义 NTP 并发调用
+   gethostbyname（lwIP 的 hostent 静态存储非线程安全）以及 RTC 写入冲突。 */
+const u8 ntp_get_time_init = 0;	//连上网后调用ntp向ntp_host列表所有服务器获取时间, 0为关闭, 1为开启
 const u32 rtc_update_interval = 0; //每经过设置的时间间隔后会通过ntp对rtc进行校准, 单位毫秒
 
 const u8 CONFIG_SDIO_SLAVE_MODE = 0; //wifi模块作为sdio从机

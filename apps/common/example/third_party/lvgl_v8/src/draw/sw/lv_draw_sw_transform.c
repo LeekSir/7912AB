@@ -68,6 +68,9 @@ static void argb_and_rgb_aa(const uint8_t *src, lv_coord_t src_w, lv_coord_t src
 /**********************
  *  STATIC VARIABLES
  **********************/
+/* 由 UI 在快速滑动期间置 1：缩放/旋转混合走最近邻（argb_no_aa），
+   只影响 transform 混合本身，不影响对象层内文字/圆角的抗锯齿绘制。 */
+volatile uint8_t lv_sw_transform_no_aa;
 
 /**********************
  *      MACROS
@@ -125,7 +128,7 @@ void lv_draw_sw_transform(lv_draw_ctx_t *draw_ctx, const lv_area_t *dest_area, c
         int32_t xs_ups = xs1_ups + 0x80;
         int32_t ys_ups = ys1_ups + 0x80;
 
-        if (draw_dsc->antialias == 0) {
+        if (draw_dsc->antialias == 0 || lv_sw_transform_no_aa) {
             switch (cf) {
             case LV_IMG_CF_TRUE_COLOR_ALPHA:
                 argb_no_aa(src_buf, src_w, src_h, src_stride, xs_ups, ys_ups, xs_step_256, ys_step_256, dest_w, cbuf, abuf);

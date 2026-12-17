@@ -96,7 +96,7 @@
 #define LV_DISP_DEF_REFR_PERIOD 1 //30      /*[ms]*/ //使用lvgl线程配置最低优先级全占据cpu的方法
 
 /*Input device read period in milliseconds*/
-#define LV_INDEV_DEF_READ_PERIOD 10 //30    /*[ms]*/
+#define LV_INDEV_DEF_READ_PERIOD 5 //30    /*[ms]*/
 
 /*Use a custom tick source that tells the elapsed time in milliseconds.
  *It removes the need to manually update the tick with `lv_tick_inc()`)*/

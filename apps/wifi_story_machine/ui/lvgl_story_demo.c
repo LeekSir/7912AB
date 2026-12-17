@@ -64,6 +64,17 @@ static void lvgl_demo_task(void *priv)
         while (1) {
             u32 time_till_next = lv_timer_handler();
 
+            /* 有脏区就立即刷新：msleep 最小粒度是 1 个 10ms tick，若等
+               refr_timer(1ms) 下一轮再刷，会在输入事件和渲染之间白白插入 10ms 延迟；
+               这里在同一轮 handler 内把本轮输入/动画产生的脏区马上渲染并启动推屏，
+               使滑动跟手响应。 */
+            {
+                lv_disp_t *d = lv_disp_get_default();
+                if(d != NULL && d->inv_p) {
+                    lv_refr_now(d);
+                }
+            }
+
             if (!bl_on) {
                 /* 第一帧推屏后再开背光（原 UI 也是这么做的），
                    否则会先闪一屏花点 */
@@ -92,7 +103,11 @@ static void lvgl_demo_task(void *priv)
 
 void lvgl_story_demo_init(void)
 {
-    thread_fork("lvgl_demo", 1, 8 * 1024, 0, 0, lvgl_demo_task, NULL);
+    /* 原先优先级 1（几乎最低）：主界面常驻 KWS(aisp=3)、aec_mix=4、WiFi(10)、
+       音频(12~16) 都会抢占 LVGL，滑动时被切碎掉帧。提到 6：
+       高于 KWS/aisp(3)、aec_mix(4)、audio_input(5)，低于 WiFi/系统定时器(7~10)
+       和音频实时任务(12~16/28)、触摸采样(29)；每轮渲染后仍 msleep 让出 CPU。 */
+    thread_fork("lvgl_demo", 6, 8 * 1024, 0, 0, lvgl_demo_task, NULL);
 }
 
 #endif /* CONFIG_STORY_UI_LVGL_DEMO */
