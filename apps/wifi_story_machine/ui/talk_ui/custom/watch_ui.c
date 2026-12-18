@@ -1036,6 +1036,9 @@ static void kws_ensure_open(void)
 {
     const uint32_t now = lv_tick_get();
 
+    /* 静音时不开 KWS，避免“已静音但麦克风仍在收音” */
+    if(ui_st.mic_muted) return;
+
     if(app_kws_running && aisp_is_ready()) {
         kws_retry_cnt = 0;      /* 成功后清零，后续偶发重开仍允许重试 */
         return;
@@ -1047,7 +1050,9 @@ static void kws_ensure_open(void)
         if(kws_retry_cnt >= 10) return;
         if(now - kws_last_try < 1500) return;
         kws_retry_cnt++;
+#if CONFIG_STORY_KWS_LEVEL_LOG
         printf("WATCH_UI: kws not ready, reopen (%u)\n", (unsigned)kws_retry_cnt);
+#endif
     } else if(!app_kws_running) {
         /* aisp_open 上一次直接失败（如 audio_server 未就绪）：每秒重试 */
         if(now - kws_last_try < 1500) return;
@@ -1055,7 +1060,9 @@ static void kws_ensure_open(void)
     kws_last_try = now;
 
     int r = aisp_open(16000);
+#if CONFIG_STORY_KWS_LEVEL_LOG
     printf("WATCH_UI: kws open ret=%d ready=%d\n", r, aisp_is_ready());
+#endif
     if(r >= 0) {
         app_kws_running = 1;
         kws_open_tick = now;
@@ -1975,13 +1982,14 @@ static void build_clock_screen(void)
     lv_obj_set_ext_click_area(notif_dot, 14);
     lv_obj_add_event_cb(notif_dot, notif_dot_cb, LV_EVENT_CLICKED, NULL);
 
-    /* --- 主页时间旁的小闹钟图标（有开启的闹钟才显示）
-     * 挂在屏幕而不是表盘 1 上：三套表盘切换时都要能看到闹钟状态。 --- */
+    /* --- 主页小闹钟图标（有开启的闹钟才显示）
+     * 挂在屏幕而不是表盘 1 上：三套表盘切换时都要能看到闹钟状态。
+     * 放在左上角与状态栏同一行，避免和右侧 WiFi/蓝牙/Mic/电量挤在一起。 --- */
     clock_alarm_ic = lv_label_create(scr_clock);
     lv_obj_set_style_text_font(clock_alarm_ic, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(clock_alarm_ic, UI_ORANGE, 0);
     lv_label_set_text(clock_alarm_ic, LV_SYMBOL_BELL);
-    lv_obj_align(clock_alarm_ic, LV_ALIGN_TOP_MID, 72, 26);
+    lv_obj_align(clock_alarm_ic, LV_ALIGN_TOP_LEFT, UI_SAFE_LR, 12);
 
     /* --- 顶部状态栏：WiFi / 蓝牙 / Mic / 电量 --- */
     speaker_statusbar(scr_clock);
@@ -2894,6 +2902,11 @@ static void setting_item_cb(lv_event_t * e)
         if(ui_st.mic_muted && ai_talking) {
             story_voice_stop_talk();
             ai_talking = 0;
+        }
+        if(ui_st.mic_muted) {
+            ai_kws_suspend();               /* 静音时停 KWS，避免后台仍收音 */
+        } else if(lv_scr_act() != scr_ai || ai_state == AI_IDLE) {
+            ai_kws_resume();
         }
         settings_value_refresh();
         speaker_statusbar_refresh();
@@ -6446,6 +6459,11 @@ static void cc_btn_cb(lv_event_t * e)
             story_voice_stop_talk();
             ai_talking = 0;
         }
+        if(ui_st.mic_muted) {
+            ai_kws_suspend();               /* 静音时停 KWS，避免后台仍收音 */
+        } else if(lv_scr_act() != scr_ai || ai_state == AI_IDLE) {
+            ai_kws_resume();
+        }
         b->on = ui_st.mic_muted ? 1 : 0;
         speaker_statusbar_refresh();
         settings_value_refresh();
@@ -7797,7 +7815,8 @@ static void build_music_screen(void)
     lv_obj_set_style_pad_hor(mus_src_tag, 8, 0);
     lv_obj_set_style_pad_ver(mus_src_tag, 1, 0);
     lv_label_set_text(mus_src_tag, "蓝牙");
-    lv_obj_align(mus_src_tag, LV_ALIGN_TOP_RIGHT, -20, 24);
+    /* 放到状态栏下方，避免和右上角状态栏的 Mic / 电量图标重叠 */
+    lv_obj_align(mus_src_tag, LV_ALIGN_TOP_RIGHT, -UI_SAFE_LR, 32);
 
     /* 封面：渐变圆 + 外发光 + 轻微呼吸 */
     mus_cover = lv_obj_create(scr_music);
@@ -8040,20 +8059,28 @@ static void ai_kws_suspend(void)
     aisp_suspend();
     if(!ai_kws_suspended) {
         ai_kws_suspended = 1;
+#if CONFIG_STORY_KWS_LEVEL_LOG
         printf("WATCH_UI: kws suspend for talk\n");
+#endif
     }
 }
 
 static void ai_kws_resume(void)
 {
     if(!app_kws_running) return;
+    if(ui_st.mic_muted) return;
 
     /* 同理，唤醒可能已经被 jlkws 自己 suspend 过，本地 flag 未必置位；
        aisp_resume() 幂等，直接调即可。 */
-    aisp_resume();
     if(ai_kws_suspended) {
         ai_kws_suspended = 0;
+#if CONFIG_STORY_KWS_LEVEL_LOG
         printf("WATCH_UI: kws resume\n");
+#endif
+    }
+    /* 模型没就绪时不提前开编码器；就绪后由 aisp_task / wake_poll 恢复 */
+    if(aisp_is_ready()) {
+        aisp_resume();
     }
 }
 
@@ -8113,10 +8140,15 @@ static int ai_start_talk_now(void)
     if (story_voice_get_state() != STORY_VOICE_STATE_READY) {
         return -1;
     }
+    if (ui_st.mic_muted) {
+        return -1;
+    }
 
     ai_kws_suspend();
+#if CONFIG_STORY_KWS_LEVEL_LOG
     printf("WATCH_UI: start talk (kws=%d suspended=%d beep=%d)\n",
            (int)app_kws_running, (int)ai_kws_suspended, (int)ai_listen_beep);
+#endif
     int ret = ai_listen_beep ? story_voice_start_talk_beep() : story_voice_start_talk();
     if (ret == 0) {
         ai_listen_beep = 0;
@@ -8162,11 +8194,15 @@ static void ai_voice_poll_cb(lv_timer_t * t)
         if (ai_state == AI_LISTEN) {
             /* 已请求收音且 agent 就绪：自动开麦进入「在听」 */
             if (!ai_talking && ai_start_talk_now() == 0) {
+#if CONFIG_STORY_KWS_LEVEL_LOG
                 printf("WATCH_UI: talk start (auto)\n");
+#endif
             }
         } else if (ai_state == AI_THINK || ai_state == AI_REPLY) {
             /* 回答播放结束（或本轮没有语音回答）：回到静止等待，云端连接保留 */
+#if CONFIG_STORY_KWS_LEVEL_LOG
             printf("WATCH_UI: answer done -> idle\n");
+#endif
             ai_voice_back_to_idle();
         }
         break;
@@ -8259,7 +8295,9 @@ void watch_ui_ai_open(void)
     ai_poll_start();
 
     if(start_on_open) {
+#if CONFIG_STORY_KWS_LEVEL_LOG
         printf("WATCH_UI: open by wake word -> listen\n");
+#endif
         ai_request_listen(1);
     } else {
         printf("WATCH_UI: open by touch -> idle\n");
@@ -9117,7 +9155,11 @@ void watch_ui_wake_word_detected(void)
 /* jlkws 唤醒词回调（运行在 KWS 任务里）：只置位，不直接碰 LVGL */
 void app_wake_word_detected(int ret)
 {
+#if CONFIG_STORY_KWS_LEVEL_LOG
     printf("WATCH_UI: wake callback ret=%d\n", ret);
+#else
+    (void)ret;
+#endif
     wake_word_req = 1;
 }
 
@@ -9128,7 +9170,7 @@ static void wake_poll_cb(lv_timer_t * t)
     /* 对话页提示同步 KWS 实际状态：模型没起来时明确显示未就绪，便于现场判断 */
     if(ai_wake_hint) {
         static uint8_t hint_on = 0xFF;
-        uint8_t on = (app_kws_running && aisp_is_ready()) ? 1 : 0;
+        uint8_t on = (app_kws_running && aisp_is_ready() && !ui_st.mic_muted) ? 1 : 0;
         if(on && ai_state == AI_IDLE && !aisp_is_enc_open()) on = 0;
         if(on != hint_on) {
             hint_on = on;
@@ -9144,14 +9186,16 @@ static void wake_poll_cb(lv_timer_t * t)
     if(!wake_word_req) {
         /* 升级期间不要重开/恢复 KWS，避免占 CPU 和 MIC */
         if(ota_step_busy()) return;
+        /* 允许 KWS 运行的条件：没静音、没被上层挂起；对话页只在静止等待时跑 */
+        const int kws_can_run = !ui_st.mic_muted && !ai_kws_suspended &&
+                                (act != scr_ai || (ai_real && ai_state == AI_IDLE));
         /* 对齐旧豆包页 wf_wake_poll：空闲时周期性 aisp_resume()（幂等），
            防止被其他模块 suspend 后一直不再开麦。对话页内由 ai_voice_poll_cb 管。 */
         /* 开机动画结束后：open 失败或模型没起来时自动重试 */
-        if(act != scr_boot && (!app_kws_running || !aisp_is_ready())) {
+        if(kws_can_run && act != scr_boot && (!app_kws_running || !aisp_is_ready())) {
             kws_ensure_open();
         }
-        if(app_kws_running && !ai_kws_suspended &&
-           (act != scr_ai || (ai_real && ai_state == AI_IDLE))) {
+        if(kws_can_run && app_kws_running && aisp_is_ready()) {
             aisp_resume();
         }
         return;
@@ -9170,7 +9214,9 @@ static void wake_poll_cb(lv_timer_t * t)
         return;
     }
 
+#if CONFIG_STORY_KWS_LEVEL_LOG
     printf("WATCH_UI: wake word -> ai open\n");
+#endif
     ai_wake_start = 1;
     watch_ui_ai_open();
 }

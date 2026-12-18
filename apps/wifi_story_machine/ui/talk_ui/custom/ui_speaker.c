@@ -133,23 +133,25 @@ lv_obj_t * speaker_statusbar(lv_obj_t * parent)
     sb_widgets_t * w = &sb_list[sb_cnt++];
     memset(w, 0, sizeof(*w));
 
+    /* 四个图标等距排成一行：整体比原来右移 6px（右侧仍留 20px），
+       避免 4 字页面标题（无线网络/闹钟铃声）右边缘碰到 WiFi 图标 */
     w->wifi = lv_label_create(bar);
     lv_obj_set_style_text_font(w->wifi, &lv_font_montserrat_14, 0);
     lv_label_set_text(w->wifi, LV_SYMBOL_WIFI);
-    lv_obj_align(w->wifi, LV_ALIGN_RIGHT_MID, -92, 0);
+    lv_obj_align(w->wifi, LV_ALIGN_RIGHT_MID, -86, 0);
 
     w->bt = lv_label_create(bar);
     lv_obj_set_style_text_font(w->bt, &lv_font_montserrat_14, 0);
     lv_label_set_text(w->bt, LV_SYMBOL_BLUETOOTH);
-    lv_obj_align(w->bt, LV_ALIGN_RIGHT_MID, -72, 0);
+    lv_obj_align(w->bt, LV_ALIGN_RIGHT_MID, -66, 0);
 
     mic_icon_make(bar, w);
-    lv_obj_align(w->mic_box, LV_ALIGN_RIGHT_MID, -50, 0);
+    lv_obj_align(w->mic_box, LV_ALIGN_RIGHT_MID, -44, 0);
 
     w->batt = lv_label_create(bar);
     lv_obj_set_style_text_font(w->batt, &lv_font_montserrat_14, 0);
     lv_label_set_text(w->batt, LV_SYMBOL_BATTERY_3);
-    lv_obj_align(w->batt, LV_ALIGN_RIGHT_MID, -26, 0);
+    lv_obj_align(w->batt, LV_ALIGN_RIGHT_MID, -20, 0);
 
     sb_last_valid = 0;          /* 新增了一条状态栏，必须整体重刷一次 */
     speaker_statusbar_refresh();

@@ -375,6 +375,11 @@
    这里显式覆盖为 JLKWS，避免依赖头文件包含顺序。 */
 #undef CONFIG_ASR_ALGORITHM
 #define CONFIG_ASR_ALGORITHM                    JLKWS_ALGORITHM
+/* KWS 调试日志（10s 峰值/帧率/回调速率、enc open、wake 详情等）：
+ * 日常使用关闭，排查唤醒问题时改成 1 重新编译。 */
+#ifndef CONFIG_STORY_KWS_LEVEL_LOG
+#define CONFIG_STORY_KWS_LEVEL_LOG              0
+#endif
 /* KWS 唤醒峰值门限（0~32767，取最近 1s 窗口峰值）：
  * 越大越不灵敏、误唤醒越少；远场唤醒差可降到 400/300。 */
 #define CONFIG_STORY_KWS_PEAK_GATE              300

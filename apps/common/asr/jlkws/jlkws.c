@@ -59,7 +59,7 @@ static int kws_peak_win_idx;
 /* 10s 打印一次最大单帧峰值，用于判断远场是信号太小还是模型没识别：
  * 正常说话应明显高于环境底噪（静音一般 <200）。 */
 #ifndef CONFIG_STORY_KWS_LEVEL_LOG
-#define CONFIG_STORY_KWS_LEVEL_LOG  1
+#define CONFIG_STORY_KWS_LEVEL_LOG  0   /* 需要看峰值/帧率/回调诊断时置 1 */
 #endif
 #if CONFIG_STORY_KWS_LEVEL_LOG
 static u32 kws_meter_cnt;
@@ -100,7 +100,8 @@ static volatile int aisp_enc_open;
    aisp_open 只允许在旧任务确实退出后才重新 fork，防止模型加载偏慢时
    kws_ensure_open 的超时重开把同一个静态实例重复初始化。 */
 static volatile int aisp_task_dead;
-volatile uint8_t kws_first_frame = 1;
+/* 1=上层要求暂停（对话开麦/OTA/静音）：模型加载完成时不要自动 resume 抢 MIC */
+static volatile int aisp_suspend_req;
 
 int aisp_is_ready(void)
 {
@@ -158,8 +159,10 @@ static int aisp_kws_model_init(int model, void **kws_out, u8 **private_out, u8 *
     void *kws;
 
     jl_far_kws_model_get_heap_size(model, &model_size, &private_heap_size, &share_heap_size);
+#if CONFIG_STORY_KWS_LEVEL_LOG
     printf("[KWS] model=%d size=%d private=%d share=%d\n",
            model, model_size, private_heap_size, share_heap_size);
+#endif
 
     private_heap = zalloc(private_heap_size);
     if (!private_heap) {
@@ -307,7 +310,9 @@ static void aisp_task(void *priv)
         goto __exit;
     }
     aisp_ready = 1;
+#if CONFIG_STORY_KWS_LEVEL_LOG
     printf("[KWS] model ready\n");
+#endif
 
 #if AEC_DATA_TO_SD
     extern int storage_device_ready(void);
@@ -331,7 +336,11 @@ static void aisp_task(void *priv)
     thread_fork("aec_mix_data_to_sd", 4, 256 * 1024, 0, 0, aec_mix_data_to_sd, NULL);
 #endif
 
-    aisp_resume();
+    /* 上层在模型初始化期间可能已经要求暂停（进对话开麦/OTA/静音），
+       此时不能自动开麦抢 MIC0；等上层显式 aisp_resume() 再开。 */
+    if (!aisp_suspend_req) {
+        aisp_resume();
+    }
 
     while (1) {
         if (__this->exit_flag) {
@@ -407,25 +416,33 @@ static void aisp_task(void *priv)
                     }
                 }
                 if (win_peak > CONFIG_STORY_KWS_PEAK_GATE) {
+#if CONFIG_STORY_KWS_LEVEL_LOG
                     printf("[KWS] wake word ret=%d peak=%d win_peak=%u\n",
                            ret, peak, win_peak);
+#endif
                     aisp_suspend();
                     app_wake_word_detected(ret);
                     jl_far_kws_model_reset(kws);
                     continue;
                 }
-                /* 模型命中但峰值没过门限：也打印，便于区分模型没识别 vs 门限太高 */
+                /* 模型命中但峰值没过门限 */
+#if CONFIG_STORY_KWS_LEVEL_LOG
                 printf("[KWS] wake low peak ret=%d peak=%d win_peak=%u gate=%d\n",
                        ret, peak, win_peak, CONFIG_STORY_KWS_PEAK_GATE);
+#endif
                 jl_far_kws_model_reset(kws);
             } else if (ret >= 0 && ret < 4) {
-                /* 库约定 0/1 不会出现（映射后应为 2..10）；若出现说明返回码又对不上 */
+                /* 库约定 0/1 不会出现（映射后应为 2..10） */
+#if CONFIG_STORY_KWS_LEVEL_LOG
                 printf("[KWS] unexpected ret=%d peak=%d\n", ret, peak);
+#endif
             }
         }
 
         if (ret >= 4) {
-            printf("++++++++++++++++++ %d ++++++++++++++++++\n", ret);
+#if CONFIG_STORY_KWS_LEVEL_LOG
+            printf("[KWS] cmd ret=%d\n", ret);
+#endif
 #if AEC_DATA_TO_SD
             if (__this->mic_enc) {
                 union audio_req req = {0};
@@ -495,7 +512,9 @@ static void aisp_task(void *priv)
 
         /* 临时授权帧数到限前重建模型，清掉库内 frame_sum 计数 */
         if (kws_frames >= CONFIG_STORY_KWS_REINIT_FRAMES) {
+#if CONFIG_STORY_KWS_LEVEL_LOG
             printf("[KWS] model reinit after %u frames (temp license limit)\n", kws_frames);
+#endif
             kws_frames = 0;
             if (kws) {
                 jl_far_kws_model_free(kws);
@@ -516,7 +535,9 @@ static void aisp_task(void *priv)
             memset(kws_peak_win, 0, sizeof(kws_peak_win));
             kws_peak_win_idx = 0;
             cbuf_clear(&__this->mic_cbuf);
+#if CONFIG_STORY_KWS_LEVEL_LOG
             printf("[KWS] model reinit ok\n");
+#endif
         }
 
 #if (defined CONFIG_SXY_QYAI_ENABLE)
@@ -584,19 +605,6 @@ static int aisp_vfs_fwrite(void *file, void *data, u32 len)
 {
     cbuffer_t *cbuf = (cbuffer_t *)file;
 
-    extern volatile uint8_t kws_first_frame;
-    if (kws_first_frame) {
-        kws_first_frame = 0;
-        int peak = 0;
-        const s16 *p = (const s16 *)data;
-        for (u32 i = 0; i < len / 2; i++) {
-            int v = p[i];
-            if (v < 0) v = -v;
-            if (v > peak) peak = v;
-        }
-        printf("[KWS] mic first frame %u bytes peak %d\n", (unsigned)len, peak);
-    }
-
 #if CONFIG_STORY_KWS_LEVEL_LOG
     kws_cb_win_cnt++;
     kws_cb_win_bytes += len;
@@ -611,14 +619,15 @@ static int aisp_vfs_fwrite(void *file, void *data, u32 len)
     }
 #endif
 
-    u32 wlen = cbuf_write(cbuf, data, len);
-    if (wlen != len) {
+    /* 缓冲不足时丢弃本帧：保留已有连续音频，避免 cbuf_write 写半帧导致错位；
+       之前清空整个 buffer 并打印 busy! 会在任务被抢占时刷屏 */
+    if (!cbuf_is_write_able(cbuf, len)) {
 #if CONFIG_STORY_KWS_LEVEL_LOG
         kws_drop_cnt++;
 #endif
-        cbuf_clear(&__this->mic_cbuf);
-        puts("busy!\n");
+        return len;
     }
+    cbuf_write(cbuf, data, len);
     os_sem_set(&__this->sem, 0);
     os_sem_post(&__this->sem);
 
@@ -682,6 +691,7 @@ void aisp_suspend(void)
 {
     union audio_req req = {0};
 
+    aisp_suspend_req = 1;
     if (!__this->mic_enc || !__this->run_flag) {
         return;
     }
@@ -692,7 +702,9 @@ void aisp_suspend(void)
     req.enc.cmd = AUDIO_ENC_STOP;
     server_request(__this->mic_enc, AUDIO_REQ_ENC, &req);
     cbuf_clear(&__this->mic_cbuf);
+#if CONFIG_STORY_KWS_LEVEL_LOG
     printf("[KWS] enc stop\n");
+#endif
 }
 
 void aisp_resume(void)
@@ -706,7 +718,6 @@ void aisp_resume(void)
         return;
     }
     /* 重新开麦时清掉上一轮的峰值窗口，避免用旧声音通过门限 */
-    kws_first_frame = 1;
     memset(kws_peak_win, 0, sizeof(kws_peak_win));
     kws_peak_win_idx = 0;
 #if CONFIG_STORY_KWS_LEVEL_LOG
@@ -719,6 +730,7 @@ void aisp_resume(void)
     kws_cb_win_bytes = 0;
     kws_cb_win_start = timer_get_ms();
 #endif
+    aisp_suspend_req = 0;
     __this->run_flag = 1;
     os_sem_set(&__this->sem, 0);
     os_sem_post(&__this->sem);
@@ -821,10 +833,12 @@ void aisp_resume(void)
         extern void adc_multiplex_set_gain(const char *source, u8 channel_bit_map, u8 gain);
         adc_multiplex_set_gain("mic", BIT(CONFIG_AISP_MIC0_ADC_CHANNEL), CONFIG_STORY_KWS_MIC_GAIN);
     }
+#if CONFIG_STORY_KWS_LEVEL_LOG
     printf("[KWS] enc open sr=%u frame=%u vol=%u map=0x%02x out_len=%u dns=%u\n",
            (unsigned)req.enc.sample_rate, (unsigned)req.enc.frame_size,
            (unsigned)req.enc.volume, (unsigned)req.enc.channel_bit_map,
            (unsigned)req.enc.output_buf_len, (unsigned)req.enc.dns_enable);
+#endif
     {
         int err = server_request(__this->mic_enc, AUDIO_REQ_ENC, &req);
         if (err) {
@@ -833,7 +847,9 @@ void aisp_resume(void)
             __this->run_flag = 0;       /* 允许下次 aisp_resume() 重试 */
         } else {
             aisp_enc_open = 1;
+#if CONFIG_STORY_KWS_LEVEL_LOG
             printf("[KWS] mic open ok vol=%d\n", req.enc.volume);
+#endif
         }
     }
 
