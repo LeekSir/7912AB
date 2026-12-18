@@ -45,7 +45,9 @@
 #include "wifi/wifi_connect.h"
 #include "syscfg/syscfg_id.h"
 #include "btstack/avctp_user.h"
+#include "asm/cpu.h"
 #include "../../../llm/story_voice.h"
+#include "../../../llm/jd_voice_config.h"
 #include "../../../ota/net_ota_update.h"
 
 /* SDK lwIP 自带的 NTP 接口：单次查询（返回 UTC struct tm），用于校时 */
@@ -71,6 +73,8 @@ extern int  aisp_is_ready(void);
 extern int  aisp_is_enc_open(void);
 extern volatile u8 app_kws_running;
 extern void server_assign_macaddr_pause(int pause);
+/* BLE 配对表清空（btstack.a），恢复出厂设置时清除 BLE 绑定 */
+extern bool ble_list_clear_all(void);
 /* LVGL 软件 transform 快速混合开关：环形轮盘滑动期间置 1 走最近邻 */
 extern volatile uint8_t lv_sw_transform_no_aa;
 
@@ -584,6 +588,8 @@ static void ota_state_apply(void);
 static void ota_begin_check(void);
 static void ota_open(void);
 static void wifi_open_pass(const char * ssid);
+static void ai_voice_stop(void);
+static void ai_clear_wifi_provision(void);
 static void build_music_screen(void);
 static void build_cc_screen(void);
 static void cc_open(void);
@@ -2886,38 +2892,124 @@ void watch_ui_volume_changed(void)
     settings_value_refresh();
 }
 
-static void factory_reset_cb(void)
-{
-    /* 真正清掉保存的 Wi-Fi 凭据和音量；运行时连接状态保持到重启，
-     * 不再像旧版那样把 wifi_ok / bt_ok 直接改成 true 假装已连接。 */
-    struct wifi_stored_sta_info info;
-    memset(&info, 0, sizeof(info));
-    for(int i = 0; i < NETWORK_SSID_INFO_CNT; i++) {
-        syscfg_write(WIFI_STA_INFO_IDX_START + i, &info, sizeof(info));
-    }
+/* ---------- 恢复出厂设置 ----------
+ * 清掉所有用户链接与配置后自动重启进入配网页：
+ *   - Wi-Fi：保存的 SSID/密码、当前 STA 模式配置、PMK/BSS/扫描缓存、DHCP 缓存
+ *   - 蓝牙：断开当前连接、删除经典蓝牙全部配对记录（linkkey/远端设备信息）、清空 BLE 绑定
+ *   - 云端/语音：断开豆包/千问等实时会话，清除京东 botId 等持久化账号信息
+ *   - 其它：音量恢复默认、本地音乐断点、单备份升级 URL；置“重新配网”标志
+ * 不会清除：设备 MAC/UUID/SN、射频/XOSC/WiFi-PA 校准、当前固件版本、RTC 时钟。
+ * 清理由独立线程完成（story_voice_suspend/蓝牙命令需要阻塞等待），最后带
+ * OTA 复位保持标记软复位，避免电池供电下被当成冷启动掉电。 */
 
+static volatile uint8_t factory_reset_busy;
+
+/* 把 syscfg 配置项清零（按当前存储长度写 0）：消费者读到的就是空/无效数据 */
+static void factory_clear_syscfg(u16 id, u16 max_len)
+{
+    u8 *buf = malloc(max_len);
+    if(buf == NULL) return;
+    int n = syscfg_read(id, buf, max_len);
+    if(n > 0) {
+        if(n > (int)max_len) n = (int)max_len;
+        memset(buf, 0, (size_t)n);
+        syscfg_write(id, buf, (u16)n);
+    }
+    free(buf);
+}
+
+static void factory_reset_task(void *priv)
+{
+    (void)priv;
+    printf("[FACTORY_RESET] start\n");
+    msleep(300);                 /* 让 UI 先显示“正在恢复出厂设置”提示 */
+
+    /* 1. 断开云端语音会话与本地唤醒，停止占用 MIC/网络 */
+    story_voice_stop_talk();
+    story_voice_suspend();
+    aisp_suspend();
+
+    /* 2. Wi-Fi：删除已保存凭据 + 当前模式，清掉连接/扫描缓存 */
+    ai_clear_wifi_provision();
+    {
+        struct wifi_stored_sta_info info;
+        memset(&info, 0, sizeof(info));
+        for(int i = 0; i < NETWORK_SSID_INFO_CNT; i++) {
+            syscfg_write(WIFI_STA_INFO_IDX_START + i, &info, sizeof(info));
+        }
+    }
+    factory_clear_syscfg(WIFI_PMK_INFO, 64);
+    factory_clear_syscfg(WIFI_BSS_TABLE, 2048);
+    factory_clear_syscfg(WIFI_SCAN_INFO, 2048);
+    factory_clear_syscfg(VM_STA_IPADDR_INDEX, 128);
+    wifi_and_network_off();
+
+    /* 3. 蓝牙：断开连接 -> 删除经典蓝牙全部配对记录 -> 清 BLE 绑定 */
+    user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
+    user_send_cmd_prepare(USER_CTRL_CONNECTION_CANCEL, 0, NULL);
+    user_send_cmd_prepare(USER_CTRL_DISCONNECTION_HCI, 0, NULL);
+    for(int i = 0; i < 20 && get_total_connect_dev() > 0; i++) {
+        msleep(50);
+    }
+    user_send_cmd_prepare(USER_CTRL_DEL_ALL_REMOTE_INFO, 0, NULL);
+    ble_list_clear_all();
+    msleep(500);                 /* 等协议栈把配对表删除写入 VM */
+
+    /* 4. 其它用户配置复位 */
     uint8_t vol = 62;
     syscfg_write(CFG_MUSIC_VOL, &vol, sizeof(vol));
 
-    ui_st.vol       = vol;
-    ui_st.mic_muted = false;
-    bt_switch_on    = true;
-    bt_conn_idx     = 0;
-    bright_level    = 2;
-    bright_apply();
-    bt_music_set_volume(ui_st.vol);
+    uint8_t bot_zero = 0;
+    syscfg_write(CFG_JD_BOT_ID, &bot_zero, 1);
 
-    for(uint8_t i = 0; i < ALARM_CNT; i++) {
-        alarms[i].used = false;
-        alarms[i].on   = false;
+    factory_clear_syscfg(VM_HTTP_SINGLE_UPDATE_URL, 512);
+    factory_clear_syscfg(VM_UPG_INDEX, 64);
+    for(u16 id = VM_FLASH_BREAKPOINT_INDEX; id <= VM_USB1_BREAKPOINT_INDEX; id++) {
+        factory_clear_syscfg(id, 64);
     }
-    alarm_list_refresh();
-    face_show(0, false);
 
-    settings_value_refresh();
-    speaker_statusbar_refresh();
-    clock_refresh();
-    speaker_toast("已恢复出厂设置，重启后生效");
+    /* 5. 下次开机直接进入配网页 */
+    uint8_t reconfig = 1;
+    syscfg_write(VM_STORY_WIFI_RECONFIG_INDEX, &reconfig, sizeof(reconfig));
+
+    /* 6. 电源保持标记 + 软复位：
+       板上 PB7 自锁在复位早期需要 warm 判定，复用 OTA 的 reboot 标记保证
+       电池供电不会因为复位源识别不可靠而掉电 */
+    u32 boot_flag = VM_STORY_OTA_REBOOT_MAGIC;
+    syscfg_write(VM_STORY_OTA_REBOOT_INDEX, &boot_flag, sizeof(boot_flag));
+
+    printf("[FACTORY_RESET] done, reboot\n");
+    msleep(200);
+    system_reset();
+}
+
+static void factory_reset_cb(void)
+{
+    if(factory_reset_busy) return;
+    factory_reset_busy = 1;
+
+    /* LVGL 线程只做 UI 定时器/收音状态的即时停止，耗时清理放到工作线程 */
+    if(ai_auto_tmr) { lv_timer_del(ai_auto_tmr); ai_auto_tmr = NULL; }
+    ai_voice_stop();
+    ai_kws_suspend();
+    if(ai_talking) {
+        story_voice_stop_talk();
+        ai_talking = 0;
+    }
+    wifi_scan_stop();
+    if(wifi_conn_tmr) {
+        lv_timer_del(wifi_conn_tmr);
+        wifi_conn_tmr = NULL;
+    }
+
+    speaker_toast("正在恢复出厂设置，请稍候...");
+    int pid = thread_fork("factory_reset", 15, 4 * 1024, 0, NULL,
+                          factory_reset_task, NULL);
+    if(pid < 0) {
+        printf("[FACTORY_RESET] task fork fail %d\n", pid);
+        factory_reset_busy = 0;
+        speaker_toast("恢复出厂设置失败");
+    }
 }
 
 static void setting_item_cb(lv_event_t * e)
@@ -2974,7 +3066,7 @@ static void setting_item_cb(lv_event_t * e)
         lv_scr_load_anim(scr_about, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
         break;
     case 8:      /* 恢复出厂 */
-        speaker_confirm("恢复出厂设置", "确定要清除 Wi-Fi 和所有设置？\n此操作不可撤销", factory_reset_cb);
+        speaker_confirm("恢复出厂设置", "确定要清除 Wi-Fi、蓝牙配对和所有设置并重启？\n此操作不可撤销", factory_reset_cb);
         break;
     case 9:      /* 日期与时间 */
         lv_scr_load_anim(scr_datetime, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
@@ -9229,7 +9321,7 @@ static void wshot_cb(lv_timer_t * t)
     case 43:
         /* 阶段 7 验收：设置页触发「恢复出厂」阻断式确认弹窗 */
         lv_scr_load(scr_settings);
-        speaker_confirm("恢复出厂设置", "确定要清除 Wi-Fi 和所有设置？\n此操作不可撤销", factory_reset_cb);
+        speaker_confirm("恢复出厂设置", "确定要清除 Wi-Fi、蓝牙配对和所有设置并重启？\n此操作不可撤销", factory_reset_cb);
         wshot_all("w44_factory_confirm.bmp");
         speaker_dialog_close();              /* 清掉弹窗，避免影响后续 case */
         break;

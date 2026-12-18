@@ -99,12 +99,36 @@ static char edr_name[LOCAL_NAME_LEN];
 static char ble_name[LOCAL_NAME_LEN];
 static char pincode[5] = "0000";
 
+/* 没有产测写入/服务器分配 MAC 时的固定本地 MAC：
+   只用 flash 唯一 ID 做 CRC，不使用 rand32()/JL_RAND，否则每次开机 MAC 都变，
+   会导致蓝牙名（JL-AC79XX-<MAC 末 2 字节>）和 BLE 地址每次重启都不同，
+   手机侧看起来就是一台新设备。 */
+void bt_make_local_mac_from_uid(u8 mac[6])
+{
+    u8 flash_uid[16];
+    u32 crc32;
+    u16 crc16;
+
+    memcpy(flash_uid, get_norflash_uuid(), 16);
+    crc32 = CRC32(flash_uid, sizeof(flash_uid));
+    crc16 = CRC16(flash_uid, sizeof(flash_uid));
+    memcpy(mac, &crc32, sizeof(crc32));
+    memcpy(&mac[4], &crc16, sizeof(crc16));
+    mac[0] &= ~((1 << 0) | (1 << 1));   /* 单播、全局管理地址 */
+    if (!bytecmp(mac, 0, 6)) {
+        mac[5] = 1;
+    }
+}
+
 const u8 *bt_get_mac_addr(void)
 {
     static u8 mac_addr[6];
     const u8 bc_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
-    if (syscfg_read(CFG_BT_MAC_ADDR, mac_addr, 6) == 6 && memcmp(mac_addr, bc_mac, 6)) {
+    if (syscfg_read(CFG_BT_MAC_ADDR, mac_addr, 6) == 6 &&
+        memcmp(mac_addr, bc_mac, 6) &&
+        bytecmp(mac_addr, 0, 6) &&
+        !(mac_addr[0] & 0x03)) {
         return mac_addr;
     }
 
@@ -112,22 +136,11 @@ const u8 *bt_get_mac_addr(void)
     wifi_get_mac(mac_addr);
     if (bytecmp(mac_addr, 0, 6)) {
         return mac_addr;
-    } else
-#endif
-    {
-        u8 flash_uid[16];
-        memcpy(flash_uid, get_norflash_uuid(), 16);
-        do {
-            u32 crc32 = rand32()^CRC32(flash_uid, sizeof(flash_uid));
-            u16 crc16 = rand32()^CRC16(flash_uid, sizeof(flash_uid));
-            memcpy(mac_addr, &crc32, sizeof(crc32));
-            memcpy(&mac_addr[4], &crc16, sizeof(crc16));
-        } while (!bytecmp(mac_addr, 0, 6));
-        //此处用户可自行修改为本地生成mac地址的算法
-        mac_addr[0] &= ~((1 << 0) | (1 << 1));
-        syscfg_write(CFG_BT_MAC_ADDR, mac_addr, 6);
-        return mac_addr;
     }
+#endif
+    bt_make_local_mac_from_uid(mac_addr);
+    syscfg_write(CFG_BT_MAC_ADDR, mac_addr, 6);
+    return mac_addr;
 }
 
 const char *bt_get_local_name(void)

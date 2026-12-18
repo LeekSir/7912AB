@@ -37,6 +37,7 @@ static OS_MUTEX mutex;
 
 extern char *get_macaddr_auth_key(void);
 extern char *get_macaddr_code(void);
+extern void bt_make_local_mac_from_uid(u8 mac[6]);
 
 static int __https_get_mothed(const char *url, int (*cb)(char *, void *), void *priv)
 {
@@ -302,17 +303,10 @@ int init_net_device_mac_addr(char *macaddr, char ap_mode)
     static u8 first = 1;
     if (-1 == get_flash_mac_addr(macaddr)) {
         if (first) {
-
-            u8 flash_uid[16];
-            memcpy(flash_uid, get_norflash_uuid(), 16);
-            do {
-                u32 crc32 = JL_RAND->R64H ^ CRC32(flash_uid, sizeof(flash_uid));
-                u16 crc16 = JL_RAND->R64L ^ CRC16(flash_uid, sizeof(flash_uid));
-                memcpy(macaddr, &crc32, sizeof(crc32));
-                memcpy(&macaddr[4], &crc16, sizeof(crc16));
-            } while (!bytecmp((u8 *)macaddr, 0, 6));
-            //此处用户可自行修改为本地生成mac地址的算法
-            macaddr[0] &= ~((1 << 0) | (1 << 1));
+            /* 无持久 MAC 时用 flash 唯一 ID 推导固定 MAC（不再用 JL_RAND，
+               否则每次开机随机 MAC 导致蓝牙名/BLE 地址都变化）。
+               服务器分配 MAC 成功后仍会写入 CFG_BT_MAC_ADDR 覆盖为正式 MAC。 */
+            bt_make_local_mac_from_uid((u8 *)macaddr);
             memcpy(s_mac_addr, macaddr, 6);
             first = 0;
         } else {
@@ -324,7 +318,7 @@ int init_net_device_mac_addr(char *macaddr, char ap_mode)
                 printf("set_flash_wifi_mac err, 0x%x\n", ret);
             }
         }
-        printf("wifi use flash_uid+random mac[%x:%x:%x:%x:%x:%x] \r\n", (unsigned char)macaddr[0], (unsigned char)macaddr[1], (unsigned char)macaddr[2], (unsigned char)macaddr[3], (unsigned char)macaddr[4], (unsigned char)macaddr[5]);
+        printf("wifi use flash_uid mac[%x:%x:%x:%x:%x:%x] \r\n", (unsigned char)macaddr[0], (unsigned char)macaddr[1], (unsigned char)macaddr[2], (unsigned char)macaddr[3], (unsigned char)macaddr[4], (unsigned char)macaddr[5]);
     }
 
     return 0;
@@ -341,17 +335,7 @@ early_initcall(mutex_init);
 int init_net_device_mac_addr(char *macaddr, char ap_mode)
 {
     if (-1 == get_flash_mac_addr(macaddr)) {
-
-        u8 flash_uid[16];
-        memcpy(flash_uid, get_norflash_uuid(), 16);
-        do {
-            u32 crc32 = JL_RAND->R64H ^ CRC32(flash_uid, sizeof(flash_uid));
-            u16 crc16 = JL_RAND->R64L ^ CRC16(flash_uid, sizeof(flash_uid));
-            memcpy(macaddr, &crc32, sizeof(crc32));
-            memcpy(&macaddr[4], &crc16, sizeof(crc16));
-        } while (!bytecmp((u8 *)macaddr, 0, 6));
-        //此处用户可自行修改为本地生成mac地址的算法
-        macaddr[0] &= ~((1 << 0) | (1 << 1));
+        bt_make_local_mac_from_uid((u8 *)macaddr);
         memcpy(s_mac_addr, macaddr, 6);
 
         int ret = set_flash_wifi_mac(macaddr);
@@ -362,7 +346,7 @@ int init_net_device_mac_addr(char *macaddr, char ap_mode)
         server_assign_macaddr_ok = 1;
     }
 
-    printf("wifi use flash_uid+random mac[%x:%x:%x:%x:%x:%x] \r\n", (unsigned char)macaddr[0], (unsigned char)macaddr[1], (unsigned char)macaddr[2], (unsigned char)macaddr[3], (unsigned char)macaddr[4], (unsigned char)macaddr[5]);
+    printf("wifi use flash_uid mac[%x:%x:%x:%x:%x:%x] \r\n", (unsigned char)macaddr[0], (unsigned char)macaddr[1], (unsigned char)macaddr[2], (unsigned char)macaddr[3], (unsigned char)macaddr[4], (unsigned char)macaddr[5]);
 
     return 0;
 }
