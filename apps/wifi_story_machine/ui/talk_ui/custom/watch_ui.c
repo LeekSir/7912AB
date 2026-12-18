@@ -306,7 +306,8 @@ static lv_coord_t  g_off_x0;                         /* 按下瞬间的偏移 */
 static bool        g_drag_on;
 static int32_t     g_moved;                          /* 本次按下累计位移，用来区分点击/拖动 */
 static uint8_t     g_click_guard;                    /* 1=本次手势滑动过，忽略随后的点击 */
-#define UI_TAP_SLOP 10                               /* 点击容忍位移(px)：小于它才算点击 */
+#define UI_TAP_SLOP 14                               /* 点击容忍的单轴最大位移(px)：小于它才算点击；
+                                                        用净位移而不是逐帧累加/两轴相加，避免触摸抖动把点击误判成拖动 */
 static int32_t     g_vel_x;                          /* 松手瞬间的速度，用来区分快速轻扫 */
 static lv_coord_t  g_last_px;                        /* 上一帧触点 */
 static uint8_t     g_page;                           /* 当前页 0..GRID_PAGES-1 */
@@ -420,6 +421,7 @@ static lv_obj_t *  wifi_list;                        /* 扫描结果滚动列表
 #define WIFI_ROW_H 38
 #define WIFI_ROW_PITCH 42
 static char        wifi_ap_ssid[WIFI_AP_MAX][33];
+static uint8_t     wifi_ap_auth[WIFI_AP_MAX];        /* WIFI_AUTH_MODE_*：开放网络不需要输密码 */
 static uint8_t     wifi_ap_cnt;
 static uint8_t     wifi_on_pending;                  /* 刚点开开关，等 wifi_is_on 生效 */
 static uint8_t     wifi_on_prev;                     /* 上次同步的射频开关状态 */
@@ -441,6 +443,8 @@ static lv_obj_t *  wifi_st_sym;                      /* 连接态屏：中心符
 static lv_obj_t *  wifi_st_spin;                     /* 连接态屏：转圈 */
 static lv_obj_t *  wifi_st_btns;                     /* 连接态屏：重试 / 返回 */
 static char        wifi_cur_ssid[32];                /* 当前 / 目标 SSID */
+static uint8_t     wifi_cur_auth;                    /* 目标 AP 的认证方式（决定密码长度校验） */
+static const char *wifi_st_err = "请检查密码后重试";  /* 连接失败原因（连接态页面展示） */
 static char        wifi_pass_buf[64];                /* 已输入密码（ASCII） */
 static uint8_t     wifi_pass_len;                    /* 已输入密码位数 */
 static uint8_t     wifi_kb_layer;                    /* 0=字母 1=数字符号 */
@@ -842,6 +846,19 @@ static void wheel_drag_cb(lv_event_t * e)
     lv_indev_t * indev = lv_indev_get_act();
     if(indev == NULL) return;
 
+    /* 用相对按下点的净位移判断是否拖动：不能逐帧累加 |v.y|，
+       手指按压时 1~2px 的采样抖动累加几十帧就会超过门限，导致点击全被吞掉 */
+    {
+        lv_point_t p;
+        lv_indev_get_point(indev, &p);
+        int32_t dx = (int32_t)p.x - (int32_t)w->press_x;
+        int32_t dy = (int32_t)p.y - (int32_t)w->press_y;
+        if(dx < 0) dx = -dx;
+        if(dy < 0) dy = -dy;
+        w->drag = (dx > dy) ? dx : dy;
+        if(w->drag > UI_TAP_SLOP) w->click_guard = 1;
+    }
+
     lv_point_t v;
     lv_indev_get_vect(indev, &v);
     if(v.y == 0) return;
@@ -849,9 +866,6 @@ static void wheel_drag_cb(lv_event_t * e)
     int32_t np = w->pos - v.y;
     if(np < 0) np = 0;
     if(np > w->max_pos) np = w->max_pos;
-
-    w->drag += LV_ABS(v.y);
-    if(w->drag > UI_TAP_SLOP) w->click_guard = 1;
 
     /* 速度按真实时间归一化到「像素/10ms」并做低通平滑。
        原来直接把单次采样 delta 当速度（且停顿期间不清零），轻度滑动后只要
@@ -890,7 +904,9 @@ static void wheel_released_cb(lv_event_t * e)
         int32_t dy = (int32_t)p.y - (int32_t)w->press_y;
         if(dx < 0) dx = -dx;
         if(dy < 0) dy = -dy;
-        if(dx + dy > UI_TAP_SLOP) w->click_guard = 1;
+        int32_t dm = (dx > dy) ? dx : dy;
+        if(dm > w->drag) w->drag = dm;
+        if(w->drag > UI_TAP_SLOP) w->click_guard = 1;
     }
 
     /* 设置页普通列表：松手就停在当前位置，不吸附居中、不做惯性跳格；
@@ -2152,7 +2168,45 @@ static void act_alarm(void)     { alarm_from_settings = 0; alarm_open(); }
 /**********************
  *   3. 应用（蜂窝网格）
  **********************/
-/* 应用点击 */
+/* 打开指定应用（网格和轮盘共用） */
+static void app_open_id(uint8_t id)
+{
+    if(id >= APP_CNT) return;
+
+    const uint32_t c = apps[id].c1;
+
+    switch(apps[id].action) {
+    case 1:
+        zoom_reveal(NULL, c, act_settings);
+        break;
+    case 2:
+        zoom_reveal(NULL, c, act_network);
+        break;
+    case 3:
+        zoom_reveal(NULL, c, watch_ui_ai_open);
+        break;
+    case 4:
+        zoom_reveal(NULL, c, act_glass);
+        break;
+    case 5:
+        zoom_reveal(NULL, c, act_music);
+        break;
+    case 6:
+        zoom_reveal(NULL, c, act_pair);
+        break;
+    case 8:
+        zoom_reveal(NULL, c, act_charge);
+        break;
+    case 9:
+        zoom_reveal(NULL, c, act_alarm);
+        break;
+    default:
+        toast_show("开发中");
+        break;
+    }
+}
+
+/* 应用点击（轮盘列表项） */
 static void app_click_real_cb(lv_event_t * e)
 {
     const uint8_t id = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
@@ -2166,38 +2220,30 @@ static void app_click_real_cb(lv_event_t * e)
         if(wheel_apps.click_guard || wheel_apps.drag > UI_TAP_SLOP) return;
     }
 
-    /* 从被点的图标放大进入，颜色跟着图标主色走 */
-    lv_obj_t * icon = lv_event_get_current_target(e);
-    const uint32_t c = apps[id].c1;
+    app_open_id(id);
+}
 
-    switch(apps[id].action) {
-    case 1:
-        zoom_reveal(icon, c, act_settings);
-        break;
-    case 2:
-        zoom_reveal(icon, c, act_network);
-        break;
-    case 3:
-        zoom_reveal(icon, c, watch_ui_ai_open);
-        break;
-    case 4:
-        zoom_reveal(icon, c, act_glass);
-        break;
-    case 5:
-        zoom_reveal(icon, c, act_music);
-        break;
-    case 6:
-        zoom_reveal(icon, c, act_pair);
-        break;
-    case 8:
-        zoom_reveal(icon, c, act_charge);
-        break;
-    case 9:
-        zoom_reveal(icon, c, act_alarm);
-        break;
-    default:
-        toast_show("开发中");
-        break;
+/* 蜂窝网格点击：统一由 scr_apps 处理，不依赖每个快照 lv_img 的点击事件，
+   按落点反查当前可见图标，避免图片控件的 hit-test/事件绑定差异导致整页点不动 */
+static void app_grid_click_cb(lv_event_t * e)
+{
+    if(g_mode != APPS_MODE_GRID) return;
+    if(g_click_guard || g_moved > UI_TAP_SLOP) return;
+
+    lv_indev_t * indev = lv_event_get_indev(e);
+    if(indev == NULL) indev = lv_indev_get_act();
+    if(indev == NULL) return;
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+
+    for(uint8_t i = 0; i < APP_CNT; i++) {
+        grid_item_t *it = &g_gi[i];
+        if(it->obj == NULL || it->hid) continue;
+        if(p.x >= it->lx && p.x < it->lx + GRID_ICON &&
+           p.y >= it->ly && p.y < it->ly + GRID_ICON) {
+            app_open_id(i);
+            return;
+        }
     }
 }
 
@@ -2225,12 +2271,10 @@ static lv_obj_t * make_app_item(lv_obj_t * parent, const app_def_t * a, uint8_t 
     lv_obj_set_style_shadow_opa(it, 78, 0);
 
     lv_obj_clear_flag(it, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(it, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(it, LV_OBJ_FLAG_EVENT_BUBBLE);   /* 拖动事件要冒泡到整片网格 */
+    /* 网格点击统一由 scr_apps 的 CLICKED 反查落点处理（也用于快照失败保留原控件时） */
+    lv_obj_clear_flag(it, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_transform_pivot_x(it, lv_pct(50), 0);
     lv_obj_set_style_transform_pivot_y(it, lv_pct(50), 0);
-    lv_obj_set_ext_click_area(it, 4);
-    lv_obj_add_event_cb(it, app_click_real_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)id);
 
     /* 顶部高光：压扁的椭圆，模拟球面反光 */
     lv_obj_t * hl = lv_obj_create(it);
@@ -2428,7 +2472,9 @@ static void grid_pressing_cb(lv_event_t * e)
 
     int32_t ddx = (int32_t)p.x - (int32_t)g_drag_x0;
     int32_t ddy = (int32_t)p.y - (int32_t)g_drag_y0;
-    g_moved = (ddx < 0 ? -ddx : ddx) + (ddy < 0 ? -ddy : ddy);
+    if(ddx < 0) ddx = -ddx;
+    if(ddy < 0) ddy = -ddy;
+    g_moved = (ddx > ddy) ? ddx : ddy;
     if(g_moved > UI_TAP_SLOP) g_click_guard = 1;
 
     /* 采样速度，松手后靠它判断"快速轻扫" */
@@ -2459,7 +2505,8 @@ static void grid_released_cb(lv_event_t * e)
             int32_t dy = (int32_t)p.y - (int32_t)g_drag_y0;
             if(dx < 0) dx = -dx;
             if(dy < 0) dy = -dy;
-            if(dx + dy > g_moved) g_moved = dx + dy;
+            int32_t dm = (dx > dy) ? dx : dy;
+            if(dm > g_moved) g_moved = dm;
         }
         if(g_moved > UI_TAP_SLOP) g_click_guard = 1;
     }
@@ -2540,6 +2587,7 @@ static void apps_loaded_cb(lv_event_t * e)
     g_drag_on     = false;
     g_moved       = 0;
     g_vel_x       = 0;
+    g_click_guard = 0;
 
     if(grid_tick_tmr) {
         lv_timer_del(grid_tick_tmr);
@@ -2638,10 +2686,9 @@ static lv_obj_t * grid_snapshot_replace(uint8_t id, lv_obj_t * o)
     lv_obj_set_size(img, dsc->header.w, dsc->header.h);
     lv_obj_set_pos(img, (lv_coord_t)(g_gi[id].bx - pad),
                         (lv_coord_t)(g_gi[id].by - pad));
-    lv_obj_add_flag(img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
+    /* 快照图片只负责显示，点击由 scr_apps 统一按坐标判定 */
+    lv_obj_clear_flag(img, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(img, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_ext_click_area(img, 4);
-    lv_obj_add_event_cb(img, app_click_real_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)id);
 
     lv_obj_del(o);
     g_gi[id].snap = dsc;
@@ -2692,6 +2739,7 @@ static void build_apps_screen(void)
     lv_obj_add_event_cb(scr_apps, grid_press_cb,    LV_EVENT_PRESSED,  NULL);
     lv_obj_add_event_cb(scr_apps, grid_pressing_cb, LV_EVENT_PRESSING, NULL);
     lv_obj_add_event_cb(scr_apps, grid_released_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(scr_apps, app_grid_click_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_add_event_cb(scr_apps, apps_back_cb,     LV_EVENT_GESTURE,  NULL);
     lv_obj_add_event_cb(scr_apps, apps_loaded_cb,   LV_EVENT_SCREEN_LOADED, NULL);
 
@@ -4893,16 +4941,17 @@ static void build_bt_screen(void)
     lv_obj_set_style_text_font(back, &lv_font_montserrat_24, 0);
     lv_obj_set_style_text_color(back, C_ACCENT, 0);
     lv_label_set_text(back, LV_SYMBOL_LEFT);
-    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 36, 14);
+    /* 参考 WiFi 页：返回键上移，和下方开关卡片错开，避免被卡片盖住 */
+    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 36, 8);
     lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(back, 16);
+    lv_obj_set_ext_click_area(back, 10);
     lv_obj_add_event_cb(back, bt_back_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t * title = lv_label_create(scr_bt);
     lv_obj_set_style_text_font(title, &lv_font_watch_20, 0);
     lv_obj_set_style_text_color(title, C_WHITE, 0);
     lv_label_set_text(title, "蓝牙");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 6);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 4);
 
     speaker_statusbar(scr_bt);
 
@@ -4910,7 +4959,7 @@ static void build_bt_screen(void)
     lv_obj_t * swc = lv_obj_create(scr_bt);
     lv_obj_remove_style_all(swc);
     lv_obj_set_size(swc, 246, 34);
-    lv_obj_set_pos(swc, 25, 32);
+    lv_obj_set_pos(swc, 25, 40);
     lv_obj_set_style_radius(swc, 12, 0);
     lv_obj_set_style_bg_color(swc, C_ROW, 0);
     lv_obj_set_style_bg_opa(swc, LV_OPA_COVER, 0);
@@ -4937,12 +4986,12 @@ static void build_bt_screen(void)
     lv_obj_set_style_text_font(sec, &lv_font_watch_14, 0);
     lv_obj_set_style_text_color(sec, C_SUB, 0);
     lv_label_set_text(sec, "本机蓝牙");
-    lv_obj_align(sec, LV_ALIGN_TOP_LEFT, 33, 72);
+    lv_obj_align(sec, LV_ALIGN_TOP_LEFT, 33, 80);
 
     lv_obj_t * card = lv_obj_create(scr_bt);
     lv_obj_remove_style_all(card);
     lv_obj_set_size(card, 246, 52);
-    lv_obj_set_pos(card, 25, 90);
+    lv_obj_set_pos(card, 25, 98);
     lv_obj_set_style_radius(card, 12, 0);
     lv_obj_set_style_bg_color(card, C_ROW, 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
@@ -4984,7 +5033,7 @@ static void build_bt_screen(void)
     lv_obj_t * btn = lv_obj_create(scr_bt);
     lv_obj_remove_style_all(btn);
     lv_obj_set_size(btn, 246, 32);
-    lv_obj_set_pos(btn, 25, 186);
+    lv_obj_set_pos(btn, 25, 194);
     lv_obj_set_style_radius(btn, 16, 0);
     lv_obj_set_style_bg_color(btn, C_ACCENT, 0);
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
@@ -5126,9 +5175,26 @@ static void wifi_ap_cb(lv_event_t * e)
 {
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
 
-    if (idx >= 0 && idx < wifi_ap_cnt) {
-        wifi_open_pass(wifi_ap_ssid[idx]);
+    if (idx < 0 || idx >= wifi_ap_cnt) return;
+    const char *ssid = wifi_ap_ssid[idx];
+    uint8_t auth = wifi_ap_auth[idx];
+
+    /* 点当前已连接的热点：不重复弹密码页 */
+    if (ui_st.wifi_ok && !strcmp(wifi_cur_ssid, ssid)) {
+        speaker_toast("当前已连接");
+        return;
     }
+
+    wifi_cur_auth = auth;
+    if (auth == WIFI_AUTH_MODE_OPEN) {
+        /* 开放网络没有密码：清掉上一次残留密码，直接连接 */
+        lv_snprintf(wifi_cur_ssid, sizeof(wifi_cur_ssid), "%s", ssid);
+        memset(wifi_pass_buf, 0, sizeof(wifi_pass_buf));
+        wifi_pass_len = 0;
+        wifi_connect_start();
+        return;
+    }
+    wifi_open_pass(ssid);
 }
 
 /* ---------------- 真实 WiFi：扫描 / 连接 / 状态同步 ---------------- */
@@ -5171,7 +5237,8 @@ static void wifi_list_update(void)
         lv_label_set_long_mode(nm, LV_LABEL_LONG_DOT);
         lv_obj_align(nm, LV_ALIGN_LEFT_MID, 14, 0);
 
-        wifi_lock_make(r, WIFI_LIST_W - 40, (WIFI_ROW_H - 10) / 2);
+        if (wifi_ap_auth[i] != WIFI_AUTH_MODE_OPEN)
+            wifi_lock_make(r, WIFI_LIST_W - 40, (WIFI_ROW_H - 10) / 2);
         lv_obj_t *ar = lv_label_create(r);
         lv_obj_set_style_text_font(ar, &lv_font_montserrat_16, 0);
         lv_obj_set_style_text_color(ar, C_SUB, 0);
@@ -5193,6 +5260,7 @@ static int wifi_scan_collect(void)
     struct {
         char ssid[33];
         int  rssi;
+        u8   auth;
     } tmp[32];
     int n = 0;
 
@@ -5223,29 +5291,36 @@ static int wifi_scan_collect(void)
         if (dup >= 0) {
             if (res[i].rssi > tmp[dup].rssi) {
                 tmp[dup].rssi = res[i].rssi;
+                tmp[dup].auth = (u8)res[i].auth_mode;
             }
             continue;
         }
         memset(&tmp[n], 0, sizeof(tmp[n]));
         strncpy(tmp[n].ssid, res[i].ssid, 32);
         tmp[n].rssi = res[i].rssi;
+        tmp[n].auth = (u8)res[i].auth_mode;
         n++;
     }
     wifi_clear_scan_result();
     free(res);
 
+    /* 按信号强度降序；移动整条记录（含 auth），否则认证方式会跟错 SSID */
     for (int i = 1; i < n; i++) {
-        char ssid[33];
-        int  rssi = tmp[i].rssi;
+        char ssid_mv[33];
+        int  rssi_mv = tmp[i].rssi;
+        u8   auth_mv = tmp[i].auth;
 
-        memcpy(ssid, tmp[i].ssid, sizeof(ssid));
+        memset(ssid_mv, 0, sizeof(ssid_mv));
+        memcpy(ssid_mv, tmp[i].ssid, sizeof(ssid_mv));
         int j = i - 1;
-        while (j >= 0 && tmp[j].rssi < rssi) {
+        while (j >= 0 && tmp[j].rssi < rssi_mv) {
             tmp[j + 1] = tmp[j];
             j--;
         }
-        memcpy(tmp[j + 1].ssid, ssid, sizeof(ssid));
-        tmp[j + 1].rssi = rssi;
+        memset(tmp[j + 1].ssid, 0, sizeof(tmp[j + 1].ssid));
+        memcpy(tmp[j + 1].ssid, ssid_mv, sizeof(ssid_mv));
+        tmp[j + 1].rssi = rssi_mv;
+        tmp[j + 1].auth = auth_mv;
     }
 
     if (n > WIFI_AP_MAX) {
@@ -5255,6 +5330,7 @@ static int wifi_scan_collect(void)
     for (int i = 0; i < n; i++) {
         memset(wifi_ap_ssid[i], 0, sizeof(wifi_ap_ssid[i]));
         strncpy(wifi_ap_ssid[i], tmp[i].ssid, sizeof(wifi_ap_ssid[i]) - 1);
+        wifi_ap_auth[i] = tmp[i].auth;
     }
     wifi_list_update();
     if (wifi_scan_lbl) {
@@ -5356,6 +5432,17 @@ static void wifi_conn_poll_cb(lv_timer_t * t)
             lv_timer_del(wifi_conn_tmr);
             wifi_conn_tmr = NULL;
         }
+        if (st == WIFI_STA_CONNECT_TIMEOUT_NOT_FOUND_SSID) {
+            wifi_st_err = "找不到该 Wi-Fi";
+        } else if (st == WIFI_STA_CONNECT_ASSOCIAT_FAIL) {
+            wifi_st_err = "密码错误或拒绝接入";
+        } else if (st == WIFI_STA_CONNECT_ASSOCIAT_TIMEOUT) {
+            wifi_st_err = "连接超时，请重试";
+        } else if (st == WIFI_STA_NETWORK_STACK_DHCP_TIMEOUT) {
+            wifi_st_err = "获取 IP 超时，请重试";
+        } else {
+            wifi_st_err = "连接失败，请重试";
+        }
         wifi_st = 2;
         wifi_state_apply();
     }
@@ -5365,11 +5452,15 @@ static void wifi_conn_poll_cb(lv_timer_t * t)
 static void wifi_connect_start(void)
 {
     wifi_st = 0;
+    wifi_st_err = "请检查密码后重试";
+    ui_st.wifi_ok = false;               /* 切换网络期间由连接轮询接管状态，避免旧连接状态串台 */
+    speaker_statusbar_refresh();
     wifi_conn_t0 = lv_tick_get();
     wifi_state_apply();
     lv_scr_load_anim(scr_wifi_state, LV_SCR_LOAD_ANIM_FADE_ON, 200, 0, false);
 
-    printf("WATCH_UI: connect [%s]\n", wifi_cur_ssid);
+    printf("WATCH_UI: connect [%s] auth=%u pwd_len=%u\n",
+           wifi_cur_ssid, (unsigned)wifi_cur_auth, (unsigned)wifi_pass_len);
     wifi_sta_connect(wifi_cur_ssid, wifi_pass_buf, 1);
 
     if (wifi_conn_tmr) {
@@ -5393,14 +5484,21 @@ static void wifi_status_poll_cb(lv_timer_t * t)
     if (on && wifi_on_pending) {
         wifi_on_pending = 0;
     }
-    if (ok) {
-        struct wifi_mode_info mi = {0};
 
-        mi.mode = STA_MODE;
-        wifi_get_mode_cur_info(&mi);
-        if (mi.ssid && mi.ssid[0]) {
-            strncpy(wifi_cur_ssid, mi.ssid, sizeof(wifi_cur_ssid) - 1);
+    /* 正在切换/连接某个 AP 时，连接状态与目标 SSID 由 wifi_conn_poll_cb 管：
+       这里若读到旧网络残留的 DHCP_SUCC，会把目标 SSID 覆盖回旧 SSID，重试时连错网 */
+    if (wifi_conn_tmr == NULL) {
+        if (ok) {
+            struct wifi_mode_info mi = {0};
+
+            mi.mode = STA_MODE;
+            wifi_get_mode_cur_info(&mi);
+            if (mi.ssid && mi.ssid[0]) {
+                strncpy(wifi_cur_ssid, mi.ssid, sizeof(wifi_cur_ssid) - 1);
+            }
         }
+    } else {
+        ok = ui_st.wifi_ok;
     }
 
     bool changed = false;
@@ -5771,7 +5869,12 @@ static void wifi_pass_back_cb(lv_event_t * e)
 static void wifi_pass_connect_cb(lv_event_t * e)
 {
     (void)e;
-    if(wifi_pass_len < 8) { speaker_toast("密码至少 8 位"); return; }
+    /* WEP 允许 5/13 位 ASCII；WPA/WPA2/WPA3 至少 8 位 */
+    const uint8_t min_len = (wifi_cur_auth == WIFI_AUTH_MODE_WEP) ? 5 : 8;
+    if(wifi_pass_len < min_len) {
+        speaker_toast(min_len == 5 ? "密码至少 5 位" : "密码至少 8 位");
+        return;
+    }
     wifi_pass_buf[wifi_pass_len] = '\0';
     wifi_connect_start();
 }
@@ -5960,7 +6063,7 @@ static void wifi_state_apply(void)
         wifi_refresh();
     } else {
         lv_label_set_text(wifi_st_title, "无法连接 Wi-Fi");
-        lv_label_set_text(wifi_st_sub, "请检查密码后重试");
+        lv_label_set_text(wifi_st_sub, wifi_st_err);
         lv_obj_set_style_bg_color(wifi_st_ring, UI_RED, 0);
         lv_obj_set_style_text_color(wifi_st_sym, UI_RED, 0);
         lv_label_set_text(wifi_st_sym, LV_SYMBOL_CLOSE);
