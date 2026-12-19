@@ -148,7 +148,7 @@ typedef struct {
     const char * name;
     uint32_t     c1;        /* 图标渐变亮色（上） */
     uint32_t     c2;        /* 图标渐变暗色（下） */
-    uint8_t      action;    /* 0=占位 1=设置 2=网络 3=对话 4=玻璃 5=音乐 6=蓝牙配对 8=电量 9=闹钟 */
+    uint8_t      action;    /* 0=占位 1=设置 2=网络 3=对话 5=音乐 6=蓝牙配对 8=电量 9=闹钟 10=相册 11=定位 12=计时 13=电话 */
 } app_def_t;
 
 typedef struct {
@@ -208,7 +208,10 @@ static lv_obj_t *scr_apps;
 static lv_obj_t *scr_settings;
 static lv_obj_t *scr_datetime;
 static lv_obj_t *scr_ota;
-static lv_obj_t *scr_glass;
+static lv_obj_t *scr_photos;
+static lv_obj_t *scr_loc;
+static lv_obj_t *scr_sw;
+static lv_obj_t *scr_phone;
 static lv_obj_t *scr_cc;                   /* 控制中心 */
 static lv_obj_t *scr_notif;                /* 通知中心 */
 #define NOTIF_CNT 2
@@ -266,24 +269,16 @@ static lv_obj_t * set_val_lbl[16];
 
 static const app_def_t apps[] = {
     { LV_SYMBOL_SETTINGS,     "设置", 0xCFCFD6, 0x7A7A82, 1 },
-    { LV_SYMBOL_EYE_OPEN,     "玻璃", 0xD07BFF, 0x7A1FC8, 4 },
     { LV_SYMBOL_WIFI,         "网络", 0x6AAEFF, 0x0A62D6, 2 },
     { LV_SYMBOL_ENVELOPE,     "对话", 0x8E7BFF, 0x4B2FD6, 3 },   /* 图标在 make_app_item 里画成 AI 气泡 */
     { LV_SYMBOL_AUDIO,        "音乐", 0xFF7A7A, 0xD3173F, 5 },
-    { LV_SYMBOL_IMAGE,        "相册", 0xFFC94D, 0xEE8600, 0 },
+    { LV_SYMBOL_IMAGE,        "相册", 0xFFC94D, 0xEE8600, 10 },
     { LV_SYMBOL_BATTERY_FULL, "电量", 0x7BE87B, 0x1E9E1E, 8 },
     { LV_SYMBOL_BLUETOOTH,    "蓝牙", 0x8FDDFF, 0x2085CC, 6 },
     { LV_SYMBOL_BELL,         "闹钟", 0xFFE066, 0xDFA200, 9 },
-    { LV_SYMBOL_GPS,          "定位", 0xC88CFF, 0x6D28C4, 0 },
-    { LV_SYMBOL_LOOP,         "计时", 0x9A9AFF, 0x3F3FD6, 0 },
-    { LV_SYMBOL_VOLUME_MID,   "Podcast", 0xB48CFF, 0x5E22B8, 0 },
-    { LV_SYMBOL_TINT,         "BloodO2",  0xFF7070, 0xC41212, 0 },
-    { LV_SYMBOL_EYE_CLOSE,    "Mindful",  0x7ED8C3, 0x1B8A72, 0 },
-    { LV_SYMBOL_VOLUME_MAX,   "Noise",    0xA6E36A, 0x4E9B12, 0 },
-    { LV_SYMBOL_HOME,         "World",    0x6EC6FF, 0x0B5FA5, 0 },
-    { LV_SYMBOL_EDIT,         "Note",     0xFFD24D, 0xC98A00, 0 },
-    { LV_SYMBOL_CALL,         "Phone",    0x7BE87B, 0x1E9E1E, 0 },
-    { LV_SYMBOL_KEYBOARD,     "Input",    0xB9C2D0, 0x5A6472, 0 },
+    { LV_SYMBOL_GPS,          "定位", 0xC88CFF, 0x6D28C4, 11 },
+    { LV_SYMBOL_LOOP,         "计时", 0x9A9AFF, 0x3F3FD6, 12 },
+    { LV_SYMBOL_CALL,         "电话", 0x7BE87B, 0x1E9E1E, 13 },
 };
 #define APP_CNT ((uint8_t)(sizeof(apps) / sizeof(apps[0])))
 
@@ -564,7 +559,14 @@ static void build_datetime_screen(void);
 static void build_calendar_screen(void);
 static void calendar_open(void);
 static void build_ota_screen(void);
-static void build_glass_screen(void);
+static void build_photos_screen(void);
+static void build_loc_screen(void);
+static void build_sw_screen(void);
+static void build_phone_screen(void);
+static void photos_open(void);
+static void loc_open(void);
+static void sw_open(void);
+static void phone_open(void);
 static void build_pair_screen(void);
 static void build_bt_screen(void);
 static void build_wifi_screen(void);
@@ -2143,7 +2145,10 @@ static void dim_sleep(void)
 
 /* App 打开动作表（供圆形放大转场调用） */
 static void act_settings(void)  { lv_scr_load_anim(scr_settings, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false); }
-static void act_glass(void)     { lv_scr_load_anim(scr_glass,    LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false); }
+static void act_photos(void)    { photos_open(); }
+static void act_loc(void)       { loc_open(); }
+static void act_sw(void)        { sw_open(); }
+static void act_phone(void)     { phone_open(); }
 static void act_network(void)
 {
     wifi_from_settings = 0;
@@ -2191,9 +2196,6 @@ static void app_open_id(uint8_t id)
     case 3:
         zoom_reveal(NULL, c, watch_ui_ai_open);
         break;
-    case 4:
-        zoom_reveal(NULL, c, act_glass);
-        break;
     case 5:
         zoom_reveal(NULL, c, act_music);
         break;
@@ -2205,6 +2207,18 @@ static void app_open_id(uint8_t id)
         break;
     case 9:
         zoom_reveal(NULL, c, act_alarm);
+        break;
+    case 10:
+        zoom_reveal(NULL, c, act_photos);
+        break;
+    case 11:
+        zoom_reveal(NULL, c, act_loc);
+        break;
+    case 12:
+        zoom_reveal(NULL, c, act_sw);
+        break;
+    case 13:
+        zoom_reveal(NULL, c, act_phone);
         break;
     default:
         toast_show("开发中");
@@ -2334,8 +2348,13 @@ static lv_obj_t * make_app_item(lv_obj_t * parent, const app_def_t * a, uint8_t 
 static lv_coord_t grid_toward(lv_coord_t v, lv_coord_t target, int32_t div)
 {
     int32_t d = (int32_t)target - (int32_t)v;
-    if(d > -2 && d < 2) return target;
-    return (lv_coord_t)((int32_t)v + d / div);
+    /* |d| < div 时 d/div 会截断成 0，之前阈值写成 |d|<2 漏掉 ±2，
+       轨道会永远停在离目标 2px 的位置，g_anim_on 一直为真导致后续点击全被
+       click_guard 吞掉、16ms 吸附定时器也一直不退出 */
+    if(d > -div && d < div) return target;
+    int32_t step = d / div;
+    if(step == 0) step = (d > 0) ? 1 : -1;
+    return (lv_coord_t)((int32_t)v + step);
 }
 
 static lv_coord_t grid_rubber(lv_coord_t v, lv_coord_t lo, lv_coord_t hi)
@@ -2463,8 +2482,22 @@ static void grid_press_cb(lv_event_t * e)
     g_drag_y0  = p.y;
     g_last_px  = p.x;
     g_off_x0   = g_off_x;
-    g_click_guard = g_anim_on ? 1 : 0;   /* 吸附动画中按下只停住翻页，不开应用 */
-    g_anim_on  = false;
+    if(g_anim_on) {
+        /* 吸附动画中按下：这次手势只停住翻页、不开应用，并直接落到目标页 */
+        g_click_guard = 1;
+        g_anim_on = false;
+        g_off_x = g_page_target;
+        if(grid_tick_tmr) {
+            lv_timer_del(grid_tick_tmr);
+            grid_tick_tmr = NULL;
+        }
+        for(uint8_t i = 0; i < APP_CNT; i++) {
+            if(g_gi[i].obj) g_gi[i].fresh = 1;
+        }
+        grid_refresh();
+    } else {
+        g_click_guard = 0;
+    }
 }
 
 static void grid_pressing_cb(lv_event_t * e)
@@ -2476,19 +2509,21 @@ static void grid_pressing_cb(lv_event_t * e)
     lv_point_t p;
     lv_indev_get_point(indev, &p);
 
-    int32_t ddx = (int32_t)p.x - (int32_t)g_drag_x0;
+    int32_t dx = (int32_t)p.x - (int32_t)g_drag_x0;
     int32_t ddy = (int32_t)p.y - (int32_t)g_drag_y0;
-    if(ddx < 0) ddx = -ddx;
-    if(ddy < 0) ddy = -ddy;
-    g_moved = (ddx > ddy) ? ddx : ddy;
+    int32_t adx = dx < 0 ? -dx : dx;
+    int32_t ady = ddy < 0 ? -ddy : ddy;
+    g_moved = (adx > ady) ? adx : ady;
     if(g_moved > UI_TAP_SLOP) g_click_guard = 1;
 
     /* 采样速度，松手后靠它判断"快速轻扫" */
     g_vel_x = (int32_t)p.x - (int32_t)g_last_px;
     g_last_px = p.x;
 
+    /* 轨道偏移必须用带符号的 dx：之前误用了 abs 后的 ddx，
+       左滑变成往正方向拉，g_off_x 永远到不了负值，第 2 页起翻不过去 */
     const lv_coord_t lo = (lv_coord_t)(-(int32_t)(GRID_PAGES - 1) * GRID_PAGE_W);
-    g_off_x = grid_rubber((lv_coord_t)(g_off_x0 + ddx), lo, 0);
+    g_off_x = grid_rubber((lv_coord_t)(g_off_x0 + dx), lo, 0);
 
     grid_refresh();
 }
@@ -2556,11 +2591,21 @@ static void grid_tick_cb(lv_timer_t * t)
         g_off_x = grid_toward(g_off_x, g_page_target, 3);
         if(g_off_x == g_page_target) {
             g_anim_on = false;
+            /* 最后一帧强制落位：否则缓动残留会让 lx/ly 与实际图标差几像素，
+               scr_apps 的点击命中判定就会偏 */
+            for(uint8_t i = 0; i < APP_CNT; i++) {
+                if(g_gi[i].obj) g_gi[i].fresh = 1;
+            }
             grid_refresh();
             grid_tick_tmr = NULL;
             lv_timer_del(t);
             return;
         }
+    } else if(!g_anim_on) {
+        /* 防御：不再吸附时定时器必须退出，避免 16ms 空转 */
+        grid_tick_tmr = NULL;
+        lv_timer_del(t);
+        return;
     }
 
     grid_refresh();
@@ -4234,119 +4279,6 @@ static void build_ota_screen(void)
     lv_timer_create(ota_poll_cb, 100, NULL);
 }
 
-/**********************
- *   5. 液态玻璃演示（可拖动方块）
- **********************/
-#define GLASS_CNT   3
-
-typedef struct {
-    lv_obj_t * obj;
-    int32_t    x, y;        /* 当前实际位置 */
-    int32_t    tx, ty;      /* 手指给的目标位置，实际位置靠阻尼追上去 = 液态拖尾 */
-    lv_coord_t w, h;
-} glass_t;
-
-static glass_t glass_blocks[GLASS_CNT];
-static lv_timer_t * glass_timer;
-static bool glass_dragging;
-
-static void glass_zoom_cb(void * var, int32_t v)
-{
-    lv_obj_set_style_transform_zoom((lv_obj_t *)var, v, 0);
-}
-
-/* 阻尼跟随：不发飘也不死跟手 */
-static void glass_tick_cb(lv_timer_t * t)
-{
-    bool busy = false;
-
-    for(int i = 0; i < GLASS_CNT; i++) {
-        glass_t * g = &glass_blocks[i];
-        if(g->obj == NULL) continue;
-
-        const int32_t dx = g->tx - g->x;
-        const int32_t dy = g->ty - g->y;
-        if(dx == 0 && dy == 0) continue;
-
-        int32_t sx = dx * 42 / 100;
-        int32_t sy = dy * 42 / 100;
-        if(dx && sx == 0) sx = (dx > 0) ? 1 : -1;
-        if(dy && sy == 0) sy = (dy > 0) ? 1 : -1;
-
-        g->x += sx;
-        g->y += sy;
-        lv_obj_set_pos(g->obj, g->x, g->y);
-        busy = true;
-    }
-
-    if(!busy && !glass_dragging) {
-        lv_timer_del(t);
-        glass_timer = NULL;
-    }
-}
-
-static void glass_pressed_cb(lv_event_t * e)
-{
-    glass_t * g = (glass_t *)lv_event_get_user_data(e);
-    glass_dragging = true;
-
-    lv_obj_move_foreground(g->obj);
-    lv_obj_set_style_shadow_width(g->obj, 28, 0);
-    lv_obj_set_style_shadow_opa(g->obj, 110, 0);
-    lv_obj_set_style_border_opa(g->obj, 165, 0);
-    lv_obj_set_style_bg_opa(g->obj, 74, 0);
-
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, g->obj);
-    lv_anim_set_values(&a, 256, 276);
-    lv_anim_set_time(&a, 130);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-    lv_anim_set_exec_cb(&a, glass_zoom_cb);
-    lv_anim_start(&a);
-
-    if(glass_timer == NULL) glass_timer = lv_timer_create(glass_tick_cb, 16, NULL);
-}
-
-static void glass_pressing_cb(lv_event_t * e)
-{
-    glass_t * g = (glass_t *)lv_event_get_user_data(e);
-    lv_indev_t * indev = lv_indev_get_act();
-    if(indev == NULL) return;
-
-    lv_point_t v;
-    lv_indev_get_vect(indev, &v);
-    if(v.x == 0 && v.y == 0) return;
-
-    g->tx += v.x;
-    g->ty += v.y;
-
-    if(g->tx < 0) g->tx = 0;
-    if(g->ty < 0) g->ty = 0;
-    if(g->tx > 296 - g->w) g->tx = 296 - g->w;
-    if(g->ty > 240 - g->h) g->ty = 240 - g->h;
-}
-
-static void glass_released_cb(lv_event_t * e)
-{
-    glass_t * g = (glass_t *)lv_event_get_user_data(e);
-    glass_dragging = false;
-
-    lv_obj_set_style_shadow_width(g->obj, 20, 0);
-    lv_obj_set_style_shadow_opa(g->obj, 80, 0);
-    lv_obj_set_style_border_opa(g->obj, 96, 0);
-    lv_obj_set_style_bg_opa(g->obj, 52, 0);
-
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, g->obj);
-    lv_anim_set_values(&a, 276, 256);
-    lv_anim_set_time(&a, 220);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-    lv_anim_set_exec_cb(&a, glass_zoom_cb);
-    lv_anim_start(&a);
-}
-
 /* 柔和光斑：两层叠出边缘渐隐，模拟模糊 */
 static void make_glow(lv_obj_t * parent, int32_t x, int32_t y, lv_coord_t d,
                       uint32_t c1, uint32_t c2, lv_opa_t opa)
@@ -4372,130 +4304,6 @@ static void make_glow(lv_obj_t * parent, int32_t x, int32_t y, lv_coord_t d,
     lv_obj_set_style_bg_opa(inner, opa, 0);
     lv_obj_clear_flag(inner, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(inner, LV_OBJ_FLAG_CLICKABLE);
-}
-
-/* 玻璃方块：半透明白 + 竖向渐变 + 亮边 + 投影 + 顶部高光 */
-static lv_obj_t * make_glass_block(lv_obj_t * parent, int32_t x, int32_t y,
-                                   lv_coord_t w, lv_coord_t h, lv_coord_t r,
-                                   const char * sym, const char * txt, uint8_t idx)
-{
-    lv_obj_t * o = lv_obj_create(parent);
-    lv_obj_remove_style_all(o);
-    lv_obj_set_size(o, w, h);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_style_radius(o, r, 0);
-    lv_obj_set_style_bg_color(o, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_bg_grad_color(o, lv_color_hex(0x9CC3FF), 0);
-    lv_obj_set_style_bg_grad_dir(o, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_opa(o, 52, 0);
-    lv_obj_set_style_border_width(o, 1, 0);
-    lv_obj_set_style_border_color(o, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_border_opa(o, 96, 0);
-    lv_obj_set_style_shadow_width(o, 20, 0);
-    lv_obj_set_style_shadow_color(o, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_shadow_opa(o, 80, 0);
-    lv_obj_set_style_shadow_ofs_y(o, 8, 0);
-    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_transform_pivot_x(o, lv_pct(50), 0);
-    lv_obj_set_style_transform_pivot_y(o, lv_pct(50), 0);
-
-    /* 顶部那条高光，玻璃感全靠它（窄一点、淡一点，圆角上才不生硬） */
-    lv_obj_t * hl = lv_obj_create(o);
-    lv_obj_remove_style_all(hl);
-    lv_obj_set_size(hl, w * 45 / 100, 2);
-    lv_obj_align(hl, LV_ALIGN_TOP_MID, 0, 5);
-    lv_obj_set_style_radius(hl, 1, 0);
-    lv_obj_set_style_bg_color(hl, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_bg_opa(hl, 95, 0);
-    lv_obj_clear_flag(hl, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(hl, LV_OBJ_FLAG_CLICKABLE);
-
-    if(sym && txt && w >= h * 3 / 2) {
-        /* 胶囊：图标在左、文字在右 */
-        lv_obj_t * ic = lv_label_create(o);
-        lv_obj_set_style_text_font(ic, &lv_font_montserrat_24, 0);
-        lv_obj_set_style_text_color(ic, C_WHITE, 0);
-        lv_label_set_text(ic, sym);
-        lv_obj_align(ic, LV_ALIGN_LEFT_MID, 14, 0);
-
-        lv_obj_t * tx = lv_label_create(o);
-        lv_obj_set_style_text_font(tx, &lv_font_watch_14, 0);
-        lv_obj_set_style_text_color(tx, C_WHITE, 0);
-        lv_label_set_text(tx, txt);
-        lv_obj_align(tx, LV_ALIGN_LEFT_MID, 46, 0);
-    }
-    else {
-        if(sym) {
-            lv_obj_t * ic = lv_label_create(o);
-            lv_obj_set_style_text_font(ic, &lv_font_montserrat_24, 0);
-            lv_obj_set_style_text_color(ic, C_WHITE, 0);
-            lv_label_set_text(ic, sym);
-            lv_obj_align(ic, txt ? LV_ALIGN_TOP_MID : LV_ALIGN_CENTER, 0, txt ? 12 : 0);
-        }
-        if(txt) {
-            lv_obj_t * tx = lv_label_create(o);
-            lv_obj_set_style_text_font(tx, &lv_font_watch_14, 0);
-            lv_obj_set_style_text_color(tx, C_WHITE, 0);
-            lv_label_set_text(tx, txt);
-            lv_obj_align(tx, LV_ALIGN_BOTTOM_MID, 0, -6);
-        }
-    }
-
-    glass_t * g = &glass_blocks[idx];
-    g->obj = o;
-    g->x = g->tx = x;
-    g->y = g->ty = y;
-    g->w = w;
-    g->h = h;
-
-    lv_obj_add_event_cb(o, glass_pressed_cb, LV_EVENT_PRESSED, g);
-    lv_obj_add_event_cb(o, glass_pressing_cb, LV_EVENT_PRESSING, g);
-    lv_obj_add_event_cb(o, glass_released_cb, LV_EVENT_RELEASED, g);
-    lv_obj_add_event_cb(o, glass_released_cb, LV_EVENT_PRESS_LOST, g);
-
-    return o;
-}
-
-static void build_glass_screen(void)
-{
-    scr_glass = lv_obj_create(NULL);
-    lv_obj_remove_style_all(scr_glass);
-    lv_obj_set_style_bg_color(scr_glass, C_BG, 0);
-    lv_obj_set_style_bg_opa(scr_glass, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(scr_glass, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(scr_glass, settings_back_cb, LV_EVENT_GESTURE, NULL);
-
-    /* 背景光斑：玻璃要有东西可以透 */
-    make_glow(scr_glass, 14, -6, 150, 0x3A6BFF, 0x00E0FF, 120);
-    make_glow(scr_glass, 148, 96, 170, 0xFF2D6F, 0xFFB300, 105);
-    make_glow(scr_glass, 96, 24, 90, 0x8E5CFF, 0x000000, 90);
-
-    lv_obj_t * back = lv_label_create(scr_glass);
-    lv_obj_set_style_text_font(back, &lv_font_montserrat_24, 0);
-    lv_obj_set_style_text_color(back, C_WHITE, 0);
-    lv_label_set_text(back, LV_SYMBOL_LEFT);
-    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 36, 22);
-    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(back, 16);
-    lv_obj_add_event_cb(back, settings_back_cb, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t * title = lv_label_create(scr_glass);
-    lv_obj_set_style_text_font(title, &lv_font_watch_20, 0);
-    lv_obj_set_style_text_color(title, C_WHITE, 0);
-    lv_label_set_text(title, "液态玻璃");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 8);
-
-    /* 三个可拖动玻璃块 */
-    make_glass_block(scr_glass, 18, 46, 92, 92, 30, LV_SYMBOL_PLAY, NULL, 0);
-    make_glass_block(scr_glass, 128, 44, 132, 58, 29, LV_SYMBOL_AUDIO, "音乐", 1);
-    make_glass_block(scr_glass, 176, 128, 88, 88, 44, LV_SYMBOL_BELL, NULL, 2);
-
-    lv_obj_t * hint = lv_label_create(scr_glass);
-    lv_obj_set_style_text_font(hint, &lv_font_watch_14, 0);
-    lv_obj_set_style_text_color(hint, C_SUB, 0);
-    lv_label_set_text(hint, "拖动试试");
-    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -6);
 }
 
 /**********************
@@ -7262,6 +7070,361 @@ static void build_charge_screen(void)
 }
 
 /**********************
+ *   10. 相册 / 定位 / 计时 / 电话
+ **********************/
+static void simple_back_cb(lv_event_t * e)
+{
+    if(lv_event_get_code(e) == LV_EVENT_GESTURE) {
+        lv_indev_t * indev = lv_event_get_indev(e);
+        if(indev == NULL || lv_indev_get_gesture_dir(indev) != LV_DIR_RIGHT) return;
+    }
+    lv_scr_load_anim(scr_apps, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
+}
+
+static lv_obj_t * simple_screen_create(const char * title)
+{
+    lv_obj_t * scr = lv_obj_create(NULL);
+    lv_obj_remove_style_all(scr);
+    lv_obj_set_style_bg_color(scr, C_BG, 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(scr, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(scr, simple_back_cb, LV_EVENT_GESTURE, NULL);
+
+    lv_obj_t * back = lv_label_create(scr);
+    lv_obj_set_style_text_font(back, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(back, C_ACCENT, 0);
+    lv_label_set_text(back, LV_SYMBOL_LEFT);
+    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 36, 14);
+    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(back, 16);
+    lv_obj_add_event_cb(back, simple_back_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t * ttl = lv_label_create(scr);
+    lv_obj_set_style_text_font(ttl, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(ttl, C_SUB, 0);
+    lv_label_set_text(ttl, title);
+    lv_obj_align(ttl, LV_ALIGN_TOP_MID, 0, 7);
+    return scr;
+}
+
+static lv_obj_t * simple_pill_btn(lv_obj_t * parent, const char * txt,
+                                  lv_coord_t x, lv_coord_t y, lv_coord_t w, lv_coord_t h,
+                                  lv_event_cb_t cb, lv_obj_t ** lbl_out)
+{
+    lv_obj_t * b = lv_obj_create(parent);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_size(b, w, h);
+    lv_obj_set_pos(b, x, y);
+    lv_obj_set_style_radius(b, h / 2, 0);
+    lv_obj_set_style_bg_color(b, C_ROW, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(b, 1, 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_border_opa(b, 20, 0);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(b, 4);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
+    press_feedback(b);
+
+    lv_obj_t * l = lv_label_create(b);
+    lv_obj_set_style_text_font(l, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(l, C_WHITE, 0);
+    lv_label_set_text(l, txt);
+    lv_obj_center(l);
+    if(lbl_out) *lbl_out = l;
+    return b;
+}
+
+/* ---------------- 10.1 相册 ----------------
+ * 背景图后续按需求改为从 flash 资源或 SD 卡读取，这里先保留页面与内置图占位。 */
+static void photos_open(void)
+{
+    if(scr_photos == NULL) return;
+    lv_scr_load_anim(scr_photos, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+}
+
+static void build_photos_screen(void)
+{
+    scr_photos = simple_screen_create("相册");
+    make_glow(scr_photos, 38, 26, 220, 0xFFB300, 0x7A3C00, 36);
+
+    lv_obj_t * pic = lv_img_create(scr_photos);
+    lv_img_set_src(pic, &sunflower_logo_img);
+    lv_obj_align(pic, LV_ALIGN_CENTER, 0, 2);
+
+    lv_obj_t * cap = lv_label_create(scr_photos);
+    lv_obj_set_style_text_font(cap, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(cap, C_SUB, 0);
+    lv_label_set_text(cap, "内置图片");
+    lv_obj_align(cap, LV_ALIGN_BOTTOM_MID, 0, -4);
+}
+
+/* ---------------- 10.2 定位（本板无 GPS，状态页） ---------------- */
+static lv_obj_t * loc_status_lbl;
+
+static void loc_refresh(void)
+{
+    if(loc_status_lbl == NULL) return;
+    if(get_total_connect_dev() > 0) {
+        if(bt_remote_name[0])
+            lv_label_set_text_fmt(loc_status_lbl, "蓝牙已连接：%s", bt_remote_name);
+        else
+            lv_label_set_text(loc_status_lbl, "蓝牙已连接");
+    } else {
+        lv_label_set_text(loc_status_lbl, "未连接手机");
+    }
+}
+
+static void loc_poll_cb(lv_timer_t * t)
+{
+    (void)t;
+    if(lv_scr_act() != scr_loc) return;
+    loc_refresh();
+}
+
+static void loc_open(void)
+{
+    if(scr_loc == NULL) return;
+    loc_refresh();
+    lv_scr_load_anim(scr_loc, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+}
+
+static void build_loc_screen(void)
+{
+    scr_loc = simple_screen_create("定位");
+    make_glow(scr_loc, 88, 30, 120, 0xC88CFF, 0x3F1F8F, 70);
+
+    lv_obj_t * ic = lv_label_create(scr_loc);
+    lv_obj_set_style_text_font(ic, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(ic, C_WHITE, 0);
+    lv_label_set_text(ic, LV_SYMBOL_GPS);
+    lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 34);
+
+    loc_status_lbl = lv_label_create(scr_loc);
+    lv_obj_set_style_text_font(loc_status_lbl, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(loc_status_lbl, C_WHITE, 0);
+    lv_label_set_text(loc_status_lbl, "未连接手机");
+    lv_obj_align(loc_status_lbl, LV_ALIGN_TOP_MID, 0, 118);
+
+    lv_obj_t * hint = lv_label_create(scr_loc);
+    lv_obj_set_style_text_font(hint, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(hint, C_SUB, 0);
+    lv_label_set_text(hint, "本机无 GPS");
+    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 148);
+
+    lv_obj_t * hint2 = lv_label_create(scr_loc);
+    lv_obj_set_style_text_font(hint2, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(hint2, C_SUB, 0);
+    lv_label_set_text(hint2, "请在手机查看");
+    lv_obj_align(hint2, LV_ALIGN_TOP_MID, 0, 172);
+
+    loc_refresh();
+    lv_timer_create(loc_poll_cb, 1000, NULL);
+}
+
+/* ---------------- 10.3 计时（秒表） ---------------- */
+static lv_obj_t * sw_time_lbl;
+static lv_obj_t * sw_btn_lbl;
+static uint32_t   sw_elapsed_ms;
+static uint32_t   sw_start_tick;
+static bool       sw_running;
+
+static uint32_t sw_total_ms(void)
+{
+    return sw_elapsed_ms + (sw_running ? (uint32_t)(lv_tick_get() - sw_start_tick) : 0);
+}
+
+static void sw_refresh(void)
+{
+    if(sw_time_lbl == NULL) return;
+    uint32_t ms = sw_total_ms();
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%02u:%02u.%02u",
+             (unsigned)((ms / 60000) % 100),
+             (unsigned)((ms / 1000) % 60),
+             (unsigned)((ms / 10) % 100));
+    lv_label_set_text(sw_time_lbl, buf);
+}
+
+static void sw_tick_cb(lv_timer_t * t)
+{
+    (void)t;
+    if(lv_scr_act() != scr_sw) return;
+    sw_refresh();
+}
+
+static void sw_toggle_cb(lv_event_t * e)
+{
+    (void)e;
+    if(sw_running) {
+        sw_elapsed_ms += (uint32_t)(lv_tick_get() - sw_start_tick);
+        sw_running = false;
+        if(sw_btn_lbl) lv_label_set_text(sw_btn_lbl, "继续");
+    } else {
+        sw_start_tick = lv_tick_get();
+        sw_running = true;
+        if(sw_btn_lbl) lv_label_set_text(sw_btn_lbl, "暂停");
+    }
+    sw_refresh();
+}
+
+static void sw_reset_cb(lv_event_t * e)
+{
+    (void)e;
+    sw_running = false;
+    sw_elapsed_ms = 0;
+    if(sw_btn_lbl) lv_label_set_text(sw_btn_lbl, "开始");
+    sw_refresh();
+}
+
+static void sw_open(void)
+{
+    if(scr_sw == NULL) return;
+    sw_refresh();
+    lv_scr_load_anim(scr_sw, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+}
+
+static void build_sw_screen(void)
+{
+    scr_sw = simple_screen_create("计时");
+    make_glow(scr_sw, 68, 48, 160, 0x9A9AFF, 0x1F1F6F, 32);
+
+    sw_time_lbl = lv_label_create(scr_sw);
+    lv_obj_set_style_text_font(sw_time_lbl, &lv_font_montserrat_32, 0);
+    lv_obj_set_style_text_color(sw_time_lbl, C_WHITE, 0);
+    lv_label_set_text(sw_time_lbl, "00:00.00");
+    lv_obj_align(sw_time_lbl, LV_ALIGN_TOP_MID, 0, 62);
+
+    simple_pill_btn(scr_sw, "重置", 44, 172, 92, 40, sw_reset_cb, NULL);
+    simple_pill_btn(scr_sw, "开始", 160, 172, 92, 40, sw_toggle_cb, &sw_btn_lbl);
+
+    sw_refresh();
+    lv_timer_create(sw_tick_cb, 50, NULL);
+}
+
+/* ---------------- 10.4 电话（蓝牙 HFP） ---------------- */
+static lv_obj_t * phone_status_lbl;
+static lv_obj_t * phone_call_btn;
+static lv_obj_t * phone_call_txt;
+
+static void phone_refresh(void)
+{
+    if(scr_phone == NULL) return;
+
+    const bool conn = (get_total_connect_dev() > 0);
+    const u8 st = conn ? get_call_status() : BT_CALL_HANGUP;
+    const char * act = "最近通话";
+    bool red = false;
+
+    if(!conn) {
+        if(phone_status_lbl) lv_label_set_text(phone_status_lbl, "未连接蓝牙");
+    } else if(st == BT_CALL_INCOMING) {
+        if(phone_status_lbl) lv_label_set_text(phone_status_lbl, "来电");
+        act = "接听";
+    } else if(st == BT_CALL_ACTIVE || st == BT_CALL_OUTGOING || st == BT_CALL_ALERT) {
+        if(phone_status_lbl) lv_label_set_text(phone_status_lbl, "通话中");
+        act = "断开";
+        red = true;
+    } else if(phone_status_lbl) {
+        if(bt_remote_name[0])
+            lv_label_set_text_fmt(phone_status_lbl, "蓝牙已连接：%s", bt_remote_name);
+        else
+            lv_label_set_text(phone_status_lbl, "蓝牙已连接");
+    }
+
+    if(phone_call_txt) lv_label_set_text(phone_call_txt, act);
+    if(phone_call_btn) {
+        lv_obj_set_style_bg_color(phone_call_btn, lv_color_hex(red ? 0xFF453A : 0x30D158), 0);
+        lv_obj_set_style_bg_grad_color(phone_call_btn, lv_color_hex(red ? 0xC22A20 : 0x1E9E36), 0);
+    }
+}
+
+static void phone_poll_cb(lv_timer_t * t)
+{
+    (void)t;
+    if(lv_scr_act() != scr_phone) return;
+    phone_refresh();
+}
+
+static void phone_call_cb(lv_event_t * e)
+{
+    (void)e;
+    if(get_total_connect_dev() == 0) {
+        toast_show("未连接蓝牙");
+        return;
+    }
+
+    const u8 st = get_call_status();
+    if(st == BT_CALL_INCOMING) {
+        user_send_cmd_prepare(USER_CTRL_HFP_CALL_ANSWER, 0, NULL);
+    } else if(st == BT_CALL_ACTIVE || st == BT_CALL_OUTGOING || st == BT_CALL_ALERT) {
+        user_send_cmd_prepare(USER_CTRL_HFP_CALL_HANGUP, 0, NULL);
+    } else {
+        user_send_cmd_prepare(USER_CTRL_HFP_CALL_LAST_NO, 0, NULL);
+    }
+    phone_refresh();
+}
+
+static void phone_open(void)
+{
+    if(scr_phone == NULL) return;
+    phone_refresh();
+    lv_scr_load_anim(scr_phone, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+}
+
+static void build_phone_screen(void)
+{
+    scr_phone = simple_screen_create("电话");
+    make_glow(scr_phone, 82, 38, 132, 0x30D158, 0x0F4F22, 40);
+
+    phone_status_lbl = lv_label_create(scr_phone);
+    lv_obj_set_style_text_font(phone_status_lbl, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(phone_status_lbl, C_SUB, 0);
+    lv_label_set_text(phone_status_lbl, "未连接蓝牙");
+    lv_obj_align(phone_status_lbl, LV_ALIGN_TOP_MID, 0, 42);
+
+    phone_call_btn = lv_obj_create(scr_phone);
+    lv_obj_remove_style_all(phone_call_btn);
+    lv_obj_set_size(phone_call_btn, 76, 76);
+    lv_obj_align(phone_call_btn, LV_ALIGN_TOP_MID, 0, 72);
+    lv_obj_set_style_radius(phone_call_btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(phone_call_btn, lv_color_hex(0x30D158), 0);
+    lv_obj_set_style_bg_grad_color(phone_call_btn, lv_color_hex(0x1E9E36), 0);
+    lv_obj_set_style_bg_grad_dir(phone_call_btn, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_opa(phone_call_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_shadow_width(phone_call_btn, 16, 0);
+    lv_obj_set_style_shadow_color(phone_call_btn, lv_color_hex(0x30D158), 0);
+    lv_obj_set_style_shadow_opa(phone_call_btn, 90, 0);
+    lv_obj_clear_flag(phone_call_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(phone_call_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(phone_call_btn, phone_call_cb, LV_EVENT_CLICKED, NULL);
+    press_feedback(phone_call_btn);
+
+    lv_obj_t * ic = lv_label_create(phone_call_btn);
+    lv_obj_set_style_text_font(ic, &lv_font_montserrat_32, 0);
+    lv_obj_set_style_text_color(ic, C_WHITE, 0);
+    lv_label_set_text(ic, LV_SYMBOL_CALL);
+    lv_obj_center(ic);
+
+    phone_call_txt = lv_label_create(scr_phone);
+    lv_obj_set_style_text_font(phone_call_txt, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(phone_call_txt, C_WHITE, 0);
+    lv_label_set_text(phone_call_txt, "最近通话");
+    lv_obj_align(phone_call_txt, LV_ALIGN_TOP_MID, 0, 164);
+
+    lv_obj_t * hint = lv_label_create(scr_phone);
+    lv_obj_set_style_text_font(hint, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(hint, C_SUB, 0);
+    lv_label_set_text(hint, "连接蓝牙可通话");
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -12);
+
+    phone_refresh();
+    lv_timer_create(phone_poll_cb, 500, NULL);
+}
+
+/**********************
  *   11. 闹钟：列表 / 编辑 / 铃声 / 响铃
  **********************/
 #define ALARM_WHEEL_PITCH 36
@@ -9461,7 +9624,6 @@ void watch_ui_init(lv_ui * ui)
     build_datetime_screen();
     build_calendar_screen();
     build_ota_screen();
-    build_glass_screen();
     build_pair_screen();
     build_bt_screen();
     build_wifi_screen();
@@ -9473,6 +9635,10 @@ void watch_ui_init(lv_ui * ui)
     build_cc_screen();
     build_notif_screen();
     build_charge_screen();
+    build_photos_screen();
+    build_loc_screen();
+    build_sw_screen();
+    build_phone_screen();
     build_alarm_list_screen();
     build_alarm_edit_screen();
     build_ring_screen();
