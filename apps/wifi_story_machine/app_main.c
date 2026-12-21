@@ -9,6 +9,12 @@
 #include "event/device_event.h"
 #include "event/net_event.h"
 #include "wifi/wifi_connect.h"
+#ifdef CONFIG_STORY_SD_SELFTEST
+#include "asm/gpio.h"
+#include "asm/clock.h"
+#include "fs/fs.h"
+#include "dev_manager.h"
+#endif
 
 
 /*中断列表 */
@@ -259,6 +265,51 @@ static void story_bringup_hb(void *p)
         os_time_dly(100);
     }
 }
+
+#ifdef CONFIG_STORY_SD_SELFTEST
+/* 临时 SD 自检：开机 3s 后按旧豆包页升级按钮的路径初始化并挂载 sd0，
+   只打印驱动/挂载日志，不执行升级。调完删掉或关掉宏 */
+static void story_sd_selftest_task(void *p)
+{
+    struct __dev *dev = NULL;
+    FILE *fp;
+    u32 t0;
+
+    os_time_dly(300);   /* 3s：等系统/UI 稳定 */
+
+    printf("SD_SELFTEST: start pa4=%d sys=%d hsb=%d lsb=%d sd=%d\r\n",
+           gpio_read(IO_PORTA_04),
+           clk_get("sys"), clk_get("hsb"), clk_get("timer"), clk_get("sd"));
+
+    t0 = timer_get_ms();
+    dev_manager_init();
+    printf("SD_SELFTEST: dev_manager_init done, cost %ums\r\n",
+           (u32)(timer_get_ms() - t0));
+
+    dev = dev_manager_find_spec("sd0", 0);
+    printf("SD_SELFTEST: sd0 dev=0x%08x ready=%d\r\n",
+           (u32)dev, sdcard_storage_device_ready("sd0"));
+    if (dev) {
+        const char *root = dev_manager_get_root_path(dev);
+        printf("SD_SELFTEST: root=%s\r\n", root ? root : "(null)");
+
+        fp = fopen("storage/sd0/C/update.ufw", "r");
+        printf("SD_SELFTEST: fopen update.ufw=%s\r\n", fp ? "OK" : "FAIL");
+        if (fp) {
+            u8 hdr[8] = {0};
+            int n = fread(hdr, 1, sizeof(hdr), fp);
+            printf("SD_SELFTEST: fread=%d hdr=%02x %02x %02x %02x\r\n",
+                   n, hdr[0], hdr[1], hdr[2], hdr[3]);
+            fclose(fp);
+        }
+    }
+    printf("SD_SELFTEST: done\r\n");
+
+    while (1) {
+        os_time_dly(1000);
+    }
+}
+#endif
 #endif
 
 #ifdef CONFIG_STORY_AUDIO_TEST
@@ -524,6 +575,9 @@ void app_main()
     }
     /* SD 不在开机时挂载：卡异常会拖住启动/电源键，改为豆包页“升级”按需初始化 */
     os_task_create(story_bringup_hb, NULL, 10, 1024, 0, "story_bringup_hb");
+#ifdef CONFIG_STORY_SD_SELFTEST
+    os_task_create(story_sd_selftest_task, NULL, 4, 1024, 0, "sd_selftest");
+#endif
 #ifdef CONFIG_STORY_AUDIO_TEST
     os_task_create(story_mic_test_task, NULL, 11, 2048, 0, "story_mic_test");
 #endif

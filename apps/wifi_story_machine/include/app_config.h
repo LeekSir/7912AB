@@ -29,6 +29,12 @@
 /* 阶段3：LCD bring-up（NT1137G0020-V2，240x296，JD9853，4L1P SPI） */
 #define CONFIG_STORY_LCD_TEST                   1
 
+/* SD 卡调试自检：开机 3 秒后自动初始化并挂载 sd0，只打印诊断日志不升级。
+   调完 SD 卡问题后改回 0 或删除。 */
+#ifndef CONFIG_STORY_SD_SELFTEST
+#define CONFIG_STORY_SD_SELFTEST                1
+#endif
+
 /* 阶段3 UI：打开 DUI UI 框架（lcd_ui_init + UIPACKRES + music_ui） */
 #define CONFIG_UI_ENABLE                        1
 #define CONFIG_STORY_UI                         1
