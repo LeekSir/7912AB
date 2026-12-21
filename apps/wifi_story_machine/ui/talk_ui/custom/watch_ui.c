@@ -355,9 +355,17 @@ static lv_timer_t *mus_ctrl_tmr;
 static bool        mus_ducking;                      /* AI 唤醒压低音量中 */
 static uint8_t     mus_vol_save = 62;                /* ducking 前的音量 */
 static bool        mus_playing = true;
-static int32_t     mus_pos = 42;                     /* 已播秒数 */
+static int32_t     mus_pos = 0;                      /* 已播秒数 */
 #define MUS_LEN 213
-static int32_t     mus_total = MUS_LEN;              /* 当前曲目总秒数（蓝牙取手机上报） */
+static int32_t     mus_total = 0;                    /* 当前曲目总秒数（0=未拿到，蓝牙显示 --:--） */
+static uint32_t    mus_bt_pos_raw;                   /* 最近一次 AVRCP 上报的毫秒位置 */
+static uint32_t    mus_bt_pos_tick;                  /* 收到该位置时的 lv_tick */
+static uint8_t     mus_bt_pos_valid;
+static int32_t     mus_bt_disp_pos = -1;             /* 当前已显示的秒数，避免重复刷新 */
+static uint8_t     mus_cmd_pending;                  /* 已发播放/暂停命令，等手机状态回传 */
+static uint32_t    mus_cmd_tick;
+static bool        mus_cmd_target;
+static lv_timer_t *mus_bt_req_tmr;
 
 /* ---- AI 语音助手 ---- */
 #define AI_CY        122                             /* 中心圆核纵向位置（下移避开平台按钮） */
@@ -615,6 +623,7 @@ static void alarm_list_refresh(void);
 static void act_alarm(void);
 static void music_open(void);
 static void mus_bt_sync(void);
+static void mus_refresh(void);
 static void music_enter(ui_src_t src);
 static void mus_ctrl_show(void);
 static void clock_refresh(void);
@@ -4392,9 +4401,18 @@ static void music_enter(ui_src_t src)
     mus_ctrl_show();
 
     if(src == UI_SRC_BT) {
-        /* 进蓝牙播放页主动拉一次手机侧歌曲信息和进度 */
+        /* 先用已有的缓存同步刷新，再主动拉一次手机侧歌曲信息和进度 */
+        mus_total = (bt_music_total_ms >= 1000) ? (int32_t)(bt_music_total_ms / 1000) : 0;
+        mus_bt_pos_valid = 0;
+        mus_bt_disp_pos = -1;
+        mus_cmd_pending = 0;
+        mus_refresh();
         user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_MUSIC_INFO, 0, NULL);
         user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_PLAY_TIME, 0, NULL);
+    } else {
+        mus_pos = 0;
+        mus_total = MUS_LEN;
+        mus_refresh();
     }
 }
 
@@ -4494,10 +4512,14 @@ static void bt_status_text_refresh(void)
 static void bt_status_poll_cb(lv_timer_t * t)
 {
     (void)t;
+    static uint8_t poll_div;
     bool connected = (get_total_connect_dev() > 0);
 
-    mus_bt_sync();      /* 播放页：同步 AVRCP 状态/歌名/进度/音量 */
-    bt_status_text_refresh();   /* 远端设备名可能稍后到，文字变了才刷 */
+    mus_bt_sync();      /* 250ms：播放页平滑同步 AVRCP 状态/歌名/进度/音量 */
+    /* 配对页/蓝牙页文字保持原 500ms 节奏，避免无谓的 snprintf/比较翻倍 */
+    if ((++poll_div & 1) == 0) {
+        bt_status_text_refresh();   /* 远端设备名可能稍后到，文字变了才刷 */
+    }
 
     if(connected == bt_connected_prev) {
         return;
@@ -6171,8 +6193,23 @@ static void mus_time_update(void)
 {
     if(mus_time == NULL) return;
     char buf[24];
-    int32_t total = mus_total > 0 ? mus_total : MUS_LEN;
-    int32_t pos = mus_pos > total ? total : mus_pos;
+    int32_t total = mus_total;
+    int32_t pos = mus_pos;
+    if(pos < 0) pos = 0;
+    if(total <= 0) {
+        if(ui_st.src == UI_SRC_BT) {
+            if(mus_bt_pos_valid) {
+                lv_snprintf(buf, sizeof(buf), "%d:%02d / --:--",
+                            (int)(pos / 60), (int)(pos % 60));
+                lv_label_set_text(mus_time, buf);
+            } else {
+                lv_label_set_text(mus_time, "--:--");
+            }
+            return;
+        }
+        total = MUS_LEN;                /* 在线试听占位总长 */
+    }
+    if(pos > total) pos = total;
 
     lv_snprintf(buf, sizeof(buf), "%d:%02d / %d:%02d",
                 (int)(pos / 60), (int)(pos % 60),
@@ -6182,13 +6219,36 @@ static void mus_time_update(void)
 
 static void mus_refresh(void)
 {
-    int32_t total = mus_total > 0 ? mus_total : MUS_LEN;
-    int32_t pos = mus_pos > total ? total : mus_pos;
+    int32_t total = mus_total;
+    int32_t pos = mus_pos;
 
     if(mus_prog) {
-        lv_bar_set_value(mus_prog, (int32_t)((int32_t)pos * 1000 / total), LV_ANIM_OFF);
+        if(total > 0) {
+            if(pos < 0) pos = 0;
+            if(pos > total) pos = total;
+            lv_bar_set_value(mus_prog, (int32_t)((int32_t)pos * 1000 / total), LV_ANIM_OFF);
+        } else {
+            lv_bar_set_value(mus_prog, 0, LV_ANIM_OFF);
+        }
     }
     mus_time_update();
+}
+
+/* 切歌/播放命令发出后补拉一次 AVRCP 信息：不依赖手机主动通知 */
+static void mus_bt_req_cb(lv_timer_t * t)
+{
+    if(t) lv_timer_del(t);
+    mus_bt_req_tmr = NULL;
+    if(ui_st.src == UI_SRC_BT && get_total_connect_dev() > 0) {
+        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_MUSIC_INFO, 0, NULL);
+        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_PLAY_TIME, 0, NULL);
+    }
+}
+
+static void mus_bt_req_schedule(uint32_t delay)
+{
+    if(mus_bt_req_tmr) lv_timer_del(mus_bt_req_tmr);
+    mus_bt_req_tmr = lv_timer_create(mus_bt_req_cb, delay, NULL);
 }
 
 static void mus_tick_cb(lv_timer_t * t)
@@ -6198,6 +6258,7 @@ static void mus_tick_cb(lv_timer_t * t)
     if(ui_st.src == UI_SRC_BT) return;      /* 蓝牙进度由手机 AVRCP 上报 */
     if(!mus_playing) return;
 
+    if(mus_total <= 0) mus_total = MUS_LEN;
     mus_pos++;
     if(mus_pos >= mus_total) mus_pos = 0;
     mus_refresh();
@@ -6212,6 +6273,12 @@ static void mus_play_cb(lv_event_t * e)
         user_send_cmd_prepare(mus_playing ? USER_CTRL_AVCTP_OPID_PAUSE
                                           : USER_CTRL_AVCTP_OPID_PLAY,
                               0, NULL);
+        /* 乐观更新图标并短暂等待手机状态回传，避免旧状态把图标闪回去 */
+        mus_cmd_target = !mus_playing;
+        mus_cmd_pending = 1;
+        mus_cmd_tick = lv_tick_get();
+        mus_bt_pos_tick = lv_tick_get();
+        mus_bt_req_schedule(350);
     }
     mus_playing = !mus_playing;
     if(mus_play_sym) {
@@ -6224,13 +6291,15 @@ static void mus_skip_cb(lv_event_t * e)
     const int8_t dir = (int8_t)(intptr_t)lv_event_get_user_data(e);
 
     if(ui_st.src == UI_SRC_BT) {
-        /* AVRCP 上一首/下一首 */
+        /* AVRCP 上一首/下一首，随后补拉新曲信息 */
         user_send_cmd_prepare((dir > 0) ? USER_CTRL_AVCTP_OPID_NEXT
                                         : USER_CTRL_AVCTP_OPID_PREV,
                               0, NULL);
+        mus_bt_req_schedule(600);
         return;
     }
 
+    if(mus_total <= 0) mus_total = MUS_LEN;
     mus_pos += (dir > 0) ? 38 : -38;
     if(mus_pos < 0) mus_pos = 0;
     if(mus_pos >= mus_total) mus_pos = 0;
@@ -6247,16 +6316,37 @@ static void mus_vol_cb(lv_event_t * e)
     mus_ctrl_show();
 }
 
-/* 播放页同步蓝牙真实状态：播放态/歌名/歌手/进度/音量（500ms 轮询调用） */
+/* 播放页同步蓝牙真实状态：播放态/歌名/歌手/进度/音量（250ms 轮询调用） */
 static void mus_bt_sync(void)
 {
-    static int32_t last_pos = -1;
-    static int32_t last_total = -1;
-
     if(ui_st.src != UI_SRC_BT) return;
     if(lv_scr_act() != scr_music) return;
 
     bool playing = (get_bt_connect_status() == BT_STATUS_PLAYING_MUSIC);
+    uint32_t now = lv_tick_get();
+
+    /* 刚点过播放/暂停：短时间内以用户操作为准，等手机状态跟上 */
+    if(mus_cmd_pending) {
+        if(playing == mus_cmd_target) {
+            mus_cmd_pending = 0;
+        } else if((uint32_t)(now - mus_cmd_tick) < 1500) {
+            playing = mus_cmd_target;
+        } else {
+            mus_cmd_pending = 0;
+        }
+    }
+
+    static bool prev_playing;
+    if(playing != prev_playing) {
+        if(playing) {
+            mus_bt_pos_tick = now;             /* 恢复播放：从已上报位置继续外推 */
+        } else if(mus_bt_pos_valid) {
+            /* 暂停：把已外推的进度固化到基准，避免显示时间回跳 */
+            mus_bt_pos_raw += (uint32_t)(now - mus_bt_pos_tick);
+            mus_bt_pos_tick = now;
+        }
+        prev_playing = playing;
+    }
     if(playing != mus_playing) {
         mus_playing = playing;
         if(mus_play_sym) {
@@ -6280,14 +6370,30 @@ static void mus_bt_sync(void)
         label_set_text_if_changed(mus_artist, abuf);
     }
 
-    if(bt_music_total_ms >= 1000) {
-        mus_total = (int32_t)(bt_music_total_ms / 1000);
+    int32_t total_s = (bt_music_total_ms >= 1000) ? (int32_t)(bt_music_total_ms / 1000) : 0;
+    if(total_s != mus_total) {
+        mus_total = total_s;
+        mus_bt_disp_pos = -1;
     }
-    int32_t pos = (int32_t)(bt_music_pos_ms / 1000);
-    if(pos != last_pos || mus_total != last_total) {
-        last_pos = pos;
-        last_total = mus_total;
-        mus_pos = pos;
+
+    /* AVRCP 上报的位置 + 两次上报间隔本地外推，进度条/时间每秒平滑推进，
+       不再等 800ms 轮询 + 500ms UI 轮询叠加造成的 1~2 秒跳变 */
+    if(!mus_bt_pos_valid || bt_music_pos_ms != mus_bt_pos_raw) {
+        mus_bt_pos_raw = bt_music_pos_ms;
+        mus_bt_pos_tick = now;
+        mus_bt_pos_valid = 1;
+    }
+    uint32_t pos_ms = mus_bt_pos_raw;
+    if(playing && mus_bt_pos_valid) {
+        pos_ms += (uint32_t)(now - mus_bt_pos_tick);
+    }
+    if(mus_total > 0 && pos_ms > (uint32_t)mus_total * 1000U) {
+        pos_ms = (uint32_t)mus_total * 1000U;
+    }
+    int32_t pos_s = (int32_t)(pos_ms / 1000);
+    if(pos_s != mus_bt_disp_pos) {
+        mus_bt_disp_pos = pos_s;
+        mus_pos = pos_s;
         mus_refresh();
     }
 
@@ -9312,9 +9418,10 @@ static void wshot_cb(lv_timer_t * t)
         ui_st.batt_pct = 62;
         ui_st.charging = false;
         ui_st.mic_muted = false;
-        mus_pos = 42;
         mus_playing = true;
         music_enter(UI_SRC_BT);
+        mus_total = MUS_LEN;
+        mus_pos = 42;
         if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PAUSE);
         mus_refresh();
         mus_ctrl_show();
@@ -9323,6 +9430,7 @@ static void wshot_cb(lv_timer_t * t)
     case 26:
         /* 阶段 3 验收：在线音乐页（右上【在线】标签） */
         music_enter(UI_SRC_ONLINE);
+        mus_total = MUS_LEN;
         mus_pos = 118;
         mus_refresh();
         mus_ctrl_show();
@@ -9667,7 +9775,7 @@ void watch_ui_init(lv_ui * ui)
     bt_connected_prev = false;
     bt_paired = false;
     ui_st.bt_ok = false;
-    lv_timer_create(bt_status_poll_cb, 500, NULL);
+    lv_timer_create(bt_status_poll_cb, 250, NULL);
 
     /* 唤醒词：KWS 回调只置位，这里 100ms 轮询一次（不在 KWS 任务里碰 LVGL） */
     lv_timer_create(wake_poll_cb, 100, NULL);

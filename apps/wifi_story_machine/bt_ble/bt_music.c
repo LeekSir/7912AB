@@ -15,6 +15,7 @@
 #include "btstack/bluetooth.h"
 #include "btstack/btstack_error.h"
 #include "bt_ble/bt_emitter.h"
+#include "bt_ble/bt_text_enc.h"
 #include "event/bt_event.h"
 #include "app_power_manage.h"
 #include "syscfg/syscfg_id.h"
@@ -299,10 +300,17 @@ void phonebook_packet_handler(u8 type, const u8 *name, const u8 *number, const u
     /* putchar('\n'); */
 }
 
+static u8 music_info_poll_cnt;
+
 static void music_player_time_deal(void *priv)
 {
     if (BT_STATUS_PLAYING_MUSIC == get_bt_connect_status()) {
         user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_PLAY_TIME, 0, NULL);
+        /* 有些手机切歌后不发 TRACK_CHANGED 通知，或第一次通知丢失：
+           每隔一次进度轮询（1.6s）主动拉一遍歌名/歌手/总时长，保证 UI 及时跟上。 */
+        if ((++music_info_poll_cnt & 1) == 0) {
+            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_MUSIC_INFO, 0, NULL);
+        }
     }
 }
 
@@ -339,8 +347,9 @@ static void bt_read_remote_name(u8 status, u8 *addr, u8 *name)
     } else {
         log_info("remote_name : %s ", name);
         if (name) {
-            strncpy(bt_remote_name, (char *)name, sizeof(bt_remote_name) - 1);
-            bt_remote_name[sizeof(bt_remote_name) - 1] = 0;
+            int nlen = 0;
+            while (nlen < (int)sizeof(bt_remote_name) - 1 && name[nlen]) nlen++;
+            bt_text_to_utf8(bt_remote_name, sizeof(bt_remote_name), name, nlen);
         }
     }
 
@@ -389,8 +398,8 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
         if (len > 0) {
             memcpy(buf, info, len >= sizeof(buf) ? sizeof(buf) - 1 : len);
             log_debug("bt music title : %s", buf);
-            strncpy(bt_music_title, buf, sizeof(bt_music_title) - 1);
-            bt_music_title[sizeof(bt_music_title) - 1] = 0;
+            bt_text_to_utf8(bt_music_title, sizeof(bt_music_title), info,
+                            (len > 256) ? 256 : len);
         }
         deal_type |= BIT(type);
         break;
@@ -398,8 +407,8 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
         if (len > 0) {
             memcpy(buf, info, len >= sizeof(buf) ? sizeof(buf) - 1 : len);
             log_debug("bt music artist : %s", buf);
-            strncpy(bt_music_artist, buf, sizeof(bt_music_artist) - 1);
-            bt_music_artist[sizeof(bt_music_artist) - 1] = 0;
+            bt_text_to_utf8(bt_music_artist, sizeof(bt_music_artist), info,
+                            (len > 256) ? 256 : len);
         }
         deal_type |= BIT(type);
         break;
@@ -407,8 +416,8 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
         if (len > 0) {
             memcpy(buf, info, len >= sizeof(buf) ? sizeof(buf) - 1 : len);
             log_debug("bt music album : %s", buf);
-            strncpy(bt_music_album, buf, sizeof(bt_music_album) - 1);
-            bt_music_album[sizeof(bt_music_album) - 1] = 0;
+            bt_text_to_utf8(bt_music_album, sizeof(bt_music_album), info,
+                            (len > 256) ? 256 : len);
         }
         deal_type |= BIT(type);
         break;
@@ -432,8 +441,13 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
     case 7: {
         u32 total = 0;
 
-        if (len == 4 && !(info[0] >= '0' && info[0] <= '9')) {
-            memcpy(&total, info, 4);
+        if (len == 4 && (info[0] < '0' || info[0] > '9' ||
+                         info[1] < '0' || info[1] > '9' ||
+                         info[2] < '0' || info[2] > '9' ||
+                         info[3] < '0' || info[3] > '9')) {
+            /* AVRCP PlayingTime 属性为 4 字节大端毫秒数 */
+            total = ((u32)info[0] << 24) | ((u32)info[1] << 16) |
+                    ((u32)info[2] << 8) | (u32)info[3];
         } else {
             char tbuf[16] = {0};
             if (len > 8) {

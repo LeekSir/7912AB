@@ -494,6 +494,7 @@ c_SRC_FILES := \
 	../../../../apps/wifi_story_machine/bt_ble/bt_decode.c \
 	../../../../apps/wifi_story_machine/bt_ble/bt_emitter.c \
 	../../../../apps/wifi_story_machine/bt_ble/bt_music.c \
+	../../../../apps/wifi_story_machine/bt_ble/bt_text_enc.c \
 	../../../../apps/wifi_story_machine/multiple_ethernetif.c \
 	../../../../apps/wifi_story_machine/ui/led_ui_gr202.c \
 	../../../../apps/wifi_story_machine/ui/music_ui.c \
