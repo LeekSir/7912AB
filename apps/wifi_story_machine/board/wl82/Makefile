@@ -752,6 +752,7 @@ c_SRC_FILES := \
 	../../../../apps/wifi_story_machine/ui/talk_ui/generated/guider_fonts/lv_font_simsun_16.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/custom.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/ui_speaker.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/ai_bg.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/watch_ui.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_cn_16.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_mini_10.c \
@@ -762,6 +763,7 @@ c_SRC_FILES := \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_watch_14.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_watch_20.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_music_16.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_ai_bg_14.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/sunflower_logo.c \
 
 

@@ -36,6 +36,7 @@
 #include "custom.h"
 #include "ui_theme.h"
 #include "ui_speaker.h"
+#include "ai_bg.h"
 /* stdbool.h 已把 bool 定义成 _Bool，SDK 的 cpu.h 会再 typedef unsigned char bool，
    必须在包含 SDK 头前定义该宏跳过它 */
 #define BOOL_DEFINE_CONFLICT
@@ -84,6 +85,7 @@ extern volatile uint8_t lv_sw_transform_no_aa;
 extern const lv_font_t lv_font_watch_20;      /* custom/lv_font_watch_20.c：中文 + ASCII 20px */
 extern const lv_font_t lv_font_watch_14;      /* custom/lv_font_watch_14.c：中文 + ASCII 14px */
 extern const lv_font_t lv_font_music_16;      /* custom/lv_font_music_16.c：GB2312 一级字库，歌曲/歌手名 */
+extern const lv_font_t lv_font_ai_bg_14;      /* custom/lv_font_ai_bg_14.c：背景主题名（原表盘/星光猫…） */
 extern const lv_img_dsc_t sunflower_logo_img;  /* custom/sunflower_logo.c：开机向日葵 184x184 */
 
 /*********************
@@ -229,6 +231,7 @@ static lv_obj_t *clock_time[FACE_CNT];
 static lv_obj_t *clock_date[FACE_CNT];
 static lv_obj_t *clock_dot[FACE_CNT];
 static lv_obj_t *clock_alarm_ic;           /* 主页时间旁的小闹钟图标 */
+static lv_obj_t *clock_bg_time_lbl;        /* AI 背景模式下顶部状态栏数字时间 */
 
 /* 表盘 2：双行数字（上小时 / 下分钟）+ 竖向秒条 */
 static lv_obj_t *face4_m;
@@ -1415,6 +1418,12 @@ static void clock_refresh(void)
         label_set_text_if_changed(face4_m, tbuf);
     }
 
+    /* AI 背景模式下表盘隐藏，数字时间常驻顶部状态栏 */
+    if(clock_bg_time_lbl) {
+        lv_snprintf(tbuf, sizeof(tbuf), "%02d:%02d", (int)(total / 60), (int)(total % 60));
+        label_set_text_if_changed(clock_bg_time_lbl, tbuf);
+    }
+
     /* 闹钟图标随时钟开关联动（状态没变不碰控件，避免每秒标脏） */
     if(clock_alarm_ic) {
         if(ui_st.alarm_on) {
@@ -1699,6 +1708,7 @@ static void face_dots_refresh(void)
 
 static void face_show(int8_t idx, bool anim)
 {
+    if(ai_bg_current() != AI_BG_OFF) return;    /* 背景模式下不显示/切换表盘 */
     if(idx < 0) idx = FACE_CNT - 1;
     if(idx >= FACE_CNT) idx = 0;
     if(idx == face_idx && !anim) return;
@@ -1827,6 +1837,29 @@ static lv_obj_t * make_face(void)
     return f;
 }
 
+/* 背景动画开启时隐藏表盘数字/指针/日期和页点，避免和 AI 表情画面重叠看不清；
+ * 选“原表盘”时按原逻辑显示当前表盘。 */
+static void clock_bg_visibility_refresh(void)
+{
+    bool bg_on = (ai_bg_current() != AI_BG_OFF);
+    for(int i = 0; i < FACE_CNT; i++) {
+        if(clock_face[i]) {
+            if(bg_on || i != face_idx)
+                lv_obj_add_flag(clock_face[i], LV_OBJ_FLAG_HIDDEN);
+            else
+                lv_obj_clear_flag(clock_face[i], LV_OBJ_FLAG_HIDDEN);
+        }
+        if(clock_dot[i]) {
+            if(bg_on) lv_obj_add_flag(clock_dot[i], LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_clear_flag(clock_dot[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if(clock_bg_time_lbl) {
+        if(bg_on) lv_obj_clear_flag(clock_bg_time_lbl, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(clock_bg_time_lbl, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 static void clock_loaded_cb(lv_event_t * e)
 {
     (void)e;
@@ -1844,6 +1877,15 @@ static void clock_loaded_cb(lv_event_t * e)
 
     clock_refresh();
     clock_seconds_refresh(clock_current_sec());
+    clock_bg_visibility_refresh();
+    /* 只有主页可见时才播放背景动画，离开主页立即暂停 */
+    ai_bg_resume();
+}
+
+static void clock_unloaded_cb(lv_event_t * e)
+{
+    (void)e;
+    ai_bg_pause();
 }
 
 /* 未读小红点：静态投影（原来做无限呼吸动画，会让主表盘持续整屏重绘） */
@@ -1867,6 +1909,11 @@ static void build_clock_screen(void)
     lv_obj_add_event_cb(scr_clock, clock_long_cb,    LV_EVENT_LONG_PRESSED,   NULL);
     lv_obj_add_event_cb(scr_clock, clock_gesture_cb, LV_EVENT_GESTURE,        NULL);
     lv_obj_add_event_cb(scr_clock, clock_loaded_cb,  LV_EVENT_SCREEN_LOADED,  NULL);
+    lv_obj_add_event_cb(scr_clock, clock_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
+
+    /* 背景动画必须最先创建，作为 scr_clock 第一个子对象垫在所有表盘控件下面，
+       原有数字/指针/日期/状态栏/页点/未读红点全部保持在上层不变 */
+    ai_bg_init(scr_clock);
 
     for(int i = 0; i < FACE_CNT; i++) {
         clock_face[i] = make_face();
@@ -2027,8 +2074,17 @@ static void build_clock_screen(void)
     /* --- 顶部状态栏：WiFi / 蓝牙 / Mic / 电量 --- */
     speaker_statusbar(scr_clock);
 
+    /* --- AI 背景模式下的顶部数字时间（表盘隐藏时仍能看到时间） --- */
+    clock_bg_time_lbl = lv_label_create(scr_clock);
+    lv_obj_set_style_text_font(clock_bg_time_lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(clock_bg_time_lbl, C_WHITE, 0);
+    lv_label_set_text(clock_bg_time_lbl, "--:--");
+    lv_obj_align(clock_bg_time_lbl, LV_ALIGN_TOP_MID, 0, 10);
+    lv_obj_add_flag(clock_bg_time_lbl, LV_OBJ_FLAG_HIDDEN);
+
     clock_base_tick = lv_tick_get();
     clock_refresh();
+    clock_bg_visibility_refresh();
     lv_timer_create(clock_tick_cb, 1000, NULL);
 }
 
@@ -7244,27 +7300,102 @@ static lv_obj_t * simple_pill_btn(lv_obj_t * parent, const char * txt,
 }
 
 /* ---------------- 10.1 相册 ----------------
- * 背景图后续按需求改为从 flash 资源或 SD 卡读取，这里先保留页面与内置图占位。 */
+ * 主页背景（AI 表情动画）选择页：原表盘 + 3 套内置主题。
+ * 点击 GIF 卡片即设为表盘首页背景并直接回到首页，随后按原有表盘流程运行。
+ * 后期扩展：在列表里追加 SD 卡图片/GIF（ai_bg_set_from_file 已留好入口）。 */
+#define PHOTO_CARD_W   122
+#define PHOTO_CARD_H   92
+
+static lv_obj_t *photo_card[AI_BG_BUILTIN_CNT];
+static lv_obj_t *photo_thumb_obj[AI_BG_BUILTIN_CNT];
+static lv_obj_t *photo_name_lbl[AI_BG_BUILTIN_CNT];
+
+static void photos_refresh(void)
+{
+    u8 cur = ai_bg_current();
+    for (u8 i = 0; i < AI_BG_BUILTIN_CNT; i++) {
+        if (photo_card[i] == NULL) continue;
+        bool sel = (cur == i);
+        lv_obj_set_style_border_opa(photo_card[i], sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        if (photo_name_lbl[i]) {
+            lv_obj_set_style_text_color(photo_name_lbl[i], sel ? C_ORANGE : C_WHITE, 0);
+        }
+        if (photo_thumb_obj[i] && lv_obj_has_flag(photo_thumb_obj[i], LV_OBJ_FLAG_HIDDEN)) {
+            const lv_img_dsc_t *dsc = ai_bg_thumb(i);
+            if (dsc) {
+                lv_img_set_src(photo_thumb_obj[i], dsc);
+                lv_obj_clear_flag(photo_thumb_obj[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+}
+
+static void photos_card_cb(lv_event_t * e)
+{
+    u8 id = (u8)(uintptr_t)lv_event_get_user_data(e);
+    if (ai_bg_select(id) != 0) {
+        toast_show("背景加载失败");
+        return;
+    }
+    photos_refresh();
+    clock_bg_visibility_refresh();
+    /* 选好 GIF 背景后直接进表盘首页，之后就是原来的正常流程 */
+    lv_scr_load_anim(scr_clock, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
+}
+
 static void photos_open(void)
 {
     if(scr_photos == NULL) return;
+    photos_refresh();
     lv_scr_load_anim(scr_photos, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
 }
 
 static void build_photos_screen(void)
 {
     scr_photos = simple_screen_create("相册");
-    make_glow(scr_photos, 38, 26, 220, 0xFFB300, 0x7A3C00, 36);
 
-    lv_obj_t * pic = lv_img_create(scr_photos);
-    lv_img_set_src(pic, &sunflower_logo_img);
-    lv_obj_align(pic, LV_ALIGN_CENTER, 0, 2);
+    static const lv_coord_t xs[2] = { 20, 154 };
+    static const lv_coord_t ys[2] = { 32, 132 };
 
-    lv_obj_t * cap = lv_label_create(scr_photos);
-    lv_obj_set_style_text_font(cap, &lv_font_watch_14, 0);
-    lv_obj_set_style_text_color(cap, C_SUB, 0);
-    lv_label_set_text(cap, "内置图片");
-    lv_obj_align(cap, LV_ALIGN_BOTTOM_MID, 0, -4);
+    for (u8 i = 0; i < AI_BG_BUILTIN_CNT; i++) {
+        lv_obj_t * card = lv_obj_create(scr_photos);
+        lv_obj_remove_style_all(card);
+        lv_obj_set_size(card, PHOTO_CARD_W, PHOTO_CARD_H);
+        lv_obj_set_pos(card, xs[i % 2], ys[i / 2]);
+        lv_obj_set_style_radius(card, UI_R_CARD, 0);
+        lv_obj_set_style_bg_color(card, C_ROW, 0);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(card, 2, 0);
+        lv_obj_set_style_border_color(card, C_ORANGE, 0);
+        lv_obj_set_style_border_opa(card, LV_OPA_TRANSP, 0);
+        lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(card, photos_card_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+        press_feedback(card);
+        photo_card[i] = card;
+
+        if (i == AI_BG_OFF) {
+            lv_obj_t * ic = lv_label_create(card);
+            lv_obj_set_style_text_font(ic, &lv_font_montserrat_28, 0);
+            lv_obj_set_style_text_color(ic, C_SUB, 0);
+            lv_label_set_text(ic, LV_SYMBOL_HOME);
+            lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 16);
+        } else {
+            lv_obj_t * img = lv_img_create(card);
+            lv_obj_set_size(img, AI_BG_THUMB_W, AI_BG_THUMB_H);
+            lv_obj_align(img, LV_ALIGN_TOP_MID, 0, 4);
+            lv_obj_clear_flag(img, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+            photo_thumb_obj[i] = img;
+        }
+
+        lv_obj_t * name = lv_label_create(card);
+        lv_obj_set_style_text_font(name, &lv_font_ai_bg_14, 0);
+        lv_obj_set_style_text_color(name, C_WHITE, 0);
+        lv_label_set_text(name, ai_bg_name(i));
+        lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, -4);
+        photo_name_lbl[i] = name;
+    }
 }
 
 /* ---------------- 10.2 定位（本板无 GPS，状态页） ---------------- */

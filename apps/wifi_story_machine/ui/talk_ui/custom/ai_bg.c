@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: MIT
+/**
+ * 主页 AI 表情动态背景（AIBG v2 紧凑动画）实现
+ *
+ * 文件格式见 ui_project/GIF/gen_ai_face_bg.py 顶部注释：
+ *   42 字节头 + 调色板(RGB888) + 帧延时 + 缩略图 + zlib(raw: frame0+增量命令流)。
+ * 加载时一次性把 zlib 负载解压到 SDRAM，播放时只解码增量像素并刷脏矩形；
+ * 只在表盘首页可见时运行，尽量不抢占 LVGL / 语音 / 网络任务的 CPU 与总线。
+ */
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lvgl.h"
+
+#define BOOL_DEFINE_CONFLICT
+#include "system/includes.h"
+#include "syscfg/syscfg_id.h"
+#include "zliblite/zlib.h"
+#include "ai_bg.h"
+
+#define AIBG_W              296
+#define AIBG_H              240
+#define AIBG_HDR_LEN        42
+#define AIBG_VERSION        2
+#define AIBG_MAX_COLORS     32
+#define AIBG_MAX_FILE_SIZE  (512 * 1024)
+#define AIBG_TIMER_MS       5
+
+#define AI_BG_RES_ROOT      "mnt/sdfile/EXT_RESERVED/uipackres/ui/"
+
+static const char *const k_paths[AI_BG_BUILTIN_CNT] = {
+    NULL,
+    AI_BG_RES_ROOT "bg_cat.bg",
+    AI_BG_RES_ROOT "bg_dog.bg",
+    AI_BG_RES_ROOT "bg_rab.bg",
+};
+
+static const char *const k_names[AI_BG_BUILTIN_CNT] = {
+    "原表盘",
+    "星光猫",
+    "蜜桃犬",
+    "薄荷兔",
+};
+
+typedef struct {
+    u8 bits;
+    u8 colors;
+    u16 w, h, frames;
+    u16 thumb_w, thumb_h;
+    u32 total_size;
+    u32 thumb_off, thumb_size;
+    u32 raw_size;
+    u32 comp_off, comp_size;
+    u32 frame0_size;
+    u32 delta_cursor;
+    u16 cur_frame;
+    u32 next_ms;
+
+    const u8 *pal_rgb;
+    const u8 *delays;
+    const u8 *thumb;
+    const u8 *frame0;
+    lv_color_t pal[AIBG_MAX_COLORS];
+
+    u8 *blob;
+    u8 *raw;
+    lv_color_t *fb;
+    lv_img_dsc_t dsc;
+    lv_obj_t *img;
+    lv_timer_t *timer;
+    bool active;
+    u8 current;
+    bool inited;
+} ai_bg_ctx_t;
+
+static ai_bg_ctx_t g_bg;
+
+typedef struct {
+    lv_img_dsc_t dsc;
+    lv_color_t *buf;
+    u8 state;       /* 0 未加载 1 成功 2 失败 */
+} ai_thumb_t;
+
+static ai_thumb_t g_thumbs[AI_BG_BUILTIN_CNT];
+
+static inline u16 rd16(const u8 *p)
+{
+    return (u16)(p[0] | ((u16)p[1] << 8));
+}
+
+static inline u32 rd32(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+/* 按位读取像素索引（LSB first；bits<=8） */
+static inline u8 read_bits_at(const u8 *buf, u32 bitpos, u8 bits)
+{
+    u32 byte = bitpos >> 3;
+    u32 sh = bitpos & 7;
+    u32 v = buf[byte];
+    if (sh + bits > 8) {
+        v |= (u32)buf[byte + 1] << 8;
+    }
+    return (u8)((v >> sh) & ((1u << bits) - 1u));
+}
+
+static void *ai_bg_zalloc(void *opaque, unsigned int items, unsigned int size)
+{
+    (void)opaque;
+    return malloc((size_t)items * size);
+}
+
+static void ai_bg_zfree(void *opaque, void *ptr)
+{
+    (void)opaque;
+    free(ptr);
+}
+
+static int zlib_inflate_buf(const u8 *src, u32 src_len, u8 *dst, u32 dst_len)
+{
+    z_stream strm;
+    memset(&strm, 0, sizeof(strm));
+    strm.zalloc = ai_bg_zalloc;
+    strm.zfree = ai_bg_zfree;
+    strm.opaque = NULL;
+    if (inflateInit(&strm) != Z_OK) {
+        return -1;
+    }
+    strm.next_in = (Bytef *)src;
+    strm.avail_in = (uInt)src_len;
+    strm.next_out = (Bytef *)dst;
+    strm.avail_out = (uInt)dst_len;
+    int ret = inflate(&strm, Z_FINISH);
+    int out = (ret == Z_STREAM_END) ? (int)(dst_len - strm.avail_out) : -1;
+    inflateEnd(&strm);
+    return out;
+}
+
+/* 读取文件头并校验公共字段，返回 total_size */
+static int parse_header(const u8 *hdr, u32 *out_total)
+{
+    if (memcmp(hdr, "AIBG", 4) != 0 || hdr[4] != AIBG_VERSION) {
+        return -1;
+    }
+    u8 bits = hdr[5];
+    u8 colors = hdr[6];
+    u16 w = rd16(hdr + 8);
+    u16 h = rd16(hdr + 10);
+    u16 frames = rd16(hdr + 12);
+    u16 tw = rd16(hdr + 14);
+    u16 th = rd16(hdr + 16);
+    u32 total = rd32(hdr + 18);
+    u32 thumb_off = rd32(hdr + 22);
+    u32 thumb_size = rd32(hdr + 26);
+    u32 raw_size = rd32(hdr + 30);
+    u32 comp_off = rd32(hdr + 34);
+    u32 comp_size = rd32(hdr + 38);
+
+    u32 f0_size = ((u32)w * h * bits + 7) / 8;
+    u32 delays_off = AIBG_HDR_LEN + (u32)colors * 3;
+
+    if (bits == 0 || bits > 8 || colors == 0 || colors > AIBG_MAX_COLORS ||
+        w != AIBG_W || h != AIBG_H || frames == 0 ||
+        tw != AI_BG_THUMB_W || th != AI_BG_THUMB_H ||
+        thumb_off != delays_off + (u32)frames * 2 ||
+        thumb_size != ((u32)tw * th * bits + 7) / 8 ||
+        comp_off != thumb_off + thumb_size ||
+        comp_size == 0 ||
+        total != comp_off + comp_size ||
+        total <= AIBG_HDR_LEN || total > AIBG_MAX_FILE_SIZE ||
+        raw_size <= f0_size || raw_size > 1024 * 1024) {
+        printf("AI_BG: bad hdr ver=%u bits=%u colors=%u %ux%u f=%u total=%u raw=%u\n",
+               hdr[4], bits, colors, w, h, frames, total, raw_size);
+        return -1;
+    }
+    *out_total = total;
+    return 0;
+}
+
+static u8 *read_bg_file(const char *path, u32 *out_size)
+{
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        printf("AI_BG: open %s fail\n", path);
+        return NULL;
+    }
+
+    u8 hdr[AIBG_HDR_LEN];
+    int n = fread(hdr, 1, sizeof(hdr), fp);
+    u32 total = 0;
+    if (n != (int)sizeof(hdr) || parse_header(hdr, &total) != 0) {
+        printf("AI_BG: bad file %s (%d)\n", path, n);
+        fclose(fp);
+        return NULL;
+    }
+
+    u8 *blob = (u8 *)malloc(total);
+    if (!blob) {
+        printf("AI_BG: alloc %u fail\n", total);
+        fclose(fp);
+        return NULL;
+    }
+    memcpy(blob, hdr, sizeof(hdr));
+
+    u32 rest = total - sizeof(hdr);
+    u32 got = 0;
+    while (got < rest) {
+        int r = fread(blob + sizeof(hdr) + got, 1, rest - got, fp);
+        if (r <= 0) {
+            break;
+        }
+        got += (u32)r;
+    }
+    fclose(fp);
+    if (got != rest) {
+        printf("AI_BG: short read %u/%u\n", got, rest);
+        free(blob);
+        return NULL;
+    }
+    *out_size = total;
+    return blob;
+}
+
+/* 校验 blob 并解压 raw payload；成功返回 raw 指针 */
+static u8 *prepare_raw(const u8 *blob)
+{
+    u8 bits = blob[5];
+    u8 colors = blob[6];
+    u16 w = rd16(blob + 8);
+    u16 h = rd16(blob + 10);
+    u16 frames = rd16(blob + 12);
+    u32 raw_size = rd32(blob + 30);
+    u32 comp_off = rd32(blob + 34);
+    u32 comp_size = rd32(blob + 38);
+
+    u8 *raw = (u8 *)malloc(raw_size);
+    if (!raw) {
+        printf("AI_BG: raw alloc %u fail\n", raw_size);
+        return NULL;
+    }
+    int out = zlib_inflate_buf(blob + comp_off, comp_size, raw, raw_size);
+    if (out != (int)raw_size) {
+        printf("AI_BG: inflate fail %d/%u\n", out, raw_size);
+        free(raw);
+        return NULL;
+    }
+    (void)bits; (void)colors; (void)w; (void)h; (void)frames;
+    return raw;
+}
+
+static void parse_ctx(ai_bg_ctx_t *b, const u8 *blob, u8 *raw, u8 cur_id)
+{
+    b->blob = (u8 *)blob;
+    b->raw = raw;
+    b->bits = blob[5];
+    b->colors = blob[6];
+    b->w = rd16(blob + 8);
+    b->h = rd16(blob + 10);
+    b->frames = rd16(blob + 12);
+    b->thumb_w = rd16(blob + 14);
+    b->thumb_h = rd16(blob + 16);
+    b->total_size = rd32(blob + 18);
+    b->thumb_off = rd32(blob + 22);
+    b->thumb_size = rd32(blob + 26);
+    b->raw_size = rd32(blob + 30);
+    b->comp_off = rd32(blob + 34);
+    b->comp_size = rd32(blob + 38);
+
+    b->pal_rgb = blob + AIBG_HDR_LEN;
+    b->delays = b->pal_rgb + b->colors * 3;
+    b->thumb = blob + b->thumb_off;
+    b->frame0 = raw;
+    b->frame0_size = ((u32)b->w * b->h * b->bits + 7) / 8;
+    b->delta_cursor = b->frame0_size;
+    b->cur_frame = 0;
+    b->current = cur_id;
+
+    for (u8 i = 0; i < b->colors; i++) {
+        const u8 *c = b->pal_rgb + i * 3;
+        b->pal[i] = lv_color_make(c[0], c[1], c[2]);
+    }
+}
+
+static inline u16 frame_delay(const ai_bg_ctx_t *b, u16 idx)
+{
+    u16 d = rd16(b->delays + (u32)idx * 2);
+    return d ? d : 70;
+}
+
+static void mark_dirty(lv_area_t *a, lv_coord_t x1, lv_coord_t y1,
+                       lv_coord_t x2, lv_coord_t y2)
+{
+    if (x1 < a->x1) a->x1 = x1;
+    if (y1 < a->y1) a->y1 = y1;
+    if (x2 > a->x2) a->x2 = x2;
+    if (y2 > a->y2) a->y2 = y2;
+}
+
+static void invalidate_bg(ai_bg_ctx_t *b, const lv_area_t *a)
+{
+    if (b->img && a->x2 >= a->x1 && a->y2 >= a->y1) {
+        lv_obj_invalidate_area(b->img, a);
+    }
+}
+
+/* 整帧：第 0 帧 / 循环回绕 */
+static void apply_frame0(ai_bg_ctx_t *b, bool track)
+{
+    const u32 N = (u32)b->w * b->h;
+    lv_area_t dirty = { AIBG_W, AIBG_H, -1, -1 };
+    u32 bitpos = 0;
+    for (u32 pos = 0; pos < N; pos++) {
+        u8 idx = read_bits_at(b->frame0, bitpos, b->bits);
+        bitpos += b->bits;
+        lv_color_t c = b->pal[idx];
+        if (track && b->fb[pos].full != c.full) {
+            lv_coord_t x = (lv_coord_t)(pos % b->w);
+            lv_coord_t y = (lv_coord_t)(pos / b->w);
+            mark_dirty(&dirty, x, y, x, y);
+        }
+        b->fb[pos] = c;
+    }
+    if (track) {
+        invalidate_bg(b, &dirty);
+    }
+}
+
+/* 增量帧：命令流解码并刷新脏矩形 */
+static void apply_delta(ai_bg_ctx_t *b)
+{
+    const u8 *raw = b->raw;
+    u32 p = b->delta_cursor;
+    u32 pos = 0;
+    const u32 N = (u32)b->w * b->h;
+    lv_area_t dirty = { AIBG_W, AIBG_H, -1, -1 };
+
+    while (p < b->raw_size) {
+        u8 cmd = raw[p++];
+        if (cmd == 0) {
+            break;
+        }
+        if (cmd & 0x80) {
+            pos += (u32)(cmd & 0x7F);
+            continue;
+        }
+        u32 n = cmd;
+        u32 nbytes = (n * b->bits + 7) / 8;
+        if (p + nbytes > b->raw_size || pos + n > N) {
+            printf("AI_BG: delta overflow p=%u pos=%u\n", p, pos);
+            b->delta_cursor = b->raw_size;
+            return;
+        }
+        u32 last = pos + n - 1;
+        lv_coord_t x0 = (lv_coord_t)(pos % b->w);
+        lv_coord_t y0 = (lv_coord_t)(pos / b->w);
+        lv_coord_t x1 = (lv_coord_t)(last % b->w);
+        lv_coord_t y1 = (lv_coord_t)(last / b->w);
+        if (y0 == y1) {
+            mark_dirty(&dirty, x0, y0, x1, y1);
+        } else {
+            mark_dirty(&dirty, 0, y0, b->w - 1, y1);
+        }
+
+        const u8 *src = raw + p;
+        u32 bitpos = 0;
+        for (u32 k = 0; k < n; k++) {
+            u8 idx = read_bits_at(src, bitpos, b->bits);
+            bitpos += b->bits;
+            b->fb[pos + k] = b->pal[idx];
+        }
+        pos += n;
+        p += nbytes;
+    }
+    b->delta_cursor = p;
+    invalidate_bg(b, &dirty);
+}
+
+static void free_source(ai_bg_ctx_t *b)
+{
+    if (b->blob) {
+        free(b->blob);
+        b->blob = NULL;
+    }
+    if (b->raw) {
+        free(b->raw);
+        b->raw = NULL;
+    }
+}
+
+static void ai_bg_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    ai_bg_ctx_t *b = &g_bg;
+    if (!b->active || b->raw == NULL || b->img == NULL) {
+        return;
+    }
+    u32 now = lv_tick_get();
+    if ((int32_t)(now - b->next_ms) < 0) {
+        return;
+    }
+
+    if ((u32)b->cur_frame + 1 < b->frames) {
+        apply_delta(b);
+        b->cur_frame++;
+    } else {
+        b->cur_frame = 0;
+        b->delta_cursor = b->frame0_size;
+        apply_frame0(b, true);
+    }
+    u16 d = frame_delay(b, b->cur_frame);
+    b->next_ms += d;
+    if ((int32_t)(now - b->next_ms) > (int32_t)(d * 2)) {
+        /* 落后太多（如系统繁忙）不追帧，避免尖峰 */
+        b->next_ms = now + d;
+    }
+}
+
+/* 替换当前动画资源（不持久化）。成功返回 0 */
+static int apply_blob(ai_bg_ctx_t *b, u8 *newblob, u8 cur_id)
+{
+    if (!newblob) {
+        return -1;
+    }
+    u8 *newraw = prepare_raw(newblob);
+    if (!newraw) {
+        free(newblob);
+        return -1;
+    }
+    if (b->fb == NULL) {
+        free(newraw);
+        free(newblob);
+        return -1;
+    }
+    free_source(b);
+    parse_ctx(b, newblob, newraw, cur_id);
+    apply_frame0(b, false);
+
+    if (b->img) {
+        lv_obj_clear_flag(b->img, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_invalidate(b->img);
+    }
+    if (b->active && b->timer) {
+        b->next_ms = lv_tick_get() + frame_delay(b, 0);
+        lv_timer_resume(b->timer);
+    }
+    return 0;
+}
+
+int ai_bg_init(lv_obj_t *parent)
+{
+    ai_bg_ctx_t *b = &g_bg;
+    if (b->inited) {
+        return 0;
+    }
+    memset(b, 0, sizeof(*b));
+    b->current = 0xFF;
+
+    b->fb = (lv_color_t *)malloc((size_t)AIBG_W * AIBG_H * sizeof(lv_color_t));
+    if (b->fb == NULL) {
+        printf("AI_BG: fb alloc fail\n");
+        return -1;
+    }
+    memset(b->fb, 0, (size_t)AIBG_W * AIBG_H * sizeof(lv_color_t));
+
+    b->dsc.header.always_zero = 0;
+    b->dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+    b->dsc.header.w = AIBG_W;
+    b->dsc.header.h = AIBG_H;
+    b->dsc.data_size = (uint32_t)AIBG_W * AIBG_H * sizeof(lv_color_t);
+    b->dsc.data = (const uint8_t *)b->fb;
+
+    b->img = lv_img_create(parent);
+    lv_obj_clear_flag(b->img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(b->img, 0, 0);
+    lv_img_set_src(b->img, &b->dsc);
+    lv_obj_add_flag(b->img, LV_OBJ_FLAG_HIDDEN);
+
+    b->timer = lv_timer_create(ai_bg_timer_cb, AIBG_TIMER_MS, NULL);
+    if (b->timer) {
+        lv_timer_pause(b->timer);
+    }
+    b->inited = true;
+
+    u8 saved = 0xFF;
+    int n = syscfg_read(VM_STORY_BG_INDEX, &saved, sizeof(saved));
+    if (n != (int)sizeof(saved) || saved >= AI_BG_BUILTIN_CNT) {
+        saved = AI_BG_OFF;      /* 默认保持原表盘；在相册里点选 GIF 后才启用 */
+    }
+    ai_bg_select(saved);
+    printf("AI_BG: init img=%p saved=%u ok=%d\n", b->img, saved, b->raw != NULL);
+    return 0;
+}
+
+u8 ai_bg_current(void)
+{
+    return g_bg.inited ? g_bg.current : AI_BG_OFF;
+}
+
+const char *ai_bg_name(u8 id)
+{
+    return (id < AI_BG_BUILTIN_CNT) ? k_names[id] : "未知";
+}
+
+int ai_bg_select(u8 id)
+{
+    ai_bg_ctx_t *b = &g_bg;
+    if (!b->inited || id >= AI_BG_BUILTIN_CNT) {
+        return -1;
+    }
+    if (id == b->current) {
+        return 0;
+    }
+
+    if (id == AI_BG_OFF) {
+        free_source(b);
+        b->cur_frame = 0;
+        b->delta_cursor = b->frame0_size;
+        b->current = AI_BG_OFF;
+        if (b->timer) {
+            lv_timer_pause(b->timer);
+        }
+        if (b->img) {
+            lv_obj_add_flag(b->img, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_invalidate(b->img);
+        }
+        syscfg_write(VM_STORY_BG_INDEX, &id, sizeof(id));
+        printf("AI_BG: off\n");
+        return 0;
+    }
+
+    u32 size = 0;
+    u8 *newblob = read_bg_file(k_paths[id], &size);
+    if (newblob == NULL) {
+        return -1;
+    }
+    int ret = apply_blob(b, newblob, id);
+    if (ret == 0) {
+        syscfg_write(VM_STORY_BG_INDEX, &id, sizeof(id));
+        printf("AI_BG: select %u (%s) %u bytes\n", id, k_names[id], size);
+    }
+    return ret;
+}
+
+int ai_bg_set_from_file(const char *path)
+{
+    ai_bg_ctx_t *b = &g_bg;
+    if (!b->inited || path == NULL) {
+        return -1;
+    }
+    u32 size = 0;
+    u8 *newblob = read_bg_file(path, &size);
+    if (newblob == NULL) {
+        return -1;
+    }
+    return apply_blob(b, newblob, 0xFF);
+}
+
+void ai_bg_resume(void)
+{
+    ai_bg_ctx_t *b = &g_bg;
+    if (!b->inited || b->raw == NULL || b->img == NULL) {
+        return;
+    }
+    if (lv_obj_has_flag(b->img, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+    b->active = true;
+    b->next_ms = lv_tick_get() + frame_delay(b, b->cur_frame);
+    if (b->timer) {
+        lv_timer_resume(b->timer);
+    }
+}
+
+void ai_bg_pause(void)
+{
+    ai_bg_ctx_t *b = &g_bg;
+    if (!b->inited) {
+        return;
+    }
+    b->active = false;
+    if (b->timer) {
+        lv_timer_pause(b->timer);
+    }
+}
+
+const lv_img_dsc_t *ai_bg_thumb(u8 id)
+{
+    if (id == AI_BG_OFF || id >= AI_BG_BUILTIN_CNT) {
+        return NULL;
+    }
+    ai_thumb_t *t = &g_thumbs[id];
+    if (t->state == 1) {
+        return &t->dsc;
+    }
+    if (t->state == 2) {
+        return NULL;
+    }
+
+    FILE *fp = fopen(k_paths[id], "r");
+    if (!fp) {
+        t->state = 2;
+        return NULL;
+    }
+    u8 hdr[AIBG_HDR_LEN];
+    int n = fread(hdr, 1, sizeof(hdr), fp);
+    u32 total = 0;
+    if (n != (int)sizeof(hdr) || parse_header(hdr, &total) != 0) {
+        fclose(fp);
+        t->state = 2;
+        return NULL;
+    }
+    u8 bits = hdr[5];
+    u8 colors = hdr[6];
+    u16 tw = rd16(hdr + 14);
+    u16 th = rd16(hdr + 16);
+    u32 thumb_off = rd32(hdr + 22);
+    u32 thumb_size = rd32(hdr + 26);
+
+    u8 pal_bytes[AIBG_MAX_COLORS * 3];
+    if (fread(pal_bytes, 1, colors * 3, fp) != (int)(colors * 3)) {
+        fclose(fp);
+        t->state = 2;
+        return NULL;
+    }
+    lv_color_t pal[AIBG_MAX_COLORS];
+    for (u8 i = 0; i < colors; i++) {
+        pal[i] = lv_color_make(pal_bytes[i * 3], pal_bytes[i * 3 + 1], pal_bytes[i * 3 + 2]);
+    }
+    if (fseek(fp, thumb_off, SEEK_SET) != 0) {
+        fclose(fp);
+        t->state = 2;
+        return NULL;
+    }
+    u8 *tb = (u8 *)malloc(thumb_size);
+    lv_color_t *out = (lv_color_t *)malloc((size_t)tw * th * sizeof(lv_color_t));
+    if (!tb || !out) {
+        free(tb);
+        free(out);
+        fclose(fp);
+        t->state = 2;
+        return NULL;
+    }
+    int r = fread(tb, 1, thumb_size, fp);
+    fclose(fp);
+    if (r != (int)thumb_size) {
+        free(tb);
+        free(out);
+        t->state = 2;
+        return NULL;
+    }
+    for (u32 i = 0; i < (u32)tw * th; i++) {
+        u8 idx = read_bits_at(tb, i * bits, bits);
+        out[i] = (idx < colors) ? pal[idx] : pal[0];
+    }
+    free(tb);
+
+    t->buf = out;
+    t->dsc.header.always_zero = 0;
+    t->dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+    t->dsc.header.w = tw;
+    t->dsc.header.h = th;
+    t->dsc.data_size = (uint32_t)tw * th * sizeof(lv_color_t);
+    t->dsc.data = (const uint8_t *)out;
+    t->state = 1;
+    return &t->dsc;
+}
