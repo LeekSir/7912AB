@@ -995,6 +995,13 @@ void debug_uart_init()
 #define PWR_KEY_ADC_VALID_MAX   0xfffe
 #define PWR_KEY_RELEASE_CNT     3       /* 3 × 10ms 释放消抖 */
 
+/* 低电量保护：20% 自动关机；低电关机后允许再开机，开机 1 分钟内不关机
+   （期间 UI 会提示电量低），1 分钟后仍未检测到充电器则再次关机，避免过放。
+   检测到充电（CHR_PG）时不关机。 */
+#define STORY_BATT_SHUTDOWN_PCT 20
+#define STORY_BATT_GRACE_MS     60000
+#define STORY_BATT_OFF_CONFIRM  2       /* 连续 2 次（每秒一次）确认，防电量抖动误关 */
+
 enum {
     PWR_KEY_ST_WAIT,        /* 等待按下 */
     PWR_KEY_ST_HOLDING,     /* 按下计时，需连续 3s */
@@ -1013,6 +1020,9 @@ static u8 power_key_release_cnt;
 static u8 power_key_boot_decided;              /* 已完成 OTA/冷启动判定 */
 static volatile u8 power_key_boot_confirmed;   /* UI 背光已亮，开机不再要求按满 3s */
 static volatile u8 power_key_user_off;         /* 用户已关机（USB 供电时固件仍在跑） */
+static u32 power_boot_grace_until;             /* 开机低电保护截止时间戳(ms) */
+static u8  power_low_off_cnt;                  /* 低电未充电确认计数 */
+static u32 power_low_print_ms;                 /* 低电提示日志节流 */
 
 u32 power_key_adc_value(void)
 {
@@ -1079,6 +1089,58 @@ static void power_key_display(u8 on)
 #endif
 }
 
+/* 进入运行态（开机完成）后重新给 1 分钟低电保护窗口 */
+static void power_battery_grace_reset(void)
+{
+    power_boot_grace_until = jiffies_msec() + STORY_BATT_GRACE_MS;
+    power_low_off_cnt = 0;
+    power_low_print_ms = 0;
+}
+
+/* 每秒检查一次电量：20% 且未充电自动关机；充电中不关 */
+static void power_battery_scan(void *priv)
+{
+    (void)priv;
+    if (power_key_state != PWR_KEY_ST_RUNNING || power_key_user_off) {
+        power_low_off_cnt = 0;
+        return;
+    }
+    int p = sys_power_get_battery_persent();
+    if (p < 0 || p > 100) {
+        return;
+    }
+    if (sys_power_is_charging()) {
+        /* 检测到充电：不关机（拔掉充电器后再按低电规则处理） */
+        power_low_off_cnt = 0;
+        return;
+    }
+    if (p > STORY_BATT_SHUTDOWN_PCT) {
+        power_low_off_cnt = 0;
+        return;
+    }
+
+    u32 now = jiffies_msec();
+    if ((s32)(now - power_boot_grace_until) < 0) {
+        /* 低电开机：提示由 UI 负责，这里给 1 分钟宽限，期间不关机 */
+        power_low_off_cnt = 0;
+        if (power_low_print_ms == 0 || (now - power_low_print_ms) >= 10000) {
+            power_low_print_ms = now;
+            printf("STORY_BATT: low %d%%, no charger, auto off in %us\r\n",
+                   p, (unsigned)((power_boot_grace_until - now) / 1000));
+        }
+        return;
+    }
+
+    if (++power_low_off_cnt >= STORY_BATT_OFF_CONFIRM) {
+        power_low_off_cnt = 0;
+        printf("STORY_BATT: low %d%% no charger, auto power off\r\n", p);
+        power_key_user_off = 1;
+        power_key_display(0);
+        PWR_CTL(0);
+        power_key_state = PWR_KEY_ST_POWEROFF;
+    }
+}
+
 /* 按键状态机：10ms 定时器驱动，不阻塞 board_init / app_main。
    之前是在 board_init 里 while(1) 阻塞等 3s，一旦按键检测异常，
    app_main 的心跳永远起不来，串口看起来就像死机。 */
@@ -1102,6 +1164,7 @@ static void power_key_scan(void *priv)
             power_key_boot_latched = 0;
             PWR_CTL(1);
             power_key_state = PWR_KEY_ST_RUNNING;
+            power_battery_grace_reset();
             power_key_wait_release = power_key_is_down();
             power_key_low_active = 0;
             break;
@@ -1145,6 +1208,7 @@ static void power_key_scan(void *priv)
             power_key_boot_confirmed = 0;
             PWR_CTL(1);
             power_key_state = PWR_KEY_ST_RUNNING;
+            power_battery_grace_reset();
             /* 还按着就等松手，避免把这次开机长按算成关机短按 */
             power_key_wait_release = power_key_is_down();
             power_key_low_active = 0;
@@ -1178,6 +1242,7 @@ static void power_key_scan(void *priv)
             }
             printf("STORY_BRINGUP: 3s OK\r\n");
             power_key_state = PWR_KEY_ST_RUNNING;
+            power_battery_grace_reset();
             /* 先等松手，避免把开机这次长按算成关机短按 */
             power_key_wait_release = 1;
             power_key_low_active = 0;   /* 清掉上一次关机遗留的计时 */
@@ -1268,6 +1333,7 @@ void power_key_boot_decide(void)
         PWR_CTL(1);
         power_key_boot_latched = 0;
         power_key_state = PWR_KEY_ST_RUNNING;
+        power_battery_grace_reset();
         /* ADC 首轮有效采样前是占位值(1)，会误判为按下；等采样有效后再判松手 */
         power_key_wait_release = 1;
         power_key_low_active = 0;
@@ -1344,6 +1410,8 @@ void board_init()
        board_init 立即返回，app_main 的心跳照常起来。
        定时器里每 500ms 打印一次 ADC，串口可以直接看到按键状态机在跑 */
     sys_timer_add(NULL, power_key_scan, PWR_KEY_SCAN_MS);
+    /* 低电量保护：20% 未充电自动关机；低电开机 1 分钟后仍未充电关机 */
+    sys_timer_add(NULL, power_battery_scan, 1000);
     return;
 #endif
 

@@ -248,6 +248,7 @@ static int8_t    face_idx;
 static int32_t   clock_last_min = -1;
 static bool      clock_alive;              /* 表盘至少加载过一次，才做翻页动画 */
 static int8_t    batt_alert_state;         /* 0 无 / 1 已提示低电量 / 2 已提示充满 */
+static bool      batt_boot_low_prompted;   /* 本次开机低电(<=20%)已提示 */
 
 /* ---- App 圆形放大转场 ---- */
 static lv_obj_t *zoom_ovl;
@@ -1642,13 +1643,22 @@ static void clock_tick_cb(lv_timer_t * t)
         }
     }
 
-    /* 电量：低电量 / 充满各提示一次，状态恢复后重新武装 */
-    if(ui_st.charging && ui_st.batt_pct >= 100) {
+    /* 电量提示：
+       - 低电关机后再次开机（<=20%）先提示一次“电量低”（充电中也提示）
+       - 未充电且 <=30% 提示电量低，状态恢复后重新武装
+       - 充电到 100% 提示已充满 */
+    if(!batt_boot_low_prompted && ui_st.batt_pct <= 20) {
+        batt_boot_low_prompted = true;
+        if(!ui_st.charging) {
+            batt_alert_state = 1;
+        }
+        speaker_toast("电量低，请充电");
+    } else if(ui_st.charging && ui_st.batt_pct >= 100) {
         if(batt_alert_state != 2) {
             batt_alert_state = 2;
             speaker_toast("已充满");
         }
-    } else if(!ui_st.charging && ui_st.batt_pct <= 20) {
+    } else if(!ui_st.charging && ui_st.batt_pct <= 30) {
         if(batt_alert_state != 1) {
             batt_alert_state = 1;
             speaker_toast("电量低，请充电");
