@@ -29,11 +29,12 @@
           像素按行主序线性推进（= 上一帧帧缓冲光标）。
 
 图片预处理：
-  - 裁掉源 GIF 四周 8px（去掉画在 5px 内缩处的圆角白色描边），再放大回 296x240，
-    让画面真正铺满全屏，无白边；
-  - 高斯模糊 0.8px 去掉源图的抖动噪点（否则低色深量化后全是棋盘花纹、发糊）；
-  - 每张 gif 单独生成 32 色全局调色板（暗部 + 高饱和 accent 分开 k-means）；
-  - 时间稳定性量化（阈值 thr），去掉渐变抖动带来的假变化，压低增量数据；
+  - 默认按源图直转（新素材为透明底/纯黑底干净图形）：若全图唯一 RGB 颜色数
+    <=255，直接用无损调色板（bits=8），不模糊、不抽帧、不做时间稳定量化；
+  - 若唯一颜色数 >255，退回 32 色调色板（暗部+高饱和 accent 分开 k-means）
+    + 时间稳定性量化（阈值 thr）的压缩路径；
+  - 可选 --inpaint：旧素材 5px 处圆角白描边用扩散填充去掉（新素材不需要）；
+  - 可选 --blur/--median 去抖；
   - zlib 压缩整段 frame0+增量流（设备端用 zliblite 一次性 inflate）。
 """
 import argparse
@@ -99,19 +100,21 @@ def inpaint_border(a, mask, passes=4):
     return np.clip(np.rint(arr), 0, 255).astype(np.uint8)
 
 
-def load_frames(path, step, blur):
+def load_frames(path, step, blur, do_inpaint=False):
     im = Image.open(path)
     n = im.n_frames
     durs = []
     for i in range(n):
         im.seek(i)
         durs.append(int(im.info.get("duration", 70)))
-    mask = border_mask()
+    mask = border_mask() if do_inpaint else None
     frames = []
     delays = []
     for i in range(0, n, step):
         im.seek(i)
-        a = inpaint_border(np.asarray(im.convert("RGB"), dtype=np.uint8), mask, 4)
+        a = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        if do_inpaint:
+            a = inpaint_border(a, mask, 4)
         f = Image.fromarray(a)
         if blur > 0:
             f = f.filter(ImageFilter.GaussianBlur(radius=blur))
@@ -275,13 +278,47 @@ def make_thumb(frame0):
     return out
 
 
+def exact_palette(frames):
+    """收集所有帧的唯一 RGB 颜色，按 (r,g,b) 排序返回调色板与打包 key。"""
+    us = set()
+    for f in frames:
+        a = f.reshape(-1, 3)
+        k = (a[:, 0].astype(np.uint32) << 16) | (a[:, 1].astype(np.uint32) << 8) | a[:, 2].astype(np.uint32)
+        us.update(int(x) for x in np.unique(k))
+    keys = np.array(sorted(us), dtype=np.uint32)
+    pal = np.stack([(keys >> 16) & 255, (keys >> 8) & 255, keys & 255], axis=1).astype(np.uint8)
+    return pal, keys
+
+
+def quantize_exact(frames, keys):
+    out = []
+    for f in frames:
+        a = f.reshape(-1, 3)
+        k = (a[:, 0].astype(np.uint32) << 16) | (a[:, 1].astype(np.uint32) << 8) | a[:, 2].astype(np.uint32)
+        idx = np.searchsorted(keys, k).astype(np.uint32)
+        idx = np.clip(idx, 0, len(keys) - 1)
+        assert np.all(keys[idx] == k), "exact palette lookup failed"
+        out.append(idx.astype(np.uint8))
+    return out
+
+
 def build_one(gif_path, out_path, colors=32, bits=5, step=1, thr=150,
-              merge_gap=5, blur=1.0, median=3):
-    frames, delays = load_frames(gif_path, step, blur)
+              merge_gap=5, blur=0.0, median=1, do_inpaint=False):
+    frames, delays = load_frames(gif_path, step, blur, do_inpaint)
     frames = temporal_median(frames, median)
-    pal = build_palette(frames, colors)
-    idxs = quantize(frames, pal)
-    st = stabilize(frames, idxs, pal, thr)
+    pal, keys = exact_palette(frames)
+    if len(pal) <= 255:
+        # 唯一色数 <=255：无损调色板（8bit 打包），不做有损量化/稳定化
+        colors = len(pal)
+        bits = 8
+        st = quantize_exact(frames, keys)
+        mode = "lossless"
+    else:
+        pal = build_palette(frames, colors)
+        bits = 5
+        idxs = quantize(frames, pal)
+        st = stabilize(frames, idxs, pal, thr)
+        mode = "quant"
 
     frame0 = pack_bits(st[0], bits)
     deltas = [encode_delta(st[i], st[i - 1], bits, merge_gap) for i in range(1, len(st))]
@@ -331,7 +368,7 @@ def build_one(gif_path, out_path, colors=32, bits=5, step=1, thr=150,
         for i in range(0, len(frames), max(1, len(frames) // 10))
     ]
     print(
-        "%-36s -> %s  %d frames  %d ms  %d KB (raw %d KB)  MAE %.2f"
+        "%-36s -> %s  %d frames  %d ms  %d KB (raw %d KB)  %s colors=%d MAE %.2f"
         % (
             os.path.basename(gif_path),
             os.path.basename(out_path),
@@ -339,6 +376,8 @@ def build_one(gif_path, out_path, colors=32, bits=5, step=1, thr=150,
             sum(delays),
             total_size // 1024,
             len(raw) // 1024,
+            mode,
+            len(pal),
             float(np.mean(errs)),
         )
     )
@@ -353,8 +392,9 @@ def main():
     ap.add_argument("--step", type=int, default=1)
     ap.add_argument("--thr", type=int, default=150)
     ap.add_argument("--merge-gap", type=int, default=5)
-    ap.add_argument("--blur", type=float, default=1.0)
-    ap.add_argument("--median", type=int, default=3)
+    ap.add_argument("--blur", type=float, default=0.0)
+    ap.add_argument("--median", type=int, default=1)
+    ap.add_argument("--inpaint", action="store_true")
     args = ap.parse_args()
 
     jobs = [
@@ -368,7 +408,7 @@ def main():
         sp = os.path.join(args.src, src)
         dp = os.path.join(args.out, dst)
         build_one(sp, dp, args.colors, args.bits, args.step, args.thr,
-                  args.merge_gap, args.blur, args.median)
+                  args.merge_gap, args.blur, args.median, args.inpaint)
         total += os.path.getsize(dp)
     print("total: %d bytes (%.1f KB)" % (total, total / 1024.0))
 

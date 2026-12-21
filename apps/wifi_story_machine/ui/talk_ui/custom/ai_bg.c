@@ -24,7 +24,7 @@
 #define AIBG_H              240
 #define AIBG_HDR_LEN        42
 #define AIBG_VERSION        2
-#define AIBG_MAX_COLORS     32
+#define AIBG_MAX_COLORS     256
 #define AIBG_MAX_FILE_SIZE  (512 * 1024)
 #define AIBG_TIMER_MS       5
 
@@ -278,7 +278,7 @@ static void parse_ctx(ai_bg_ctx_t *b, const u8 *blob, u8 *raw, u8 cur_id)
     b->cur_frame = 0;
     b->current = cur_id;
 
-    for (u8 i = 0; i < b->colors; i++) {
+    for (int i = 0; i < (int)b->colors; i++) {
         const u8 *c = b->pal_rgb + i * 3;
         b->pal[i] = lv_color_make(c[0], c[1], c[2]);
     }
@@ -626,7 +626,7 @@ const lv_img_dsc_t *ai_bg_thumb(u8 id)
         return NULL;
     }
     lv_color_t pal[AIBG_MAX_COLORS];
-    for (u8 i = 0; i < colors; i++) {
+    for (int i = 0; i < (int)colors; i++) {
         pal[i] = lv_color_make(pal_bytes[i * 3], pal_bytes[i * 3 + 1], pal_bytes[i * 3 + 2]);
     }
     if (fseek(fp, thumb_off, SEEK_SET) != 0) {
