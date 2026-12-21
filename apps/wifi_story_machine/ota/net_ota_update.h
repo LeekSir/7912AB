@@ -16,10 +16,11 @@ enum {
 enum {
     NET_OTA_CHECK_IDLE = 0,
     NET_OTA_CHECK_BUSY,
-    NET_OTA_CHECK_AVAILABLE,    /* 服务器版本 > 当前版本 */
+    NET_OTA_CHECK_AVAILABLE,    /* app 或 app+UI 资源可升级 */
     NET_OTA_CHECK_SAME,         /* 服务器版本 == 当前版本 */
     NET_OTA_CHECK_OLDER,        /* 服务器版本 < 当前版本 */
     NET_OTA_CHECK_FAIL,
+    NET_OTA_CHECK_AVAILABLE_UI, /* app 已是最新，仅界面资源（UIPACKRES）有更新 */
 };
 
 /* 当前运行固件版本（YYMMDDHHMM）；未注入时尝试读 VM，最后返回 "" */
@@ -61,5 +62,9 @@ int net_ota_update_busy(void);
 
 /* 失败/已是最新提示显示完后清回 IDLE，允许用户再次点升级 */
 void net_ota_update_reset(void);
+
+/* 上次运行固件版本与本机当前版本不同（刚通过 OTA 升级上来）时返回 1；
+   用于升级后首次联网自动检查是否需要补下界面资源。 */
+int net_ota_was_just_upgraded(void);
 
 #endif

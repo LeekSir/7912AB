@@ -139,6 +139,30 @@ def cloud_firmware_keys(cfg):
     return [k for k in keys if version_of_name(k)]
 
 
+def ui_res_info(path):
+    """读 packres/UIPACKRES 的 32 字节 SDFILE 文件头，返回 (len, data_crc)。"""
+    with open(path, "rb") as f:
+        hdr = f.read(32)
+    if len(hdr) != 32:
+        sys.exit("UI 资源文件过短：%s" % path)
+    head_crc = int.from_bytes(hdr[0:2], "little")
+    data_crc = int.from_bytes(hdr[2:4], "little")
+    data_off = int.from_bytes(hdr[4:8], "little")
+    flen = int.from_bytes(hdr[8:12], "little")
+    if data_off != 0x20 or hdr[16:18] != b"ui" or flen != os.path.getsize(path):
+        sys.exit("UI 资源文件头无效：%s (off=0x%x len=%d size=%d)" %
+                 (path, data_off, flen, os.path.getsize(path)))
+    # 与 SDK expand_zone_file_update.c 一致：CRC16-XMODEM(header[2:32]) == head_crc
+    crc = 0
+    for b in hdr[2:32]:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xffff if (crc & 0x8000) else (crc << 1) & 0xffff
+    if crc != head_crc:
+        sys.exit("UI 资源文件头 CRC 校验失败：%s" % path)
+    return flen, data_crc
+
+
 def upload_file(cfg, path, acl, ctype):
     key = os.path.basename(path)
     with open(path, "rb") as f:
@@ -167,7 +191,24 @@ def main():
     size = os.path.getsize(fw)
     # 注意：复位后收尾的 net_ota.bin 只支持 HTTP，固件 URL 必须用 http://
     url = "http://%s.cos.%s.myqcloud.com/%s" % (BUCKET, REGION, name)
-    manifest = ("version=%s\nurl=%s\n" % (version, url)).encode()
+    manifest_lines = ["version=%s" % version, "url=%s" % url]
+
+    # 界面资源包（UIPACKRES）：Makefile 同时生成 <版本>_ui.bin，随固件一起发布。
+    # 网络 OTA 的 .ufw 只含 app_core，不带 UIPACKRES；新固件会用 ui_url/ui_len/ui_crc
+    # 单独下载并写入 UIPACKRES 预留区。
+    ui_path = os.path.join(FW_DIR, os.path.splitext(name)[0] + "_ui.bin")
+    ui_url = None
+    ui_size = 0
+    if os.path.exists(ui_path):
+        ui_size, ui_crc = ui_res_info(ui_path)
+        ui_url = "http://%s.cos.%s.myqcloud.com/%s" % (
+            BUCKET, REGION, os.path.basename(ui_path))
+        manifest_lines += [
+            "ui_len=%d" % ui_size,
+            "ui_crc=%04x" % ui_crc,
+            "ui_url=%s" % ui_url,
+        ]
+    manifest = ("\n".join(manifest_lines) + "\n").encode()
 
     # 本地按版本保留最新 keep 个；target 是本次发布，baseline 是次新
     keep_files = [fw]
@@ -182,6 +223,8 @@ def main():
     print("   版本   %s" % version)
     print("   大小   %d B (%.3f MB)" % (size, size / 1048576.0))
     print("   地址   %s" % url)
+    if ui_url:
+        print("   UI资源 %s (%d B)" % (ui_url, ui_size))
     print("   清单   https://%s.cos.%s.myqcloud.com/%s" % (BUCKET, REGION, MANIFEST))
     if args.keep > 1:
         print("   保留   最新 %d 版（本次目标 + 上一版基线）" % args.keep)
@@ -194,6 +237,8 @@ def main():
     if not args.manifest_only:
         print("== 上传固件 ...")
         upload_file(cfg, fw, "public-read", "application/octet-stream")
+        if ui_url:
+            upload_file(cfg, ui_path, "public-read", "application/octet-stream")
 
         # 云端没有上一版基线时补传一份，保证云端也保留“基线 + 目标”
         if args.keep > 1 and not args.no_prune and len(keep_files) > 1:

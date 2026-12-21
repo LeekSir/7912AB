@@ -1010,10 +1010,12 @@ all: pre_build $(OUT_ELF)
 	$(QUITE) $(RUN_POST_SCRIPT) sdk
 ifeq ($(OS),Windows_NT)
 	$(QUITE) cmd /c copy /Y ..\..\..\..\cpu\wl82\tools\jl_isd.ufw ..\..\..\..\cpu\wl82\tools\$(FW_OTA_NAME).ufw >NUL
+	$(QUITE) cmd /c copy /Y ..\..\..\..\cpu\wl82\tools\packres\UIPACKRES ..\..\..\..\cpu\wl82\tools\$(FW_OTA_NAME)_ui.bin >NUL
 else
 	$(QUITE) cp ../../../../cpu/wl82/tools/jl_isd.ufw ../../../../cpu/wl82/tools/$(FW_OTA_NAME).ufw
+	$(QUITE) cp ../../../../cpu/wl82/tools/packres/UIPACKRES ../../../../cpu/wl82/tools/$(FW_OTA_NAME)_ui.bin
 endif
-	$(info +OTA-FW $(FW_OTA_NAME).ufw)
+	$(info +OTA-FW $(FW_OTA_NAME).ufw + UI $(FW_OTA_NAME)_ui.bin)
 
 pre_build:
 	$(info +PRE-BUILD)

@@ -370,6 +370,8 @@ static uint8_t     mus_cmd_pending;                  /* 已发播放/暂停命�
 static uint32_t    mus_cmd_tick;
 static bool        mus_cmd_target;
 static lv_timer_t *mus_bt_req_tmr;
+static uint8_t     mus_bt_req_retry;                 /* 切歌后补拉次数 */
+static uint32_t    mus_meta_poll_tick;               /* UI 兜底拉取 AVRCP 元数据的时间 */
 
 /* ---- AI 语音助手 ---- */
 #define AI_CY        122                             /* 中心圆核纵向位置（下移避开平台按钮） */
@@ -418,6 +420,8 @@ static lv_obj_t *  bt_state_lbl;                     /* 「蓝牙已开启 / 已
 static lv_obj_t *  bt_local_name_lbl;                /* 本机蓝牙名称 */
 static lv_obj_t *  bt_local_sub_lbl;                 /* 本机蓝牙状态小字 */
 static uint8_t     bt_conn_idx = 0;                  /* 当前连接设备下标，0xFF = 未连接 */
+static volatile uint8_t bt_unpair_busy;              /* 1=解除配对清理线程进行中 */
+static volatile uint8_t bt_unpair_done;              /* 清理线程完成，等 UI 轮询收尾 */
 
 static lv_obj_t *  wifi_switch;
 static lv_obj_t *  wifi_state_lbl;
@@ -559,6 +563,8 @@ static uint8_t    ota_fail_stage;                    /* 0=检查失败 1=下载�
 static int        ota_pct_shown;
 static uint8_t    ota_check_retry;                   /* 检查失败自动重试一次 */
 static uint8_t    ota_bt_paused;                     /* 1=升级前暂停了蓝牙音乐 */
+static uint8_t    ota_ui_only;                       /* 1=仅界面资源（UIPACKRES）更新 */
+static uint8_t    ota_auto_pending;                  /* 1=OTA 升级后自动检查/下载资源 */
 
 /**********************
  *      前置声明
@@ -600,7 +606,9 @@ static void ai_kws_suspend(void);
 static void ai_kws_resume(void);
 static void ota_state_apply(void);
 static void ota_begin_check(void);
+static void ota_begin_download(void);
 static void ota_open(void);
+static void ota_auto_after_upgrade(void);
 static void wifi_open_pass(const char * ssid);
 static void ai_voice_stop(void);
 static void ai_clear_wifi_provision(void);
@@ -1628,6 +1636,7 @@ static void clock_tick_cb(lv_timer_t * t)
     clock_poll_rtc();
     clock_refresh();
     clock_seconds_refresh(clock_current_sec());
+    ota_auto_after_upgrade();
 
     /* 真实电量 / 充电状态：状态栏、电量页、低电量提示都以此为准 */
     {
@@ -3958,11 +3967,19 @@ static void ota_state_apply(void)
         }
         break;
     case OTA_STEP_AVAILABLE:
-        if(ota_ver_lbl) {
-            lv_label_set_text(ota_ver_lbl, new_ver);
-            lv_obj_set_style_text_color(ota_ver_lbl, C_WHITE, 0);
+        if(ota_ui_only) {
+            if(ota_ver_lbl) {
+                lv_label_set_text(ota_ver_lbl, "发现新内容");
+                lv_obj_set_style_text_color(ota_ver_lbl, C_WHITE, 0);
+            }
+            if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "有新内容可更新");
+        } else {
+            if(ota_ver_lbl) {
+                lv_label_set_text(ota_ver_lbl, new_ver);
+                lv_obj_set_style_text_color(ota_ver_lbl, C_WHITE, 0);
+            }
+            if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "发现新版本，建议更新");
         }
-        if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "发现新版本，建议更新");
         ota_set_btn("下载更新");
         if(ota_prog) {
             lv_bar_set_value(ota_prog, 0, LV_ANIM_OFF);
@@ -3971,7 +3988,7 @@ static void ota_state_apply(void)
         break;
     case OTA_STEP_DOWNLOADING:
         if(ota_ver_lbl) {
-            lv_label_set_text(ota_ver_lbl, new_ver);
+            lv_label_set_text(ota_ver_lbl, ota_ui_only ? "发现新内容" : new_ver);
             lv_obj_set_style_text_color(ota_ver_lbl, C_WHITE, 0);
         }
         if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "准备中…");
@@ -3984,7 +4001,7 @@ static void ota_state_apply(void)
     case OTA_STEP_DONE:
         c1 = 0x32D74B; c2 = 0x1E9E36; sym = LV_SYMBOL_OK;
         if(ota_ver_lbl) {
-            lv_label_set_text(ota_ver_lbl, new_ver);
+            lv_label_set_text(ota_ver_lbl, ota_ui_only ? "内容更新完成" : new_ver);
             lv_obj_set_style_text_color(ota_ver_lbl, C_WHITE, 0);
         }
         if(ota_state_lbl) lv_label_set_text(ota_state_lbl, "升级完成，正在重启…");
@@ -4058,11 +4075,25 @@ static void ota_poll_cb(lv_timer_t * t)
         if(st == NET_OTA_CHECK_AVAILABLE) {
             ota_check_retry = 0;
             ota_checked = 1;
+            ota_ui_only = 0;
+            ota_auto_pending = 0;
             ota_step = OTA_STEP_AVAILABLE;
             ota_state_apply();
+        } else if(st == NET_OTA_CHECK_AVAILABLE_UI) {
+            ota_check_retry = 0;
+            ota_checked = 1;
+            ota_ui_only = 1;
+            ota_step = OTA_STEP_AVAILABLE;
+            ota_state_apply();
+            if(ota_auto_pending) {
+                ota_auto_pending = 0;
+                printf("WATCH_UI: auto download ui resource\n");
+                ota_begin_download();
+            }
         } else if(st == NET_OTA_CHECK_SAME || st == NET_OTA_CHECK_OLDER) {
             ota_check_retry = 0;
             ota_checked = 0;
+            ota_auto_pending = 0;
             ota_step = OTA_STEP_LATEST;
             ota_state_apply();
         } else if(st == NET_OTA_CHECK_FAIL) {
@@ -4074,6 +4105,7 @@ static void ota_poll_cb(lv_timer_t * t)
                 ota_begin_check();
                 return;
             }
+            ota_auto_pending = 0;
             ota_set_fail_msg(err, 0);
             ota_step = OTA_STEP_FAIL;
             ota_state_apply();
@@ -4097,8 +4129,13 @@ static void ota_poll_cb(lv_timer_t * t)
                     ota_set_btn("准备中");
                 } else {
                     if(ota_prog) lv_bar_set_value(ota_prog, p, LV_ANIM_OFF);
-                    if(ota_state_lbl) lv_label_set_text_fmt(ota_state_lbl, "正在下载 %d%%", p);
-                    ota_set_btn("下载中");
+                    if(ota_state_lbl) {
+                        if(ota_ui_only)
+                            lv_label_set_text_fmt(ota_state_lbl, "正在更新内容 %d%%", p);
+                        else
+                            lv_label_set_text_fmt(ota_state_lbl, "正在下载 %d%%", p);
+                    }
+                    ota_set_btn(ota_ui_only ? "更新中" : "下载中");
                 }
             }
         } else if(st == NET_OTA_STATE_DONE) {
@@ -4164,6 +4201,7 @@ static void ota_begin_check(void)
     ota_pause_background();
     ret = net_ota_check_latest();
     if(ret != 0) {
+        ota_auto_pending = 0;
         ota_set_fail_msg(ret, 0);
         ota_step = OTA_STEP_FAIL;
         ota_state_apply();
@@ -4171,6 +4209,7 @@ static void ota_begin_check(void)
     }
     ota_server_ver[0] = 0;
     ota_checked = 0;
+    ota_ui_only = 0;
     ota_step = OTA_STEP_CHECKING;
     ota_state_apply();
 }
@@ -4204,9 +4243,29 @@ static void ota_open(void)
         ota_checked = 0;
         ota_check_retry = 0;
         ota_pct_shown = -1;
+        ota_ui_only = 0;
         ota_state_apply();
     }
     lv_scr_load_anim(scr_ota, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+}
+
+/* OTA 升到新固件后首次联网：UIPACKRES 不在网络 OTA 包里，自动进升级页检查并补下
+   界面资源（仅当清单 ui_crc 与本机不一致时才会真正下载，全量烧录的设备无动作）。 */
+static void ota_auto_after_upgrade(void)
+{
+    static uint8_t done;
+    if(done) return;
+    if(!ui_st.wifi_ok) return;
+    if(lv_scr_act() != scr_clock) return;
+    if(!net_ota_was_just_upgraded()) {
+        done = 1;
+        return;
+    }
+    done = 1;
+    printf("WATCH_UI: just upgraded, auto check ui resource\n");
+    ota_auto_pending = 1;
+    ota_open();
+    ota_begin_check();
 }
 
 static void ota_btn_cb(lv_event_t * e)
@@ -4226,7 +4285,8 @@ static void ota_btn_cb(lv_event_t * e)
         ota_begin_download();
         break;
     case OTA_STEP_FAIL:
-        if(ota_fail_stage == 1 && ota_checked && ota_server_ver[0]) {
+        if(ota_fail_stage == 1 && ota_checked &&
+           (ota_server_ver[0] || ota_ui_only)) {
             ota_begin_download();
         } else {
             if(!ui_st.wifi_ok) {
@@ -4472,6 +4532,7 @@ static void music_enter(ui_src_t src)
         mus_bt_pos_valid = 0;
         mus_bt_disp_pos = -1;
         mus_cmd_pending = 0;
+        mus_meta_poll_tick = lv_tick_get();
         mus_refresh();
         user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_MUSIC_INFO, 0, NULL);
         user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_PLAY_TIME, 0, NULL);
@@ -4492,7 +4553,10 @@ void watch_ui_bt_state(bool connected)
     if(!connected && lv_scr_act() == scr_music && ui_st.src == UI_SRC_BT) {
         lv_scr_load(scr_clock);
     }
-    speaker_toast(connected ? "蓝牙已连接" : "蓝牙已断开");
+    /* 解除配对过程中的断开不要弹“蓝牙已断开”，最终由完成提示统一告知 */
+    if(!bt_unpair_busy) {
+        speaker_toast(connected ? "蓝牙已连接" : "蓝牙已断开");
+    }
 }
 
 /* AI 点播在线音乐（等 AI 对话页接入后调用） */
@@ -4574,12 +4638,107 @@ static void bt_status_text_refresh(void)
     }
 }
 
+/* 设备侧解除配对：断开连接 -> 删除经典蓝牙全部配对记录 -> 清 BLE 绑定。
+ * 协议栈断开/写 VM 需要等待，放工作线程；完成后由 bt_status_poll_cb 收尾，
+ * 自动重新进入可发现/可连接并打开配对页，无需旧手机再“忽略此设备”。 */
+static void bt_unpair_task(void * priv)
+{
+    (void)priv;
+    printf("[BT_UNPAIR] start\n");
+
+    user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
+    user_send_cmd_prepare(USER_CTRL_CONNECTION_CANCEL, 0, NULL);
+    user_send_cmd_prepare(USER_CTRL_DISCONNECTION_HCI, 0, NULL);
+    for(int i = 0; i < 20 && get_total_connect_dev() > 0; i++) {
+        msleep(50);
+    }
+    user_send_cmd_prepare(USER_CTRL_DEL_ALL_REMOTE_INFO, 0, NULL);
+    ble_list_clear_all();
+    msleep(400);                 /* 等协议栈把配对表删除写入 VM */
+
+    printf("[BT_UNPAIR] done\n");
+    bt_unpair_done = 1;
+}
+
+static void bt_unpair_confirm_cb(void)
+{
+    if(bt_unpair_busy) return;
+    if(!bt_switch_on) {
+        speaker_toast("请先开启蓝牙");
+        return;
+    }
+    bt_unpair_busy = 1;
+    bt_unpair_done = 0;
+    speaker_toast("正在取消配对...");
+
+    if(thread_fork("bt_unpair", 15, 4 * 1024, 0, NULL,
+                   bt_unpair_task, NULL) != 0) {
+        printf("[BT_UNPAIR] task fork fail\n");
+        bt_unpair_busy = 0;
+        speaker_toast("取消配对失败");
+    }
+}
+
+static void bt_unpair_btn_cb(lv_event_t * e)
+{
+    (void)e;
+    if(bt_unpair_busy) {
+        speaker_toast("正在取消配对...");
+        return;
+    }
+    if(!bt_switch_on) {
+        speaker_toast("请先开启蓝牙");
+        return;
+    }
+    speaker_confirm("取消蓝牙配对",
+                    "清除本机蓝牙配对记录\n断开连接，手机重新搜索配对",
+                    bt_unpair_confirm_cb);
+}
+
 /* 真实蓝牙连接状态：手机配对/回连后自动跳播放页 */
 static void bt_status_poll_cb(lv_timer_t * t)
 {
     (void)t;
     static uint8_t poll_div;
     bool connected = (get_total_connect_dev() > 0);
+
+    /* 解除配对完成：连接态归零 -> 重新进入配对模式并打开配对页 */
+    if(bt_unpair_busy && bt_unpair_done) {
+        bt_unpair_busy = 0;
+        bt_unpair_done = 0;
+        bt_connected_prev = false;
+        bt_paired = false;
+        bt_conn_idx = 0xFF;
+        pair_busy = false;
+        ui_st.bt_ok = false;
+        if(bt_jump_tmr) {
+            lv_timer_del(bt_jump_tmr);
+            bt_jump_tmr = NULL;
+        }
+        if(pair_state_lbl) {
+            lv_obj_set_style_text_color(pair_state_lbl, C_SUB, 0);
+        }
+        if(pair_card) {
+            lv_anim_del(pair_card, pair_breath_cb);
+            lv_obj_set_style_border_color(pair_card, C_HL, 0);
+            lv_obj_set_style_border_opa(pair_card, 60, 0);
+        }
+        if(bt_switch_on) {
+            speaker_toast("已取消配对，请在手机蓝牙中重新连接");
+            if(lv_scr_act() == scr_bt && scr_pair) {
+                pair_from_settings = 2;      /* 配对页返回仍回蓝牙子页 */
+                lv_scr_load_anim(scr_pair, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+                /* 配对页加载完成回调会调用 bt_enter_pairing_mode() */
+            } else {
+                bt_enter_pairing_mode();
+            }
+        } else {
+            speaker_toast("已取消配对");
+        }
+        bt_status_text_refresh();
+        bt_refresh();
+        settings_value_refresh();
+    }
 
     mus_bt_sync();      /* 250ms：播放页平滑同步 AVRCP 状态/歌名/进度/音量 */
     /* 配对页/蓝牙页文字保持原 500ms 节奏，避免无谓的 snprintf/比较翻倍 */
@@ -5035,6 +5194,28 @@ static void build_bt_screen(void)
     lv_obj_set_style_text_color(bl, C_WHITE, 0);
     lv_label_set_text(bl, "进入配对模式");
     lv_obj_center(bl);
+
+    /* 解除配对：设备侧清掉旧手机的配对记录并回到配对模式 */
+    lv_obj_t * ub = lv_obj_create(scr_bt);
+    lv_obj_remove_style_all(ub);
+    lv_obj_set_size(ub, 246, 30);
+    lv_obj_set_pos(ub, 25, 156);
+    lv_obj_set_style_radius(ub, 15, 0);
+    lv_obj_set_style_bg_color(ub, C_ROW, 0);
+    lv_obj_set_style_bg_opa(ub, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(ub, 1, 0);
+    lv_obj_set_style_border_color(ub, UI_RED, 0);
+    lv_obj_set_style_border_opa(ub, 70, 0);
+    lv_obj_clear_flag(ub, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ub, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(ub, bt_unpair_btn_cb, LV_EVENT_CLICKED, NULL);
+    press_feedback(ub);
+
+    lv_obj_t * ul = lv_label_create(ub);
+    lv_obj_set_style_text_font(ul, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(ul, UI_RED, 0);
+    lv_label_set_text(ul, "取消配对");
+    lv_obj_center(ul);
 
     bt_ui_style();
 }
@@ -6301,6 +6482,7 @@ static void mus_refresh(void)
 }
 
 /* 切歌/播放命令发出后补拉一次 AVRCP 信息：不依赖手机主动通知 */
+static void mus_bt_req_schedule(uint32_t delay);
 static void mus_bt_req_cb(lv_timer_t * t)
 {
     if(t) lv_timer_del(t);
@@ -6308,6 +6490,10 @@ static void mus_bt_req_cb(lv_timer_t * t)
     if(ui_st.src == UI_SRC_BT && get_total_connect_dev() > 0) {
         user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_MUSIC_INFO, 0, NULL);
         user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_PLAY_TIME, 0, NULL);
+    }
+    if(mus_bt_req_retry) {
+        mus_bt_req_retry = 0;
+        mus_bt_req_schedule(1200);      /* 手机切歌后新曲信息可能晚到 */
     }
 }
 
@@ -6361,7 +6547,8 @@ static void mus_skip_cb(lv_event_t * e)
         user_send_cmd_prepare((dir > 0) ? USER_CTRL_AVCTP_OPID_NEXT
                                         : USER_CTRL_AVCTP_OPID_PREV,
                               0, NULL);
-        mus_bt_req_schedule(600);
+        mus_bt_req_retry = 1;
+        mus_bt_req_schedule(500);
         return;
     }
 
@@ -6390,6 +6577,14 @@ static void mus_bt_sync(void)
 
     bool playing = (get_bt_connect_status() == BT_STATUS_PLAYING_MUSIC);
     uint32_t now = lv_tick_get();
+
+    /* UI 兜底：只要在蓝牙播放页且已连接，定时主动拉一次 AVRCP 元数据；
+       手机侧切歌通知丢失/驱动轮询状态异常时也能在 2s 内刷新歌名与歌手行。 */
+    if(get_total_connect_dev() > 0 &&
+       (uint32_t)(now - mus_meta_poll_tick) >= 2000) {
+        mus_meta_poll_tick = now;
+        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_MUSIC_INFO, 0, NULL);
+    }
 
     /* 刚点过播放/暂停：短时间内以用户操作为准，等手机状态跟上 */
     if(mus_cmd_pending) {

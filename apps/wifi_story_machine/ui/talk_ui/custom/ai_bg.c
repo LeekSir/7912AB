@@ -25,6 +25,7 @@
 #define AIBG_HDR_LEN        42
 #define AIBG_VERSION        2
 #define AIBG_MAX_COLORS     256
+#define AIBG_MAX_FRAMES     256
 #define AIBG_MAX_FILE_SIZE  (512 * 1024)
 #define AIBG_TIMER_MS       5
 
@@ -58,13 +59,10 @@ typedef struct {
     u16 cur_frame;
     u32 next_ms;
 
-    const u8 *pal_rgb;
-    const u8 *delays;
-    const u8 *thumb;
     const u8 *frame0;
     lv_color_t pal[AIBG_MAX_COLORS];
+    u16 delays[AIBG_MAX_FRAMES];
 
-    u8 *blob;
     u8 *raw;
     lv_color_t *fb;
     lv_img_dsc_t dsc;
@@ -163,7 +161,7 @@ static int parse_header(const u8 *hdr, u32 *out_total)
     u32 delays_off = AIBG_HDR_LEN + (u32)colors * 3;
 
     if (bits == 0 || bits > 8 || colors == 0 || colors > AIBG_MAX_COLORS ||
-        w != AIBG_W || h != AIBG_H || frames == 0 ||
+        w != AIBG_W || h != AIBG_H || frames == 0 || frames > AIBG_MAX_FRAMES ||
         tw != AI_BG_THUMB_W || th != AI_BG_THUMB_H ||
         thumb_off != delays_off + (u32)frames * 2 ||
         thumb_size != ((u32)tw * th * bits + 7) / 8 ||
@@ -251,9 +249,10 @@ static u8 *prepare_raw(const u8 *blob)
     return raw;
 }
 
+/* 解析头/调色板/帧延时到 ctx；解析完调用方即可释放 blob（只保留 raw + delays），
+   避免常驻一份 ~200KB 压缩包，切换时也不必同时持有新旧两份资源。 */
 static void parse_ctx(ai_bg_ctx_t *b, const u8 *blob, u8 *raw, u8 cur_id)
 {
-    b->blob = (u8 *)blob;
     b->raw = raw;
     b->bits = blob[5];
     b->colors = blob[6];
@@ -269,24 +268,29 @@ static void parse_ctx(ai_bg_ctx_t *b, const u8 *blob, u8 *raw, u8 cur_id)
     b->comp_off = rd32(blob + 34);
     b->comp_size = rd32(blob + 38);
 
-    b->pal_rgb = blob + AIBG_HDR_LEN;
-    b->delays = b->pal_rgb + b->colors * 3;
-    b->thumb = blob + b->thumb_off;
+    {
+        const u8 *pal_rgb = blob + AIBG_HDR_LEN;
+        const u8 *delays = pal_rgb + b->colors * 3;
+        for (int i = 0; i < (int)b->colors; i++) {
+            const u8 *c = pal_rgb + i * 3;
+            b->pal[i] = lv_color_make(c[0], c[1], c[2]);
+        }
+        u16 n = b->frames;
+        if (n > AIBG_MAX_FRAMES) n = AIBG_MAX_FRAMES;
+        for (u16 i = 0; i < n; i++) {
+            b->delays[i] = rd16(delays + (u32)i * 2);
+        }
+    }
     b->frame0 = raw;
     b->frame0_size = ((u32)b->w * b->h * b->bits + 7) / 8;
     b->delta_cursor = b->frame0_size;
     b->cur_frame = 0;
     b->current = cur_id;
-
-    for (int i = 0; i < (int)b->colors; i++) {
-        const u8 *c = b->pal_rgb + i * 3;
-        b->pal[i] = lv_color_make(c[0], c[1], c[2]);
-    }
 }
 
 static inline u16 frame_delay(const ai_bg_ctx_t *b, u16 idx)
 {
-    u16 d = rd16(b->delays + (u32)idx * 2);
+    u16 d = (idx < b->frames) ? b->delays[idx] : 0;
     return d ? d : 70;
 }
 
@@ -380,10 +384,6 @@ static void apply_delta(ai_bg_ctx_t *b)
 
 static void free_source(ai_bg_ctx_t *b)
 {
-    if (b->blob) {
-        free(b->blob);
-        b->blob = NULL;
-    }
     if (b->raw) {
         free(b->raw);
         b->raw = NULL;
@@ -421,21 +421,36 @@ static void ai_bg_timer_cb(lv_timer_t *t)
 /* 替换当前动画资源（不持久化）。成功返回 0 */
 static int apply_blob(ai_bg_ctx_t *b, u8 *newblob, u8 cur_id)
 {
-    if (!newblob) {
-        return -1;
-    }
-    u8 *newraw = prepare_raw(newblob);
-    if (!newraw) {
+    u32 total = 0;
+    u8 *newraw;
+
+    if (!newblob || b->fb == NULL) {
         free(newblob);
         return -1;
     }
-    if (b->fb == NULL) {
-        free(newraw);
+    /* 先校验新文件头，再释放旧资源解压新 raw：避免新旧两份 raw 同时在堆上
+       （新 255 色素材 raw 约 480~556KB，两份叠加容易 malloc 失败） */
+    if (parse_header(newblob, &total) != 0) {
         free(newblob);
         return -1;
     }
     free_source(b);
+    b->current = AI_BG_OFF;
+    if (b->timer) lv_timer_pause(b->timer);
+    if (b->img) {
+        lv_obj_add_flag(b->img, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_invalidate(b->img);
+    }
+
+    newraw = prepare_raw(newblob);
+    if (!newraw) {
+        free(newblob);
+        printf("AI_BG: prepare raw fail\n");
+        return -1;
+    }
     parse_ctx(b, newblob, newraw, cur_id);
+    free(newblob);          /* blob 仅解析期需要；播放靠 raw + delays */
+
     apply_frame0(b, false);
 
     if (b->img) {

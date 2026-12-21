@@ -29,12 +29,13 @@
           像素按行主序线性推进（= 上一帧帧缓冲光标）。
 
 图片预处理：
-  - 默认按源图直转（新素材为透明底/纯黑底干净图形）：若全图唯一 RGB 颜色数
-    <=255，直接用无损调色板（bits=8），不模糊、不抽帧、不做时间稳定量化；
-  - 若唯一颜色数 >255，退回 32 色调色板（暗部+高饱和 accent 分开 k-means）
-    + 时间稳定性量化（阈值 thr）的压缩路径；
+  - 默认 --aa edge：只对边缘像素做 0.8px 高斯抗锯齿（内部纯色保持不动），
+    把源 GIF 的硬度边/锯齿柔化；随后若全图唯一 RGB 颜色数 <=255 仍走无损
+    精确调色板，否则用 255 色全局调色板（MEDIANCUT，dither=NONE，bits=8）；
+  - --aa none：按源图直转；唯一色数 <=255 用无损调色板，>255 退回 32 色有损
+    调色板（暗部+高饱和 accent 分开 k-means）+ 时间稳定性量化（阈值 thr）；
   - 可选 --inpaint：旧素材 5px 处圆角白描边用扩散填充去掉（新素材不需要）；
-  - 可选 --blur/--median 去抖；
+  - 可选 --blur/--median 去抖（会与 --aa edge 叠加）；
   - zlib 压缩整段 frame0+增量流（设备端用 zliblite 一次性 inflate）。
 """
 import argparse
@@ -302,10 +303,47 @@ def quantize_exact(frames, keys):
     return out
 
 
+def aa_edge_frame(a, radius=0.8):
+    """只平滑边缘像素（4 邻域与自身不同的像素），内部纯色/大块渐变保持原样。
+    黑底透明边缘用邻域/背景色混合出抗锯齿过渡，消除阶梯感。"""
+    f = np.asarray(
+        Image.fromarray(a).filter(ImageFilter.GaussianBlur(radius)),
+        dtype=np.uint8,
+    )
+    pad = np.pad(a, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    diff = np.zeros(a.shape[:2], dtype=bool)
+    for dy, dx in ((0, 1), (2, 1), (1, 0), (1, 2)):
+        diff |= np.any(pad[dy:dy + H, dx:dx + W] != a, axis=2)
+    out = a.copy()
+    out[diff] = f[diff]
+    return out
+
+
+def quantize_palette_max(frames, max_colors=255):
+    """用 Pillow MEDIANCUT 建全局调色板（最多 255 色）并逐帧映射（无抖动）。
+    返回 (palette[uint8 (N,3)], indices[list[uint8 flat]], used_colors)。"""
+    sample_idx = np.linspace(0, len(frames) - 1, min(16, len(frames))).astype(int)
+    sample = np.concatenate([frames[i].reshape(H, W, 3) for i in sample_idx], axis=0)
+    pal_img = Image.fromarray(sample).quantize(
+        colors=max_colors, method=Image.MEDIANCUT, dither=Image.NONE
+    )
+    raw_pal = pal_img.getpalette()
+    n = max_colors if len(raw_pal) >= max_colors * 3 else len(raw_pal) // 3
+    pal = np.array(raw_pal[: n * 3], dtype=np.uint8).reshape(-1, 3)
+    st = []
+    for f in frames:
+        q = Image.fromarray(f).quantize(palette=pal_img, dither=Image.NONE)
+        st.append(np.asarray(q, dtype=np.uint8).reshape(-1))
+    return pal, st
+
+
 def build_one(gif_path, out_path, colors=32, bits=5, step=1, thr=150,
-              merge_gap=5, blur=0.0, median=1, do_inpaint=False):
+              merge_gap=5, blur=0.0, median=1, do_inpaint=False, aa="edge"):
     frames, delays = load_frames(gif_path, step, blur, do_inpaint)
     frames = temporal_median(frames, median)
+    if aa == "edge":
+        frames = [aa_edge_frame(f) for f in frames]
+
     pal, keys = exact_palette(frames)
     if len(pal) <= 255:
         # 唯一色数 <=255：无损调色板（8bit 打包），不做有损量化/稳定化
@@ -313,6 +351,12 @@ def build_one(gif_path, out_path, colors=32, bits=5, step=1, thr=150,
         bits = 8
         st = quantize_exact(frames, keys)
         mode = "lossless"
+    elif aa != "none":
+        # 抗锯齿后颜色数增加：用 255 色全局调色板保留边缘过渡（8bit）
+        pal, st = quantize_palette_max(frames, 255)
+        colors = len(pal)
+        bits = 8
+        mode = "aa255"
     else:
         pal = build_palette(frames, colors)
         bits = 5
@@ -395,6 +439,8 @@ def main():
     ap.add_argument("--blur", type=float, default=0.0)
     ap.add_argument("--median", type=int, default=1)
     ap.add_argument("--inpaint", action="store_true")
+    ap.add_argument("--aa", choices=("edge", "none"), default="edge",
+                    help="边缘抗锯齿：edge=只平滑边缘像素（默认），none=直转")
     args = ap.parse_args()
 
     jobs = [
@@ -408,7 +454,7 @@ def main():
         sp = os.path.join(args.src, src)
         dp = os.path.join(args.out, dst)
         build_one(sp, dp, args.colors, args.bits, args.step, args.thr,
-                  args.merge_gap, args.blur, args.median, args.inpaint)
+                  args.merge_gap, args.blur, args.median, args.inpaint, args.aa)
         total += os.path.getsize(dp)
     print("total: %d bytes (%.1f KB)" % (total, total / 1024.0))
 

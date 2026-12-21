@@ -17,6 +17,7 @@
 #include "app_config.h"
 #include "asm/power_interface.h"
 #include "fs/fs.h"
+#include "asm/crc16.h"
 #include "update/update.h"
 #include "update/update_loader_download.h"
 #include "update/http_update.h"
@@ -51,6 +52,15 @@ struct net_ota_ctx {
     char check_url[512];
     char fw_url[512];
     char server_ver[16];
+    char ui_url[512];           /* 清单可选：界面资源包（UIPACKRES） */
+    u32  ui_len;
+    u16  ui_crc;
+    u8   ui_crc_set;
+    u8   app_need_update;       /* 本次需要升级 app */
+    u8   ui_need_update;        /* 本次需要升级界面资源 */
+    u8   ui_done;
+    u8   pct_base;              /* 当前阶段进度映射起点/跨度 */
+    u8   pct_span;
 
     char url[512];
     char http_header[768];
@@ -66,6 +76,7 @@ struct net_ota_ctx {
 };
 
 static struct net_ota_ctx net_ota;
+static void net_ota_version_set(const char *ver);
 
 static int net_ota_http_cb(void *ctx, void *buf, unsigned int size, void *priv, httpin_status status)
 {
@@ -87,6 +98,343 @@ static void net_ota_http_close(struct net_ota_ctx *o)
         o->ops->close(&o->ctx);
         o->connected = 0;
     }
+}
+
+/* ---------------- 界面资源（UIPACKRES）在线更新 ----------------
+ * UIPACKRES 是 UIPACKRES_ADR 起始的独立预留区文件，网络 OTA 的
+ * db_update_files_data.bin 不包含它，所以 GIF/界面资源需要单独下载并直接
+ * 写预留区。文件格式为 pack_res 的 SDFILE 文件头（32 字节）：
+ *   [0..1] head_crc  [2..3] data_crc  [4..7] data_off(0x20)
+ *   [8..11] file_len [16..] name="ui"
+ * 写完后 head_crc/data_crc 双重校验，复位让 sdfile 重新挂载。 */
+#define UI_RES_PATH        "mnt/sdfile/EXT_RESERVED/uipackres"
+#define UI_RES_MAX_SIZE    (0xC0000)
+#define UI_RES_SECTOR      4096
+#define UI_RES_DATA_OFF    0x20
+#define UI_RES_HEAD_LEN    32
+
+static u16 net_ota_rd16(const u8 *p)
+{
+    return (u16)(p[0] | ((u16)p[1] << 8));
+}
+
+static u32 net_ota_rd32(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+/* 校验 32 字节资源文件头；成功输出 data_crc / len */
+static int net_ota_ui_head_parse(const u8 *h, u16 *data_crc, u32 *len)
+{
+    u16 head_crc = net_ota_rd16(h + 0);
+    u16 dcrc = net_ota_rd16(h + 2);
+    u32 data_off = net_ota_rd32(h + 4);
+    u32 flen = net_ota_rd32(h + 8);
+
+    if (data_off != UI_RES_DATA_OFF || flen <= data_off || flen > UI_RES_MAX_SIZE) {
+        return -1;
+    }
+    if (memcmp(h + 16, "ui", 2) != 0) {
+        return -1;
+    }
+    if (CRC16(h + 2, UI_RES_HEAD_LEN - 2) != head_crc) {
+        return -1;
+    }
+    if (data_crc) *data_crc = dcrc;
+    if (len) *len = flen;
+    return 0;
+}
+
+/* 找 UIPACKRES 在 flash 的基址（兼容 sclust 是 CPU 地址或已是 flash 地址两种情况） */
+static int net_ota_ui_find_addr(u32 *out_addr)
+{
+    FILE *fp = fopen(UI_RES_PATH, "r");
+    struct vfs_attr attr;
+    u32 cand[2];
+    u8 hdr[UI_RES_HEAD_LEN];
+    int cnt;
+
+    if (!fp) {
+        printf("[NET_OTA] ui res file not found\n");
+        return -1;
+    }
+    memset(&attr, 0, sizeof(attr));
+    fget_attrs(fp, &attr);
+    fclose(fp);
+    if (attr.sclust == 0) {
+        printf("[NET_OTA] ui res sclust=0\n");
+        return -1;
+    }
+    cand[0] = sdfile_cpu_addr2flash_addr(attr.sclust);
+    cand[1] = attr.sclust;
+    cnt = (cand[0] != cand[1]) ? 2 : 1;
+    for (int i = 0; i < cnt; i++) {
+        memset(hdr, 0, sizeof(hdr));
+        sdfile_reserve_zone_read(hdr, cand[i], sizeof(hdr), 0);
+        if (net_ota_ui_head_parse(hdr, NULL, NULL) == 0) {
+            *out_addr = cand[i];
+            printf("[NET_OTA] ui res addr=0x%x (sclust=0x%x conv=0x%x)\n",
+                   cand[i], attr.sclust, cand[0]);
+            return 0;
+        }
+    }
+    /* 头损坏时仍按转换后的 flash 地址写回，下载过程会重建文件头 */
+    *out_addr = cand[0];
+    printf("[NET_OTA] ui res head invalid, use addr=0x%x\n", cand[0]);
+    return 0;
+}
+
+static int net_ota_ui_get_current(u32 *len, u16 *crc)
+{
+    u32 addr;
+    u8 hdr[UI_RES_HEAD_LEN];
+
+    if (net_ota_ui_find_addr(&addr) != 0) {
+        return -1;
+    }
+    memset(hdr, 0, sizeof(hdr));
+    sdfile_reserve_zone_read(hdr, addr, sizeof(hdr), 0);
+    return net_ota_ui_head_parse(hdr, crc, len);
+}
+
+/* 回读 flash 校验 packres 文件头 CRC 与内容 CRC（同 expand_zone_file_update.c） */
+static int net_ota_ui_verify_flash(u32 file_addr, u8 *buf, u32 buf_size)
+{
+    u32 file_offset, file_len, pos, read_len;
+    u16 head_crc, file_crc, calc;
+
+    if (!buf || buf_size < UI_RES_SECTOR) {
+        return -1;
+    }
+    sdfile_reserve_zone_read(buf, file_addr, UI_RES_SECTOR, 0);
+    head_crc = net_ota_rd16(buf + 0);
+    file_crc = net_ota_rd16(buf + 2);
+    file_offset = net_ota_rd32(buf + 4);
+    file_len = net_ota_rd32(buf + 8);
+    if (file_offset != UI_RES_DATA_OFF || file_len <= file_offset ||
+        file_len > UI_RES_MAX_SIZE) {
+        return -1;
+    }
+    calc = CRC16(buf + 2, file_offset - 2);
+    if (calc != head_crc) {
+        return -1;
+    }
+    read_len = UI_RES_SECTOR - file_offset;
+    if (read_len > file_len - file_offset) {
+        read_len = file_len - file_offset;
+    }
+    calc = CRC16(buf + file_offset, read_len);
+    pos = file_offset + read_len;
+    while (pos < file_len) {
+        u32 want = UI_RES_SECTOR;
+        if (want > file_len - pos) {
+            want = file_len - pos;
+        }
+        sdfile_reserve_zone_read(buf, file_addr + pos, UI_RES_SECTOR, 0);
+        calc = CRC16_with_initval(buf, want, calc);
+        pos += want;
+    }
+    return (calc == file_crc) ? 0 : -1;
+}
+
+static int net_ota_ui_sector_write(u32 addr, const u8 *data)
+{
+    sdfile_reserve_zone_erase(addr, UI_RES_SECTOR, 0);
+    sdfile_reserve_zone_write((void *)data, addr, UI_RES_SECTOR, 0);
+    return 0;
+}
+
+static void net_ota_ui_progress(struct net_ota_ctx *o, u32 done, u32 total)
+{
+    u32 p;
+    if (!total) return;
+    p = (u32)((unsigned long long)done * 100ULL / total);
+    if (p > 99) p = 99;
+    p = o->pct_base + (p * o->pct_span) / 100;
+    if (p > o->percent) {
+        o->percent = (u8)p;
+    }
+}
+
+static int net_ota_ui_http_cb(void *ctx, void *buf, unsigned int size, void *priv,
+                              httpin_status status)
+{
+    (void)ctx; (void)buf; (void)size; (void)priv;
+    if (status == HTTPIN_ERROR) {
+        printf("[NET_OTA] ui http error\n");
+    }
+    return 0;
+}
+
+/* 下载清单里的 ui_url 并写入 UIPACKRES 预留区。
+ * 先校验文件头/长度，再逐 4K 写扇区；全部收完校验 data_crc 后最后写第 0 扇区
+ * （避免中途断电时文件头指向未写完的数据）。返回 0 成功。 */
+static int net_ota_ui_download(struct net_ota_ctx *o)
+{
+    u8 *s0 = NULL, *sec = NULL, *io = NULL;
+    u32 base_addr = 0;
+    u32 file_len = o->ui_len;
+    u16 expect_crc = o->ui_crc;
+    int ret = -1;
+    int attempt;
+
+    if (!o->ui_url[0] || file_len <= UI_RES_DATA_OFF || file_len > UI_RES_MAX_SIZE) {
+        printf("[NET_OTA] ui manifest invalid len=%u\n", file_len);
+        return -3;
+    }
+    if (net_ota_ui_find_addr(&base_addr) != 0) {
+        return -2;
+    }
+    if (base_addr & (UI_RES_SECTOR - 1)) {
+        printf("[NET_OTA] ui addr unaligned 0x%x\n", base_addr);
+        return -2;
+    }
+    s0 = (u8 *)malloc(UI_RES_SECTOR);
+    sec = (u8 *)malloc(UI_RES_SECTOR);
+    io = (u8 *)malloc(UI_RES_SECTOR);
+    if (!s0 || !sec || !io) {
+        printf("[NET_OTA] ui buf alloc fail\n");
+        goto out;
+    }
+
+    for (attempt = 0; attempt < 3; attempt++) {
+        httpcli_ctx ctx;
+        char http_header[768];
+        u32 got = 0;
+        u32 crc_calc = 0;
+        u32 sec_fill = 0;
+        u32 sec_idx = 0;
+        u8 hdr_ok = 0;
+        u16 hdr_crc = 0;
+        int crc_started = 0;
+        int empty_retry = 0;
+        int stream_ok = 1;
+
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.url = o->ui_url;
+        ctx.connection = "close";
+        ctx.cb = net_ota_ui_http_cb;
+        ctx.user_http_header = ota_http_build_get_header(o->ui_url, http_header,
+                                                         sizeof(http_header));
+        ctx.timeout_millsec = 20000;
+        if (o->ops->init(&ctx) != HERROR_OK) {
+            o->ops->close(&ctx);
+            printf("[NET_OTA] ui connect fail (try %d)\n", attempt + 1);
+            msleep(500);
+            continue;
+        }
+        if (ctx.content_length > 0 && (u32)ctx.content_length != file_len) {
+            printf("[NET_OTA] ui content_length %d != %u\n", ctx.content_length, file_len);
+            o->ops->close(&ctx);
+            ret = -3;
+            goto out;
+        }
+        printf("[NET_OTA] ui download %s len=%u\n", o->ui_url, file_len);
+
+        while (got < file_len && stream_ok) {
+            int r = o->ops->read(&ctx, (char *)io, UI_RES_SECTOR);
+            u32 pos;
+
+            if (r == 0) {
+                if (++empty_retry > 50) {
+                    stream_ok = 0;
+                    break;
+                }
+                msleep(10);
+                continue;
+            }
+            if (r < 0) {
+                stream_ok = 0;
+                break;
+            }
+            empty_retry = 0;
+            pos = 0;
+            while (pos < (u32)r && got < file_len) {
+                u32 take = (u32)r - pos;
+                u32 room = UI_RES_SECTOR - sec_fill;
+                u8 *dst;
+
+                if (take > room) take = room;
+                if (take > file_len - got) take = file_len - got;
+                dst = (sec_idx == 0) ? (s0 + sec_fill) : (sec + sec_fill);
+                memcpy(dst, io + pos, take);
+                sec_fill += take;
+                got += take;
+                pos += take;
+
+                if (sec_fill == UI_RES_SECTOR) {
+                    if (sec_idx == 0) {
+                        u32 parsed_len = 0;
+                        u16 parsed_crc = 0;
+                        if (net_ota_ui_head_parse(s0, &parsed_crc, &parsed_len) != 0 ||
+                            parsed_len != file_len ||
+                            (o->ui_crc_set && parsed_crc != expect_crc)) {
+                            printf("[NET_OTA] ui header mismatch len=%u crc=0x%x\n",
+                                   parsed_len, parsed_crc);
+                            stream_ok = 0;
+                            break;
+                        }
+                        hdr_crc = parsed_crc;
+                        hdr_ok = 1;
+                        crc_calc = CRC16(s0 + UI_RES_DATA_OFF,
+                                         UI_RES_SECTOR - UI_RES_DATA_OFF);
+                        crc_started = 1;
+                    } else {
+                        if (!hdr_ok) {
+                            stream_ok = 0;
+                            break;
+                        }
+                        crc_calc = CRC16_with_initval(sec, UI_RES_SECTOR, crc_calc);
+                        net_ota_ui_sector_write(base_addr + sec_idx * UI_RES_SECTOR, sec);
+                    }
+                    sec_idx++;
+                    sec_fill = 0;
+                    net_ota_ui_progress(o, got, file_len);
+                }
+            }
+        }
+        o->ops->close(&ctx);
+
+        if (!stream_ok || got != file_len) {
+            printf("[NET_OTA] ui download interrupted %u/%u (try %d)\n",
+                   got, file_len, attempt + 1);
+            msleep(300);
+            continue;
+        }
+        if (!hdr_ok) {
+            /* file_len < 4K 的异常情况，不常见 */
+            printf("[NET_OTA] ui file too small\n");
+            continue;
+        }
+        if (sec_fill > 0) {
+            memset(sec + sec_fill, 0xFF, UI_RES_SECTOR - sec_fill);
+            crc_calc = CRC16_with_initval(sec, sec_fill, crc_calc);
+            net_ota_ui_sector_write(base_addr + sec_idx * UI_RES_SECTOR, sec);
+        }
+        if (crc_calc != hdr_crc) {
+            printf("[NET_OTA] ui data crc mismatch 0x%x != 0x%x\n", crc_calc, hdr_crc);
+            continue;
+        }
+        /* 数据全部写完且校验通过，最后写第 0 扇区（文件头） */
+        net_ota_ui_sector_write(base_addr, s0);
+        if (net_ota_ui_verify_flash(base_addr, io, UI_RES_SECTOR) != 0) {
+            printf("[NET_OTA] ui flash verify failed\n");
+            msleep(200);
+            continue;
+        }
+        o->percent = o->pct_base + o->pct_span;
+        if (o->percent > 100) o->percent = 100;
+        printf("[NET_OTA] ui resource written at 0x%x, %u bytes, crc=0x%x\n",
+               base_addr, file_len, hdr_crc);
+        ret = 0;
+        break;
+    }
+
+out:
+    if (s0) free(s0);
+    if (sec) free(sec);
+    if (io) free(io);
+    return ret;
 }
 
 static int net_ota_http_open_at(struct net_ota_ctx *o, u32 offset)
@@ -290,11 +638,12 @@ static u16 net_ota_fs_read(void *fp, u8 *buff, u16 len)
 
         o->payload_done = done;
         p = (u32)((unsigned long long)done * 100 / o->payload_total);
-        if (p > 100) {
-            p = 100;
+        if (p > 99) {
+            p = 99;
         }
+        p = o->pct_base + (p * o->pct_span) / 100;
         if (p > o->percent) {
-            o->percent = p;
+            o->percent = (u8)p;
         }
     }
     return (u16)total;
@@ -377,6 +726,7 @@ static void net_ota_state_cbk(int type, u32 state, void *priv)
     net_ota_http_close(o);
 
     if (0 == ret_code->stu && 0 == ret_code->err_code) {
+        net_ota_version_set(o->server_ver);
         o->percent = 100;
         o->state = NET_OTA_STATE_DONE;
         printf("[NET_OTA] payload ok, reboot to uboot\n");
@@ -425,27 +775,75 @@ static void net_ota_dual_progress(unsigned int done, unsigned int total)
     o->downloaded = done;
     p = (unsigned long long)done * 100ULL / total;
     if (p > 99) p = 99;     /* 100% 留给写启动信息/校验完成 */
+    p = o->pct_base + (p * o->pct_span) / 100;
     if ((u32)p > o->percent) o->percent = (u8)p;
+}
+
+static void net_ota_ui_reboot_cb(void *priv)
+{
+    u32 boot_flag = VM_STORY_OTA_REBOOT_MAGIC;
+    (void)priv;
+    /* 资源已写入：记下当前固件版本，下次开机不再重复自动检查 */
+    net_ota_version_set(CONFIG_OTA_FW_VERSION);
+    syscfg_write(VM_STORY_OTA_REBOOT_INDEX, &boot_flag, sizeof(boot_flag));
+    printf("[NET_OTA] ui resource done, soft reset\n");
+    system_reset();
 }
 
 static void net_ota_task(void *priv)
 {
     struct net_ota_ctx *o = &net_ota;
+    int ret;
+
+    o->state = NET_OTA_STATE_DOWNLOADING;
+    o->percent = 0;
+    o->ui_done = 0;
+
+    /* 1) 先更新界面资源（UIPACKRES 独立预留区）：写完继续 app 升级或单独重启 */
+    if (o->ui_need_update) {
+        o->pct_base = 0;
+        o->pct_span = o->app_need_update ? 25 : 100;
+        printf("[NET_OTA] ui resource update: %s\n", o->ui_url);
+        ret = net_ota_ui_download(o);
+        if (ret != 0) {
+            o->state = NET_OTA_STATE_FAIL;
+            o->err = ret;
+            o->busy = 0;
+            printf("[NET_OTA] ui resource update fail: %d\n", ret);
+            return;
+        }
+        o->ui_need_update = 0;
+        o->ui_done = 1;
+        if (!o->app_need_update) {
+            o->state = NET_OTA_STATE_DONE;
+            o->percent = 100;
+            printf("[NET_OTA] ui resource written, reset pending\n");
+            sys_timeout_add_to_task("sys_timer", NULL, net_ota_ui_reboot_cb, 1500);
+            return;
+        }
+    }
+
+    if (!o->app_need_update) {
+        o->state = NET_OTA_STATE_DONE;
+        o->percent = 100;
+        o->busy = 0;
+        return;
+    }
+
+    o->pct_base = o->ui_done ? 25 : 0;
+    o->pct_span = o->ui_done ? 75 : 100;
 
     /* 双备份：官方 OTA 路径。应用下载 update-ota.ufw,net_update 写入
        另一份 bank 并设置启动信息,2 秒后自动复位,uboot 直接启动新 bank。
        不能用单备份的 NET_UFW_UPDATA。 */
     if (support_dual_bank_update_en) {
-        int ret;
-
         printf("[NET_OTA] dual-bank download: %s\n", o->url);
-        o->state = NET_OTA_STATE_DOWNLOADING;
-        o->percent = 0;     /* 0 表示仍在连接/准备，收到首块数据后再更新进度 */
-
         http_update_set_progress_cb(net_ota_dual_progress);
         ret = get_update_data(o->url);
         http_update_set_progress_cb(NULL);
         if (ret == 0) {
+            /* 新固件版本记入 VM：若本次同时更新了 UI 资源，重启后无需再补下 */
+            net_ota_version_set(o->server_ver);
             o->state = NET_OTA_STATE_DONE;
             o->percent = 100;
             printf("[NET_OTA] dual-bank image written, reset pending\n");
@@ -466,7 +864,7 @@ static void net_ota_task(void *priv)
     };
 
     /* 本线程栈要放得下 TLS 握手，12K 见 net_ota_update_start() */
-    int ret = app_active_update_task_init(&info);
+    ret = app_active_update_task_init(&info);
     if (ret) {
         printf("[NET_OTA] update init fail: %d\n", ret);
         net_ota_http_close(o);
@@ -536,6 +934,16 @@ static void net_ota_version_sync(void)
     }
 }
 
+static void net_ota_version_set(const char *ver)
+{
+    if (!ver || !ver[0]) return;
+    if (syscfg_write(VM_STORY_OTA_VERSION_INDEX, (void *)ver, strlen(ver) + 1) < 0) {
+        printf("[NET_OTA] warn: save version %s fail\n", ver);
+    } else {
+        printf("[NET_OTA] saved version %s\n", ver);
+    }
+}
+
 /* URL 以 .txt/.json 结尾时按稳定清单处理：
  *   version=YYMMDDHHMM
  *   url=https://.../WB-AC79-01_R01_YYMMDDHHMM.ufw
@@ -553,18 +961,119 @@ static int net_ota_is_manifest(const char *url)
     return 0;
 }
 
+/* 按行找 key（避免 "url=" 误命中 "ui_url="）；兼容 CRLF 与行首空格 */
+static const char *net_ota_manifest_field(const char *buf, const char *key)
+{
+    const char *p = buf;
+    size_t klen = strlen(key);
+
+    while (p && *p) {
+        const char *q = p;
+        while (*q == ' ' || *q == '\t') q++;
+        if (!strncmp(q, key, klen)) {
+            return q + klen;
+        }
+        p = strchr(p, '\n');
+        if (!p) break;
+        p++;
+    }
+    return NULL;
+}
+
+static int net_ota_manifest_copy(const char *buf, const char *key,
+                                 char *out, int out_size)
+{
+    const char *p = net_ota_manifest_field(buf, key);
+    const char *e;
+    int n;
+
+    if (!p || out_size <= 0) return -1;
+    while (*p == ' ' || *p == '\t') p++;
+    e = p;
+    while (*e && *e != '\r' && *e != '\n' && *e != ' ' && *e != '\t' &&
+           (e - p) < out_size - 1) {
+        e++;
+    }
+    if (*e && *e != '\r' && *e != '\n' && *e != ' ' && *e != '\t') {
+        return -1;      /* 过长 */
+    }
+    n = (int)(e - p);
+    if (n <= 0) return -1;
+    memcpy(out, p, n);
+    out[n] = 0;
+    return 0;
+}
+
+static int net_ota_parse_dec_u32(const char *buf, const char *key, u32 *out)
+{
+    const char *p = net_ota_manifest_field(buf, key);
+    u32 v = 0;
+    int digits = 0;
+
+    if (!p) return -1;
+    while (*p == ' ' || *p == '\t') p++;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10u + (u32)(*p - '0');
+        p++;
+        digits++;
+        if (digits > 9) return -1;
+    }
+    if (!digits) return -1;
+    *out = v;
+    return 0;
+}
+
+static int net_ota_parse_hex_u16(const char *buf, const char *key, u16 *out)
+{
+    const char *p = net_ota_manifest_field(buf, key);
+    u32 v = 0;
+    int digits = 0;
+
+    if (!p) return -1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+    for (;; p++) {
+        char c = *p;
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else break;
+        v = (v << 4) | (u32)d;
+        digits++;
+        if (digits > 4) return -1;
+    }
+    if (!digits) return -1;
+    *out = (u16)v;
+    return 0;
+}
+
+/* 稳定清单：
+ *   version=YYMMDDHHMM
+ *   url=https://.../WB-AC79-01_R01_YYMMDDHHMM.ufw
+ * 可选界面资源（UIPACKRES）更新字段：
+ *   ui_url=https://.../WB-AC79-01_R01_YYMMDDHHMM_ui.bin
+ *   ui_len=<字节数>
+ *   ui_crc=<UIPACKRES 头 data_crc，十六进制>
+ */
 static int net_ota_manifest_get(const char *url, char *ver, int ver_size,
-                                char *fw_url, int fw_size)
+                                char *fw_url, int fw_size,
+                                char *ui_url, int ui_url_size,
+                                u32 *ui_len, u16 *ui_crc, u8 *ui_crc_set)
 {
     httpcli_ctx ctx = {0};
     http_body_obj body = {0};
-    char buf[1024];
+    char buf[1536];
     char http_header[768];
     const char *p;
-    const char *e;
     int ret;
     int i;
     int n;
+
+    if (ui_url && ui_url_size > 0) ui_url[0] = 0;
+    if (ui_len) *ui_len = 0;
+    if (ui_crc) *ui_crc = 0;
+    if (ui_crc_set) *ui_crc_set = 0;
 
     memset(buf, 0, sizeof(buf));
     body.buf_len = sizeof(buf);
@@ -600,12 +1109,12 @@ static int net_ota_manifest_get(const char *url, char *ver, int ver_size,
         buf[n] = 0;
     }
 
-    p = strstr(buf, "version=");
+    p = net_ota_manifest_field(buf, "version=");
     if (!p) {
         printf("[NET_OTA] manifest no version\n");
         return -1;
     }
-    p += 8;
+    while (*p == ' ' || *p == '\t') p++;
     for (i = 0; i < 10; i++) {
         if (p[i] < '0' || p[i] > '9') {
             printf("[NET_OTA] manifest bad version\n");
@@ -614,34 +1123,32 @@ static int net_ota_manifest_get(const char *url, char *ver, int ver_size,
     }
     net_ota_copy_ver(ver, ver_size, p);
 
-    p = strstr(buf, "url=");
-    if (!p) {
-        printf("[NET_OTA] manifest no url\n");
+    if (net_ota_manifest_copy(buf, "url=", fw_url, fw_size) != 0) {
+        printf("[NET_OTA] manifest no/invalid url\n");
         return -1;
     }
-    p += 4;
-    while (*p == ' ' || *p == '\t') {
-        p++;
-    }
-    e = p;
-    while (*e && *e != '\r' && *e != '\n' && *e != ' ' && *e != '\t' &&
-           (e - p) < fw_size - 1) {
-        e++;
-    }
-    if (*e && *e != '\r' && *e != '\n' && *e != ' ' && *e != '\t') {
-        printf("[NET_OTA] manifest url too long\n");
-        return -1;
-    }
-    n = e - p;
-    if (n <= 0) {
-        return -1;
-    }
-    memcpy(fw_url, p, n);
-    fw_url[n] = 0;
     if (strncmp(fw_url, "http://", 7) != 0 &&
         strncmp(fw_url, "https://", 8) != 0) {
         printf("[NET_OTA] manifest bad url\n");
         return -1;
+    }
+
+    /* 可选 UI 资源字段；缺失时不更新资源（兼容旧清单） */
+    if (ui_url && ui_url_size > 0 &&
+        net_ota_manifest_copy(buf, "ui_url=", ui_url, ui_url_size) == 0) {
+        if (strncmp(ui_url, "http://", 7) != 0 &&
+            strncmp(ui_url, "https://", 8) != 0) {
+            printf("[NET_OTA] manifest bad ui_url\n");
+            ui_url[0] = 0;
+        } else if (net_ota_parse_dec_u32(buf, "ui_len=", ui_len) == 0 &&
+                   net_ota_parse_hex_u16(buf, "ui_crc=", ui_crc) == 0) {
+            *ui_crc_set = 1;
+            printf("[NET_OTA] manifest ui_len=%u ui_crc=0x%x ui_url=%s\n",
+                   (unsigned)*ui_len, (unsigned)*ui_crc, ui_url);
+        } else {
+            printf("[NET_OTA] manifest ui fields incomplete, ignore ui update\n");
+            ui_url[0] = 0;
+        }
     }
     printf("[NET_OTA] manifest version=%s url=%s\n", ver, fw_url);
     return 0;
@@ -672,13 +1179,21 @@ static void net_ota_check_task(void *priv)
     struct net_ota_ctx *o = &net_ota;
     char server_ver[16] = {0};
     char fw_url[512] = {0};
+    char ui_url[512] = {0};
+    u32 ui_len = 0;
+    u16 ui_crc = 0;
+    u8 ui_crc_set = 0;
+    u8 app_need = 0;
+    u8 ui_need = 0;
     const char *cur;
     int ret;
 
     (void)priv;
     if (net_ota_is_manifest(o->check_url)) {
         ret = net_ota_manifest_get(o->check_url, server_ver,
-                                   sizeof(server_ver), fw_url, sizeof(fw_url));
+                                   sizeof(server_ver), fw_url, sizeof(fw_url),
+                                   ui_url, sizeof(ui_url), &ui_len, &ui_crc,
+                                   &ui_crc_set);
         if (ret != 0) {
             printf("[NET_OTA] check manifest fail\n");
             o->check_err = -8;
@@ -705,21 +1220,50 @@ static void net_ota_check_task(void *priv)
         o->check_busy = 0;
         return;
     }
-    net_ota_version_sync();
 
     snprintf(o->server_ver, sizeof(o->server_ver), "%s", server_ver);
     snprintf(o->fw_url, sizeof(o->fw_url), "%s", fw_url);
+    snprintf(o->ui_url, sizeof(o->ui_url), "%s", ui_url);
+    o->ui_len = ui_len;
+    o->ui_crc = ui_crc;
+    o->ui_crc_set = ui_crc_set;
+
+    app_need = (strcmp(server_ver, cur) > 0) ? 1 : 0;
+    if (ui_url[0] && ui_crc_set && ui_len > 0 &&
+        strcmp(server_ver, cur) >= 0) {
+        u32 cur_len = 0;
+        u16 cur_crc = 0;
+        if (net_ota_ui_get_current(&cur_len, &cur_crc) != 0 ||
+            cur_len != ui_len || cur_crc != ui_crc) {
+            ui_need = 1;
+            printf("[NET_OTA] ui res differ: cur len=%u crc=0x%x -> new len=%u crc=0x%x\n",
+                   (unsigned)cur_len, (unsigned)cur_crc,
+                   (unsigned)ui_len, (unsigned)ui_crc);
+        }
+    }
+    o->app_need_update = app_need;
+    o->ui_need_update = ui_need;
+    o->ui_done = 0;
     o->check_err = 0;
-    if (strcmp(server_ver, cur) > 0) {
+    /* 有 app 升级时记下当前（旧）版本，升级重启后新固件据此识别“刚升级”，
+       自动补下不在网络 OTA 包里的界面资源；纯 UI 待更新时先不覆盖旧版本，
+       失败重启后还能再触发一次。 */
+    if (app_need || !ui_need) {
+        net_ota_version_sync();
+    }
+    if (app_need) {
         o->check_state = NET_OTA_CHECK_AVAILABLE;
+    } else if (ui_need) {
+        o->check_state = NET_OTA_CHECK_AVAILABLE_UI;
     } else if (strcmp(server_ver, cur) == 0) {
         o->check_state = NET_OTA_CHECK_SAME;
     } else {
         o->check_state = NET_OTA_CHECK_OLDER;
     }
     o->check_busy = 0;
-    printf("[NET_OTA] check done: server=%s current=%s state=%u\n",
-           server_ver, cur, (unsigned)o->check_state);
+    printf("[NET_OTA] check done: server=%s current=%s app=%u ui=%u state=%u\n",
+           server_ver, cur, (unsigned)app_need, (unsigned)ui_need,
+           (unsigned)o->check_state);
 }
 
 int net_ota_check_latest(void)
@@ -739,11 +1283,17 @@ int net_ota_check_latest(void)
         printf("[NET_OTA] current version not configured\n");
         return -7;
     }
-    net_ota_version_sync();
 
     snprintf(o->check_url, sizeof(o->check_url), "%s", CONFIG_OTA_FW_URL);
     o->server_ver[0] = 0;
     o->fw_url[0] = 0;
+    o->ui_url[0] = 0;
+    o->ui_len = 0;
+    o->ui_crc = 0;
+    o->ui_crc_set = 0;
+    o->app_need_update = 0;
+    o->ui_need_update = 0;
+    o->ui_done = 0;
     o->check_err = 0;
     o->check_state = NET_OTA_CHECK_BUSY;
     o->check_busy = 1;
@@ -777,6 +1327,13 @@ void net_ota_check_reset(void)
     o->check_err = 0;
     o->server_ver[0] = 0;
     o->fw_url[0] = 0;
+    o->ui_url[0] = 0;
+    o->ui_len = 0;
+    o->ui_crc = 0;
+    o->ui_crc_set = 0;
+    o->app_need_update = 0;
+    o->ui_need_update = 0;
+    o->ui_done = 0;
 }
 
 static int net_ota_launch_download(const char *dl_url)
@@ -786,7 +1343,7 @@ static int net_ota_launch_download(const char *dl_url)
     if (o->busy) {
         return -1;
     }
-    if (!dl_url || !dl_url[0]) {
+    if ((!dl_url || !dl_url[0]) && !o->ui_need_update) {
         return -3;
     }
 
@@ -803,14 +1360,15 @@ static int net_ota_launch_download(const char *dl_url)
     o->net_len = 0;
     o->net_pos = 0;
     o->ops = &http_ops;
-    snprintf(o->url, sizeof(o->url), "%s", dl_url);
+    snprintf(o->url, sizeof(o->url), "%s", dl_url ? dl_url : "");
     o->busy = 1;
 
-    /* 先落 VM：单备份兜底的 uboot net_ota 也能拿到 URL */
-    if (syscfg_write(VM_HTTP_SINGLE_UPDATE_URL, o->url, strlen(o->url) + 1) < 0) {
+    /* 先落 VM：单备份兜底的 uboot net_ota 也能拿到 URL（仅 app 升级需要） */
+    if (o->app_need_update && o->url[0] &&
+        syscfg_write(VM_HTTP_SINGLE_UPDATE_URL, o->url, strlen(o->url) + 1) < 0) {
         printf("[NET_OTA] warn: save url to vm fail\n");
     }
-    if (thread_fork("net_ota", 10, 12 * 1024, 0, NULL, net_ota_task, NULL) != OS_NO_ERR) {
+    if (thread_fork("net_ota", 10, 16 * 1024, 0, NULL, net_ota_task, NULL) != OS_NO_ERR) {
         printf("[NET_OTA] thread create fail\n");
         o->busy = 0;
         o->state = NET_OTA_STATE_FAIL;
@@ -827,13 +1385,16 @@ int net_ota_update_download(void)
     if (o->busy || o->check_busy) {
         return -1;
     }
-    if (!o->fw_url[0] || o->check_state != NET_OTA_CHECK_AVAILABLE) {
+    if ((o->check_state != NET_OTA_CHECK_AVAILABLE &&
+         o->check_state != NET_OTA_CHECK_AVAILABLE_UI) ||
+        (!o->app_need_update && !o->ui_need_update) ||
+        (o->app_need_update && !o->fw_url[0])) {
         return -9;
     }
     if (wifi_get_sta_connect_state() != WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
         return -2;
     }
-    return net_ota_launch_download(o->fw_url);
+    return net_ota_launch_download(o->app_need_update ? o->fw_url : NULL);
 }
 
 int net_ota_update_start(const char *url)
@@ -841,6 +1402,12 @@ int net_ota_update_start(const char *url)
     struct net_ota_ctx *o = &net_ota;
     char server_ver[16] = {0};
     char fw_url[512] = {0};
+    char ui_url[512] = {0};
+    u32 ui_len = 0;
+    u16 ui_crc = 0;
+    u8 ui_crc_set = 0;
+    u8 ui_need = 0;
+    u8 app_need = 0;
     const char *dl_url = url;
 
     if (o->busy) {
@@ -860,7 +1427,9 @@ int net_ota_update_start(const char *url)
     }
     if (net_ota_is_manifest(url)) {
         if (net_ota_manifest_get(url, server_ver, sizeof(server_ver),
-                                 fw_url, sizeof(fw_url)) != 0) {
+                                 fw_url, sizeof(fw_url),
+                                 ui_url, sizeof(ui_url), &ui_len, &ui_crc,
+                                 &ui_crc_set) != 0) {
             return -8;
         }
         dl_url = fw_url;
@@ -875,12 +1444,28 @@ int net_ota_update_start(const char *url)
                server_ver, CONFIG_OTA_FW_VERSION);
         return -5;
     }
-    printf("[NET_OTA] version check ok: server %s, current %s\n",
-           server_ver, CONFIG_OTA_FW_VERSION);
+    app_need = (strcmp(server_ver, CONFIG_OTA_FW_VERSION) >= 0) ? 1 : 0;
+    if (ui_url[0] && ui_crc_set && ui_len > 0) {
+        u32 cur_len = 0;
+        u16 cur_crc = 0;
+        if (net_ota_ui_get_current(&cur_len, &cur_crc) != 0 ||
+            cur_len != ui_len || cur_crc != ui_crc) {
+            ui_need = 1;
+        }
+    }
+    printf("[NET_OTA] version check ok: server %s, current %s app=%u ui=%u\n",
+           server_ver, CONFIG_OTA_FW_VERSION, (unsigned)app_need, (unsigned)ui_need);
 
     snprintf(o->server_ver, sizeof(o->server_ver), "%s", server_ver);
     snprintf(o->fw_url, sizeof(o->fw_url), "%s", dl_url);
-    return net_ota_launch_download(dl_url);
+    snprintf(o->ui_url, sizeof(o->ui_url), "%s", ui_url);
+    o->ui_len = ui_len;
+    o->ui_crc = ui_crc;
+    o->ui_crc_set = ui_crc_set;
+    o->app_need_update = app_need;
+    o->ui_need_update = ui_need;
+    o->ui_done = 0;
+    return net_ota_launch_download(app_need ? dl_url : NULL);
 }
 
 void net_ota_update_get_status(u8 *state, u8 *percent, int *err)
@@ -908,6 +1493,26 @@ void net_ota_update_reset(void)
         net_ota.err = 0;
         net_ota.percent = 0;
     }
+}
+
+int net_ota_was_just_upgraded(void)
+{
+    char saved[16] = {0};
+    const char *cur = CONFIG_OTA_FW_VERSION;
+    int n;
+
+    if (!cur[0]) {
+        return 0;
+    }
+    n = syscfg_read(VM_STORY_OTA_VERSION_INDEX, saved, sizeof(saved) - 1);
+    if (n <= 0) {
+        return 0;
+    }
+    saved[n < (int)sizeof(saved) ? n : (int)sizeof(saved) - 1] = 0;
+    if (!saved[0]) {
+        return 0;
+    }
+    return strcmp(saved, cur) != 0;
 }
 
 #endif /* CONFIG_OTA_NET_UPDATE */

@@ -304,13 +304,23 @@ static u8 music_info_poll_cnt;
 
 static void music_player_time_deal(void *priv)
 {
+    u16 ch = get_curr_channel_state();
+
+    if (get_total_connect_dev() == 0) {
+        return;
+    }
+    /* 不再只认 BT_STATUS_PLAYING_MUSIC：有些手机/场景状态位停在 CONNECTING，
+       但 A2DP/AVCTP 通道已建立，元数据仍应同步。 */
+    if (!(ch & (A2DP_CH | AVCTP_CH))) {
+        return;
+    }
     if (BT_STATUS_PLAYING_MUSIC == get_bt_connect_status()) {
         user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_PLAY_TIME, 0, NULL);
-        /* 有些手机切歌后不发 TRACK_CHANGED 通知，或第一次通知丢失：
-           每隔一次进度轮询（1.6s）主动拉一遍歌名/歌手/总时长，保证 UI 及时跟上。 */
-        if ((++music_info_poll_cnt & 1) == 0) {
-            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_MUSIC_INFO, 0, NULL);
-        }
+    }
+    /* 有些手机切歌后不发 TRACK_CHANGED 通知，或第一次通知丢失：
+       每隔一次轮询（1.6s）主动拉一遍歌名/歌手/总时长，保证 UI 及时跟上。 */
+    if ((++music_info_poll_cnt & 1) == 0) {
+        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_MUSIC_INFO, 0, NULL);
     }
 }
 
@@ -400,6 +410,8 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
             log_debug("bt music title : %s", buf);
             bt_text_to_utf8(bt_music_title, sizeof(bt_music_title), info,
                             (len > 256) ? 256 : len);
+        } else {
+            bt_music_title[0] = 0;
         }
         deal_type |= BIT(type);
         break;
@@ -409,6 +421,8 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
             log_debug("bt music artist : %s", buf);
             bt_text_to_utf8(bt_music_artist, sizeof(bt_music_artist), info,
                             (len > 256) ? 256 : len);
+        } else {
+            bt_music_artist[0] = 0;
         }
         deal_type |= BIT(type);
         break;
@@ -418,17 +432,23 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
             log_debug("bt music album : %s", buf);
             bt_text_to_utf8(bt_music_album, sizeof(bt_music_album), info,
                             (len > 256) ? 256 : len);
+        } else {
+            bt_music_album[0] = 0;
         }
         deal_type |= BIT(type);
         break;
     case 4:
-        memcpy(buf, info, 1);
-        log_debug("bt music num : %d", atoi(buf));
+        if (len > 0) {
+            memcpy(buf, info, 1);
+            log_debug("bt music num : %d", atoi(buf));
+        }
         deal_type |= BIT(type);
         break;
     case 5:
-        memcpy(buf, info, 1);
-        log_debug("bt music total num : %d", atoi(buf));
+        if (len > 0) {
+            memcpy(buf, info, 1);
+            log_debug("bt music total num : %d", atoi(buf));
+        }
         deal_type |= BIT(type);
         break;
     case 6:
@@ -1055,6 +1075,8 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         __this->emitter_reconnect_flag = 0;
         sys_auto_sniff_controle(1, NULL);
         sys_power_auto_shutdown_pause();
+        /* 连接一建立就开 AVRCP 元数据轮询，不依赖后续 A2DP_MEDIA_START 事件 */
+        bt_music_player_time_timer_deal(1);
 #if (TCFG_BD_NUM == 2)
         if (get_current_poweron_memory_search_index(NULL) == 0) {
 #if USER_SUPPORT_DUAL_A2DP_SOURCE
@@ -1093,6 +1115,7 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
             bt_remote_name[0] = 0;
             bt_music_total_ms = 0;
             bt_music_pos_ms = 0;
+            bt_music_player_time_timer_deal(0);
         }
         /* __this->call_flag = 0; */
         /* __this->media_play_flag = 0; */
@@ -1253,7 +1276,7 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
             sys_timeout_del(__this->a2dp_drop_frame_timer);
             __this->a2dp_drop_frame_timer = 0;
         }
-        bt_music_player_time_timer_deal(0);
+        /* 保持连接期间轮询不断：暂停后手机可能换歌/通知丢失，恢复播放前也能同步 */
         if (get_bt_connecting_flag()) {
             set_bt_dec_end_handler(NULL);
         }
@@ -1330,6 +1353,8 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         emitter_media_init();
         bt_emitter_stu_sw();
 #endif
+        bt_music_player_time_timer_deal(1);
+        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_MUSIC_INFO, 0, NULL);
         break;
     case BT_STATUS_CONN_HFP_CH:
         if ((!is_1t2_connection()) && (get_current_poweron_memory_search_index(NULL))) { //回连下一个device

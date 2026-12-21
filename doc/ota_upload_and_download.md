@@ -217,3 +217,40 @@ net_update successfuly, system will reset after 2s
 
 跳板固件(指向该服务器、带认证):
 `jl_isd.fw`,版本 `2612101126`;烧录后点升级即可 OTA 到 `2612101130`。
+
+---
+
+## 11. 界面资源（GIF / UIPACKRES）在线更新
+
+网络 OTA 包 `db_update_files_data.bin` 只包含 `app_core`，**不包含 UIPACKRES**：
+以前换 `ui_res/bg_*.bg` 后只走 OTA，设备上的旧资源不会变，表现为相册 GIF 全部“加载失败”。
+现在固件增加了一路独立的界面资源更新：
+
+1. **构建产物**：`make ac791n_wifi_story_machine` 除了 `WB-AC79-01_R01_<版本>.ufw`，
+   还会把 `packres/UIPACKRES` 复制为 `WB-AC79-01_R01_<版本>_ui.bin`（约 739KB）。
+2. **server 发布**：把 `.ufw`、`_ui.bin` 和 `latest.txt` 一起上传；`latest.txt` 在原有
+   `version=` / `url=` 后追加 3 行（`ui_crc` 取自 `_ui.bin` 头部 offset 2 的 `data_crc`，
+   小端 u16；`ui_len` 为文件总字节数）：
+   ```
+   version=2612212358
+   url=https://ota.smoothvaa.com:8080/vendor/AC7912/WB-AC79-01_R01/v1.0.0/WB-AC79-01_R01_2612212358.ufw
+   ui_len=738592
+   ui_crc=8efd
+   ui_url=https://ota.smoothvaa.com:8080/vendor/AC7912/WB-AC79-01_R01/v1.0.0/WB-AC79-01_R01_2612212358_ui.bin
+   ```
+   `tools/ota_publish.py` 已支持自动上传 `<版本>_ui.bin` 并写入这 3 行；走
+   `vendor_ota_upload.sh` 时把 3 个文件作为参数一起传即可。
+3. **设备端逻辑**：
+   - `net_ota_manifest_get()` 解析可选 `ui_url/ui_len/ui_crc`；检查更新时读取本机
+     `mnt/sdfile/EXT_RESERVED/uipackres` 的 SDFILE 文件头（`len` + `data_crc`）对比，
+     不一致则 `NET_OTA_CHECK_AVAILABLE_UI`。
+   - 下载 `_ui.bin` 时边收边按 4KB 扇区写 `UIPACKRES` 预留区，校验文件头 CRC 和
+     内容 CRC16 后最后写第 0 扇区，写完全部回读 CRC 校验，然后软复位让 sdfile 重挂载。
+   - **老固件先升到带本功能的新固件**：旧固件不认 `ui_*` 字段，只升 app；新固件首次
+     开机联网后检测到 VM 记录的旧版本 ≠ 当前版本，自动进升级页检查并补下 UI 资源
+     （进度条显示“正在更新内容 xx%”），完成后自动重启。客户只需点一次升级。
+   - 之后**只换 GIF/UI 资源**时，可保持 app 版本不变，只更新清单里的 `ui_*` 三行并上传
+     新的 `_ui.bin`；设备进「设置 → 系统更新 → 检查更新」会显示“发现新内容”，
+     点下载即可（app 不下载，只写资源）。
+   - `tools/ota_publish.py` 的 `ui_res_info()` 可校验 `_ui.bin` 文件头/CRC，防止传错包。
+
