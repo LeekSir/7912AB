@@ -148,12 +148,27 @@ static int net_ota_ui_head_parse(const u8 *h, u16 *data_crc, u32 *len)
 /* 找 UIPACKRES 在 flash 的基址（兼容 sclust 是 CPU 地址或已是 flash 地址两种情况） */
 static int net_ota_ui_find_addr(u32 *out_addr)
 {
-    FILE *fp = fopen(UI_RES_PATH, "r");
+    FILE *fp;
     struct vfs_attr attr;
     u32 cand[2];
     u8 hdr[UI_RES_HEAD_LEN];
     int cnt;
 
+#ifdef CONFIG_UI_PACKRES_ADR
+    /* 固件布局已固定 UIPACKRES_ADR（7912AB=0x73f000）：优先用编译期地址，
+       不依赖 VFS 文件打开/属性换算，校验头通过即可直接用。 */
+    if (CONFIG_UI_PACKRES_ADR != 0) {
+        memset(hdr, 0, sizeof(hdr));
+        sdfile_reserve_zone_read(hdr, (u32)CONFIG_UI_PACKRES_ADR, sizeof(hdr), 0);
+        if (net_ota_ui_head_parse(hdr, NULL, NULL) == 0) {
+            *out_addr = (u32)CONFIG_UI_PACKRES_ADR;
+            printf("[NET_OTA] ui res addr=0x%x (fixed)\n", *out_addr);
+            return 0;
+        }
+    }
+#endif
+
+    fp = fopen(UI_RES_PATH, "r");
     if (!fp) {
         printf("[NET_OTA] ui res file not found\n");
         return -1;
