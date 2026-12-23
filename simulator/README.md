@@ -75,7 +75,8 @@ SDL_VIDEODRIVER=dummy ./simulator/build/ai_speaker_sim --shot clock.bmp --delay 
 - 电量固定 86% 未充电；闹钟、日历、亮度等页面逻辑是真实 UI 代码。
 - OTA：模拟当前版本 `2612151203`，点检查更新约 0.9s 后显示新版本 `2612151300`，
   点下载约 3.5s 进度到 100% 并进入“正在重启”（对应双备份写入完成）。
-- 自动回表盘（20s 空闲息屏）在演示阶段已通过 `WATCH_IDLE_SLEEP_ENABLE 0` 关闭。
+- 空闲息屏：3 分钟无操作自动关背光并停止画面刷新；点击屏幕或按 `Space`（唤醒词）点亮。
+  调试时可在编译参数加 `-DWATCH_IDLE_SCREEN_OFF_MS=2000` 缩短超时。
 
 ## 目录说明
 

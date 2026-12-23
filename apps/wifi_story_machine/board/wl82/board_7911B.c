@@ -1236,9 +1236,12 @@ static void power_key_scan(void *priv)
         if (held_ms >= PWR_KEY_LONG_MS) {
             PWR_CTL(1);
             if (power_key_user_off) {
-                /* USB 供电关机后再次长按开机：恢复背光（电池供电此时是新一次冷启动） */
+                /* USB 供电关机后再次长按开机：LVGL UI 由唤醒流程在整屏重绘完成后再开
+                   背光，避免亮出关机前的旧画面；其它 UI 保持原来的立即亮背光 */
                 power_key_user_off = 0;
+#if !CONFIG_STORY_UI_LVGL_DEMO
                 power_key_display(1);
+#endif
             }
             printf("STORY_BRINGUP: 3s OK\r\n");
             power_key_state = PWR_KEY_ST_RUNNING;

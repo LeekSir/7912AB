@@ -20,6 +20,8 @@ lv_ui guider_ui;
 
 extern int spt5113c_get_touch(int *x, int *y, int *down);
 
+static uint8_t touch_wake_swallow;      /* 息屏点亮的这一下触摸在抬手前不传给 LVGL */
+
 static void lvgl_touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
     int rx = 0, ry = 0, down = 0;
@@ -29,6 +31,21 @@ static void lvgl_touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
        整机装配方向相对 MADCTL 0x60 旋转了 180°，两轴都取反：
        logical x = 295 - ry, logical y = rx */
     spt5113c_get_touch(&rx, &ry, &down);
+
+    /* 息屏时按下只负责点亮屏幕，抬手前不把这次触摸传给 LVGL，
+       避免点亮那一下误触发页面按钮；唤醒后需要重新点才操作界面 */
+    if(touch_wake_swallow) {
+        if(!down) touch_wake_swallow = 0;
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+    if(down && (watch_ui_screen_is_off() || watch_ui_screen_wake_pending())) {
+        watch_ui_screen_wake();
+        touch_wake_swallow = 1;
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
     data->point.x = 295 - ry;
     data->point.y = rx;
     data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
@@ -89,6 +106,16 @@ static void lvgl_demo_task(void *priv)
                 }
 #endif
                 printf("LVGL: backlight on\n");
+            }
+
+            /* 息屏唤醒：等首帧整屏推完再开背光，避免亮屏瞬间看到息屏前的旧画面 */
+            if (watch_ui_screen_wake_pending()) {
+                lcd_lvgl_wait_done();
+                if (!watch_ui_screen_is_off()) {
+                    lcd_bl_pinstate(1);
+                    printf("LVGL: backlight on (wake)\n");
+                }
+                watch_ui_screen_wake_done();
             }
 
             /* LVGL 任务必须让出 CPU，否则会抢语音/网络 */

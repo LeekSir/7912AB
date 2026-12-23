@@ -18,6 +18,8 @@ static lv_ui sim_ui;
 static int  sim_ptr_x;
 static int  sim_ptr_y;
 static bool sim_ptr_down;
+static int  sim_touch_wake_swallow;
+static int  sim_fb_blanked;
 
 static void sim_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_p)
 {
@@ -38,6 +40,19 @@ static void sim_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *
 static void sim_indev_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
     (void)drv;
+
+    if(sim_touch_wake_swallow) {
+        if(!sim_ptr_down) sim_touch_wake_swallow = 0;
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+    if(sim_ptr_down && (watch_ui_screen_is_off() || watch_ui_screen_wake_pending())) {
+        watch_ui_screen_wake();
+        sim_touch_wake_swallow = 1;
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
     data->point.x = (lv_coord_t)sim_ptr_x;
     data->point.y = (lv_coord_t)sim_ptr_y;
     data->state = sim_ptr_down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
@@ -164,4 +179,23 @@ void sim_runtime_loop(int elapsed_ms)
     lv_tick_inc((uint32_t)elapsed_ms);
     sim_stubs_tick();
     lv_timer_handler();
+
+    if(watch_ui_screen_wake_pending()) {
+        lv_refr_now(lv_disp_get_default());
+        extern void lcd_bl_pinstate(unsigned char state);
+        lcd_bl_pinstate(1);
+        watch_ui_screen_wake_done();
+    }
+
+    /* 模拟息屏后背光关闭：把帧缓冲清黑，避免窗口继续显示息屏前最后一帧 */
+    extern int sim_backlight_on;
+    if(!sim_backlight_on) {
+        if(!sim_fb_blanked) {
+            memset(sim_fb, 0, sizeof(sim_fb));
+            sim_fb_dirty = 1;
+            sim_fb_blanked = 1;
+        }
+    } else {
+        sim_fb_blanked = 0;
+    }
 }

@@ -303,6 +303,15 @@ static int sim_batt_pct = 86;
 int sys_power_get_battery_persent(void) { return sim_batt_pct; }
 int sys_power_is_charging(void) { return 0; }
 
+/* 息屏省电用到的硬件接口桩 */
+int sim_backlight_on = 1;
+void lcd_bl_pinstate(u8 state)
+{
+    sim_backlight_on = state ? 1 : 0;
+    printf("[SIM] backlight %s\n", sim_backlight_on ? "on" : "off");
+}
+u8 power_key_is_user_off(void) { return 0; }
+
 /* ==================== 蓝牙 / 音乐 ==================== */
 static int bt_connected = 1;
 static int bt_playing = 1;
@@ -664,3 +673,5 @@ void sim_stubs_tick(void)
     }
     sv_advance();
 }
+
+int net_ota_was_just_upgraded(void) { return 0; }

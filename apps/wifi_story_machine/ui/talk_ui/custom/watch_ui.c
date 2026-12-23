@@ -78,6 +78,9 @@ extern void server_assign_macaddr_pause(int pause);
 extern bool ble_list_clear_all(void);
 /* LVGL 软件 transform 快速混合开关：环形轮盘滑动期间置 1 走最近邻 */
 extern volatile uint8_t lv_sw_transform_no_aa;
+/* 硬件背光 / 电源键状态（板级 board_7911B.c） */
+extern void lcd_bl_pinstate(u8 state);
+extern u8 power_key_is_user_off(void);
 
 /*********************
  *      字体 / 图片
@@ -139,8 +142,12 @@ extern const lv_img_dsc_t sunflower_logo_img;  /* custom/sunflower_logo.c：开�
 /* 本地校验开关：置 1 后运行会自动导出 w*.bmp 看效果，正常使用置 0 */
 #define WATCH_SHOT     0
 
-/* 空闲自动回表盘（20s 无触摸 → 息屏回表盘）：演示阶段关闭，后续需要再置 1 */
-#define WATCH_IDLE_SLEEP_ENABLE 0
+/* 空闲息屏省电：3 分钟无操作（触摸/语音交互）→ 关背光并暂停画面刷新，
+   触摸屏幕或语音“小杰”唤醒。超时时间可由编译参数覆盖（便于模拟器验证）。 */
+#define WATCH_IDLE_SCREEN_OFF_ENABLE 1
+#ifndef WATCH_IDLE_SCREEN_OFF_MS
+#define WATCH_IDLE_SCREEN_OFF_MS (3 * 60 * 1000)
+#endif
 
 /**********************
  *      数据类型
@@ -253,11 +260,6 @@ static bool      batt_boot_low_prompted;   /* 本次开机低电(<=20%)已提示
 /* ---- App 圆形放大转场 ---- */
 static lv_obj_t *zoom_ovl;
 static void (*zoom_action)(void);
-
-/* ---- 息屏遮罩 ---- */
-#if WATCH_IDLE_SLEEP_ENABLE
-static lv_obj_t *dim_ovl;
-#endif
 
 static wheel_t wheel_apps;
 static wheel_t wheel_set;
@@ -405,6 +407,11 @@ static uint8_t     ai_open_pending;                  /* 1=点对话缺网去配�
 static uint8_t     ai_wake_start;                    /* 1=本次打开由唤醒词触发，就绪后直接听 */
 static volatile uint8_t wake_word_req;               /* KWS 回调置位，LVGL 定时器消费 */
 static lv_timer_t *ai_poll_tmr;                      /* 轮询 agent 真实状态 */
+
+/* ---- 息屏省电状态 ---- */
+static uint8_t screen_off;              /* 1=已息屏：背光关、LVGL 停止标脏/刷新 */
+static uint8_t screen_wake_bl_pending;  /* 1=已唤醒，等首帧整屏推完再开背光 */
+static uint8_t screen_user_off_seen;    /* 1=检测到用户关机（USB 供电时 MCU 仍在跑） */
 
 /* ---- 设置：蓝牙子页 / WiFi 配网 / 关于本机 ---- */
 static lv_obj_t *  scr_bt;
@@ -647,6 +654,7 @@ static void grid_tick_cb(lv_timer_t * t);
 static void toast_show(const char * txt);
 static void build_ai_screen(void);
 static void ai_close(void);
+static void screen_enter_off(void);
 void watch_ui_ai_open(void);
 
 /* 亮度 / 音量联动 */
@@ -1455,7 +1463,7 @@ static u8 clock_rtc_read(struct sys_time * st)
     void *fd = dev_open("rtc", NULL);
     if(fd == NULL) return 0;
     memset(st, 0, sizeof(*st));
-    dev_ioctl(fd, IOCTL_GET_SYS_TIME, (u32)st);
+    dev_ioctl(fd, IOCTL_GET_SYS_TIME, (unsigned long)(uintptr_t)st);
     dev_close(fd);
     return 1;
 }
@@ -1464,7 +1472,7 @@ static u8 clock_rtc_write(const struct sys_time * st)
 {
     void *fd = dev_open("rtc", NULL);
     if(fd == NULL) return 0;
-    dev_ioctl(fd, IOCTL_SET_SYS_TIME, (u32)st);
+    dev_ioctl(fd, IOCTL_SET_SYS_TIME, (unsigned long)(uintptr_t)st);
     dev_close(fd);
     return 1;
 }
@@ -1897,8 +1905,8 @@ static void clock_loaded_cb(lv_event_t * e)
     clock_refresh();
     clock_seconds_refresh(clock_current_sec());
     clock_bg_visibility_refresh();
-    /* 只有主页可见时才播放背景动画，离开主页立即暂停 */
-    ai_bg_resume();
+    /* 只有主页可见且未息屏时才播放背景动画，离开主页/息屏立即暂停 */
+    if(!screen_off) ai_bg_resume();
 }
 
 static void clock_unloaded_cb(lv_event_t * e)
@@ -2137,17 +2145,6 @@ static void zoom_ovl_del_ready(lv_anim_t * a)
     zoom_ovl_del();
 }
 
-#if WATCH_IDLE_SLEEP_ENABLE
-static void dim_ovl_del_ready(lv_anim_t * a)
-{
-    (void)a;
-    if(dim_ovl) {
-        lv_obj_del(dim_ovl);
-        dim_ovl = NULL;
-    }
-}
-#endif
-
 /* 第二段：圆已铺满全屏 → 执行目标动作 → 淡出并回收遮罩 */
 static void zoom_cover_ready(lv_anim_t * a)
 {
@@ -2177,55 +2174,6 @@ static void zoom_reveal(lv_obj_t * from, uint32_t color, void (*action)(void))
     (void)color;
     if(action) action();
 }
-
-/* 息屏：黑遮罩渐暗到全黑 → 切回表盘 → 遮罩淡出，像抬腕亮屏 */
-#if WATCH_IDLE_SLEEP_ENABLE
-static void dim_opa_exec(void * var, int32_t v)
-{
-    lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)v, 0);
-}
-
-static void dim_black_ready(lv_anim_t * a)
-{
-    (void)a;
-    lv_scr_load_anim(scr_clock, LV_SCR_LOAD_ANIM_FADE_ON, 240, 0, false);
-
-    if(dim_ovl) {
-        lv_anim_t b;
-        lv_anim_init(&b);
-        lv_anim_set_var(&b, dim_ovl);
-        lv_anim_set_values(&b, 255, 0);
-        lv_anim_set_time(&b, 620);
-        lv_anim_set_delay(&b, 80);
-        lv_anim_set_exec_cb(&b, dim_opa_exec);
-        lv_anim_set_ready_cb(&b, dim_ovl_del_ready);
-        lv_anim_start(&b);
-    }
-}
-
-static void dim_sleep(void)
-{
-    if(dim_ovl) return;
-
-    lv_obj_t * o = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(o);
-    lv_obj_set_size(o, 296, 240);
-    lv_obj_set_pos(o, 0, 0);
-    lv_obj_set_style_bg_color(o, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
-    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    dim_ovl = o;
-
-    lv_anim_t an;
-    lv_anim_init(&an);
-    lv_anim_set_var(&an, o);
-    lv_anim_set_values(&an, 0, 255);
-    lv_anim_set_time(&an, 420);
-    lv_anim_set_exec_cb(&an, dim_opa_exec);
-    lv_anim_set_ready_cb(&an, dim_black_ready);
-    lv_anim_start(&an);
-}
-#endif /* WATCH_IDLE_SLEEP_ENABLE */
 
 /* App 打开动作表（供圆形放大转场调用） */
 static void act_settings(void)  { lv_scr_load_anim(scr_settings, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false); }
@@ -8481,6 +8429,11 @@ static void alarm_ring_snooze_cb(lv_event_t * e)
 static void alarm_ring_open(void)
 {
     if(scr_alarm_ring == NULL) return;
+    /* USB 供电下用户长按关机后不弹闹钟界面（否则黑屏且触摸被吞，无法操作） */
+    if(power_key_is_user_off()) return;
+
+    /* 闹钟到点/稍后再响：息屏状态下也自动点亮屏幕 */
+    watch_ui_screen_wake();
 
     alarm_ring_prev = lv_scr_act();
     mus_playing = false;                     /* 闹钟优先级最高：抢占播放 */
@@ -9985,6 +9938,17 @@ static void wake_poll_cb(lv_timer_t * t)
 
     lv_obj_t * act = lv_scr_act();
 
+    /* USB 供电下长按关机/开机：按息屏处理，重新开机后尽快整屏重绘并点亮背光 */
+    if(power_key_is_user_off()) {
+        if(!screen_user_off_seen) {
+            screen_user_off_seen = 1;
+            screen_enter_off();
+        }
+    } else if(screen_user_off_seen) {
+        screen_user_off_seen = 0;
+        watch_ui_screen_wake();
+    }
+
     if(!wake_word_req) {
         /* 升级期间不要重开/恢复 KWS，避免占 CPU 和 MIC */
         if(ota_step_busy()) return;
@@ -10003,6 +9967,10 @@ static void wake_poll_cb(lv_timer_t * t)
         return;
     }
     wake_word_req = 0;
+
+    /* 已关机（USB 供电时 MCU 仍在跑）不响应唤醒；息屏时先点亮屏幕，再进对话/收音 */
+    if(power_key_is_user_off()) return;
+    watch_ui_screen_wake();
 
     if(act == NULL || act == scr_boot || act == scr_alarm_ring || act == scr_ota) return;
     /* 配网/密码输入中不抢页面 */
@@ -10024,24 +9992,96 @@ static void wake_poll_cb(lv_timer_t * t)
 }
 
 /**********************
- *   休眠：空闲自动回表盘（息屏时钟）
+ *   息屏省电：3 分钟无操作关背光/停刷新，触摸或唤醒词点亮
  **********************/
-#if WATCH_IDLE_SLEEP_ENABLE
-#define IDLE_SLEEP_MS   20000
+/* 息屏期间关掉 LVGL 标脏与背光，不再渲染/推屏省电；KWS 与触摸轮询线程保持运行，
+   保证触摸点亮和“小杰”语音唤醒可用。 */
+static void screen_invalidate_all(void)
+{
+    lv_obj_t * scr = lv_scr_act();
+    if(scr == NULL) return;
+    lv_obj_invalidate(scr);
+}
+
+static void screen_enter_off(void)
+{
+    if(screen_off) return;
+    screen_off = 1;
+    screen_wake_bl_pending = 0;
+
+    lv_disp_t * d = lv_disp_get_default();
+    if(d != NULL) {
+        /* 先清掉待刷新脏区，再关掉标脏：息屏后屏幕状态在唤醒时整屏重绘 */
+        _lv_inv_area(d, NULL);
+        lv_disp_enable_invalidation(d, false);
+    }
+
+    ai_bg_pause();
+    lcd_bl_pinstate(0);
+    printf("WATCH_UI: screen off\n");
+}
+
+void watch_ui_screen_wake(void)
+{
+    if(power_key_is_user_off()) return;
+
+    if(screen_off) {
+        screen_off = 0;
+
+        lv_disp_t * d = lv_disp_get_default();
+        if(d != NULL) {
+            lv_disp_enable_invalidation(d, true);
+            screen_invalidate_all();
+        }
+        if(lv_scr_act() == scr_clock) ai_bg_resume();
+
+        /* 背光由 lvgl_demo_task 在首帧整屏推完后再打开，避免看到息屏前的旧画面 */
+        screen_wake_bl_pending = 1;
+        printf("WATCH_UI: screen wake\n");
+    }
+
+    /* 唤醒/语音交互都算一次操作，重新开始 3 分钟空闲计时 */
+    lv_disp_trig_activity(NULL);
+}
+
+uint8_t watch_ui_screen_is_off(void)
+{
+    /* 用户长按关机（USB 供电）时也按息屏处理，触摸只吞掉不操作界面 */
+    return (screen_off || power_key_is_user_off()) ? 1 : 0;
+}
+
+uint8_t watch_ui_screen_wake_pending(void)
+{
+    return screen_wake_bl_pending;
+}
+
+void watch_ui_screen_wake_done(void)
+{
+    screen_wake_bl_pending = 0;
+}
 
 static void idle_check_cb(lv_timer_t * t)
 {
     (void)t;
-    lv_obj_t * act = lv_scr_act();
-    if(act == NULL || act == scr_boot || act == scr_clock || act == scr_ai) return;
-    if(act == scr_alarm_ring) return;               /* 正在响铃，不能被息屏打断 */
-    if(ota_step == 1 || ota_step == 3) return;      /* 检查/下载升级中不打断 */
-    if(lv_disp_get_inactive_time(NULL) < IDLE_SLEEP_MS) return;
 
-    /* 用户离开了：先渐黑，再亮回表盘当息屏时钟 */
-    dim_sleep();
+    if(screen_off) return;
+
+    lv_obj_t * act = lv_scr_act();
+    lv_disp_t * d = lv_disp_get_default();
+
+    /* 以下状态正在进行中，不能息屏；持续重置计时，结束后重新按 3 分钟算 */
+    if(act == NULL || act == scr_boot || act == scr_alarm_ring ||
+       (d != NULL && d->scr_to_load != NULL) ||     /* 页面切换动画中（prev_scr 被立即切屏打断后可能残留） */
+       ota_step_busy() ||
+       (act == scr_ai && (ai_state != AI_IDLE || ai_talking))) {
+        lv_disp_trig_activity(NULL);
+        return;
+    }
+
+    if(lv_disp_get_inactive_time(NULL) < WATCH_IDLE_SCREEN_OFF_MS) return;
+
+    screen_enter_off();
 }
-#endif /* WATCH_IDLE_SLEEP_ENABLE */
 
 /**********************
  *      初始化
@@ -10116,9 +10156,10 @@ void watch_ui_init(lv_ui * ui)
     /* 唤醒词：KWS 回调只置位，这里 100ms 轮询一次（不在 KWS 任务里碰 LVGL） */
     lv_timer_create(wake_poll_cb, 100, NULL);
 
-    /* 空闲检测：离开后自动回表盘（息屏时钟）；演示阶段已关闭 */
-#if !WATCH_SHOT && WATCH_IDLE_SLEEP_ENABLE
+    /* 空闲检测：3 分钟无操作息屏，触摸/唤醒词点亮 */
+#if !WATCH_SHOT && WATCH_IDLE_SCREEN_OFF_ENABLE
     lv_timer_create(idle_check_cb, 1000, NULL);
+    lv_disp_trig_activity(NULL);        /* 从 UI 就绪开始计 3 分钟空闲 */
 #endif
 
     lv_scr_load(scr_boot);

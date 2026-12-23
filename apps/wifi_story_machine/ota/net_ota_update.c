@@ -155,16 +155,22 @@ static int net_ota_ui_find_addr(u32 *out_addr)
     int cnt;
 
 #ifdef CONFIG_UI_PACKRES_ADR
-    /* 固件布局已固定 UIPACKRES_ADR（7912AB=0x73f000）：优先用编译期地址，
-       不依赖 VFS 文件打开/属性换算，校验头通过即可直接用。 */
+    /* 固件布局已固定 UIPACKRES_ADR（7912AB 物理 flash 0x73f000）。
+       注意 sdfile_reserve_zone_* 内部还会调 sdfile_cpu_addr2flash_addr()，
+       所以这里必须传 CPU 映射地址（flash_addr2cpu_addr 的逆换算），
+       不能再传 flash 物理偏移，否则会二次换算读到非法地址。 */
     if (CONFIG_UI_PACKRES_ADR != 0) {
+        u32 cpu_addr = sdfile_flash_addr2cpu_addr((u32)CONFIG_UI_PACKRES_ADR);
         memset(hdr, 0, sizeof(hdr));
-        sdfile_reserve_zone_read(hdr, (u32)CONFIG_UI_PACKRES_ADR, sizeof(hdr), 0);
+        sdfile_reserve_zone_read(hdr, cpu_addr, sizeof(hdr), 0);
+        *out_addr = cpu_addr;
         if (net_ota_ui_head_parse(hdr, NULL, NULL) == 0) {
-            *out_addr = (u32)CONFIG_UI_PACKRES_ADR;
             printf("[NET_OTA] ui res addr=0x%x (fixed)\n", *out_addr);
-            return 0;
+        } else {
+            /* 固定地址区空白/头损坏：仍按固定地址写回，下载过程会重建文件头 */
+            printf("[NET_OTA] ui res head invalid, use fixed addr=0x%x\n", *out_addr);
         }
+        return 0;
     }
 #endif
 
@@ -180,22 +186,36 @@ static int net_ota_ui_find_addr(u32 *out_addr)
         printf("[NET_OTA] ui res sclust=0\n");
         return -1;
     }
-    cand[0] = sdfile_cpu_addr2flash_addr(attr.sclust);
-    cand[1] = attr.sclust;
-    cnt = (cand[0] != cand[1]) ? 2 : 1;
+    /* attr.sclust 通常是 sdfile 的 CPU 映射地址；只有它落在 flash 偏移范围时才按 flash 偏移再试一次 */
+    cand[0] = attr.sclust;
+    cnt = 1;
+    if ((u32)attr.sclust < (u32)__FLASH_SIZE__) {
+        u32 conv = sdfile_flash_addr2cpu_addr(attr.sclust);
+        if (conv != attr.sclust) {
+            cand[1] = conv;
+            cnt = 2;
+        }
+    }
     for (int i = 0; i < cnt; i++) {
         memset(hdr, 0, sizeof(hdr));
         sdfile_reserve_zone_read(hdr, cand[i], sizeof(hdr), 0);
         if (net_ota_ui_head_parse(hdr, NULL, NULL) == 0) {
             *out_addr = cand[i];
-            printf("[NET_OTA] ui res addr=0x%x (sclust=0x%x conv=0x%x)\n",
-                   cand[i], attr.sclust, cand[0]);
+            printf("[NET_OTA] ui res addr=0x%x (sclust=0x%x)\n",
+                   cand[i], attr.sclust);
             return 0;
         }
     }
-    /* 头损坏时仍按转换后的 flash 地址写回，下载过程会重建文件头 */
-    *out_addr = cand[0];
-    printf("[NET_OTA] ui res head invalid, use addr=0x%x\n", cand[0]);
+    /* 头损坏时仍按正确地址写回，下载过程会重建文件头 */
+#ifdef CONFIG_UI_PACKRES_ADR
+    if (CONFIG_UI_PACKRES_ADR != 0) {
+        *out_addr = sdfile_flash_addr2cpu_addr((u32)CONFIG_UI_PACKRES_ADR);
+    } else
+#endif
+    {
+        *out_addr = attr.sclust;
+    }
+    printf("[NET_OTA] ui res head invalid, use addr=0x%x\n", *out_addr);
     return 0;
 }
 

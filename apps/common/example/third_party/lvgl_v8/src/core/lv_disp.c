@@ -249,9 +249,19 @@ void lv_scr_load_anim(lv_obj_t *new_scr, lv_scr_load_anim_t anim_type, uint32_t 
     /*If an other screen load animation is in progress
      *make target screen loaded immediately. */
     if (d->scr_to_load) {
+        /* 中断上一个转场动画：复位目标屏，并给被换下的旧屏补发 UNLOADED，
+           否则旧屏的 unloaded 回调（如暂停主页背景动画）会丢失 */
+        lv_obj_t * old_scr = d->prev_scr;
         lv_anim_del(d->scr_to_load, NULL);
         lv_obj_set_pos(d->scr_to_load, 0, 0);
         lv_obj_remove_local_style_prop(d->scr_to_load, LV_STYLE_OPA, 0);
+        if (old_scr) {
+            lv_anim_del(old_scr, NULL);
+            lv_obj_set_pos(old_scr, 0, 0);
+            lv_obj_remove_local_style_prop(old_scr, LV_STYLE_OPA, 0);
+            lv_event_send(old_scr, LV_EVENT_SCREEN_UNLOADED, NULL);
+            d->prev_scr = NULL;
+        }
 
         if (d->del_prev) {
             lv_obj_del(act_scr);
@@ -287,6 +297,10 @@ void lv_scr_load_anim(lv_obj_t *new_scr, lv_scr_load_anim_t anim_type, uint32_t 
         if (auto_del) {
             lv_obj_del(act_scr);
         }
+        /* 立即切屏打断转场动画时，旧动画的 prev_scr 不会被 scr_anim_ready 清掉，
+           会让 indev 一直以为还在转场而屏蔽触摸；这里统一复位。 */
+        d->prev_scr = NULL;
+        d->draw_prev_over_act = false;
         return;
     }
 
