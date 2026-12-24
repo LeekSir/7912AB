@@ -290,9 +290,12 @@ static void sp_vol_restart_hide_timer(void)
     sp_vol_tmr = lv_timer_create(sp_vol_hide_cb, 2500, NULL);
 }
 
+/* 最大音量再次下调：满音量破音，上限收到 80%，按 5% 步进 */
+#define SPK_VOL_MAX 80
+
 static void sp_vol_set(uint8_t v)
 {
-    if(v > 100) v = 100;
+    if(v > SPK_VOL_MAX) v = SPK_VOL_MAX;
     ui_st.vol = v;
     bt_music_set_volume(v);     /* 同步 DAC 音量并 AVRCP 通知手机 */
     watch_ui_volume_changed();  /* 设置页「音量」行同步刷新 */
@@ -365,12 +368,12 @@ void speaker_volume_overlay(void)
         lv_obj_clear_flag(sp_vol, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_clear_flag(sp_vol, LV_OBJ_FLAG_CLICKABLE);
 
-        sp_vol_btn_create(sp_vol, 8, LV_SYMBOL_MINUS, -10);
+        sp_vol_btn_create(sp_vol, 8, LV_SYMBOL_MINUS, -5);
 
         sp_vol_slider = lv_slider_create(sp_vol);
         lv_obj_set_size(sp_vol_slider, 120, 12);
         lv_obj_set_pos(sp_vol_slider, 44, 16);
-        lv_slider_set_range(sp_vol_slider, 0, 100);
+        lv_slider_set_range(sp_vol_slider, 0, SPK_VOL_MAX);
         lv_obj_set_style_bg_color(sp_vol_slider, UI_HL, LV_PART_MAIN);
         lv_obj_set_style_bg_opa(sp_vol_slider, LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_radius(sp_vol_slider, 6, LV_PART_MAIN);
@@ -383,7 +386,7 @@ void speaker_volume_overlay(void)
         lv_obj_set_ext_click_area(sp_vol_slider, 10);
         lv_obj_add_event_cb(sp_vol_slider, sp_vol_slider_cb, LV_EVENT_ALL, NULL);
 
-        sp_vol_btn_create(sp_vol, 172, LV_SYMBOL_PLUS, 10);
+        sp_vol_btn_create(sp_vol, 172, LV_SYMBOL_PLUS, 5);
         lv_obj_add_flag(sp_vol, LV_OBJ_FLAG_HIDDEN);
     }
 
@@ -403,7 +406,7 @@ void speaker_volume_step(int delta)
 {
     int32_t v = (int32_t)ui_st.vol + delta;
     if(v < 0)   v = 0;
-    if(v > 100) v = 100;
+    if(v > SPK_VOL_MAX) v = SPK_VOL_MAX;
     sp_vol_set((uint8_t)v);
     speaker_volume_overlay();
 }

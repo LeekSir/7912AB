@@ -1037,6 +1037,11 @@ static void indev_proc_press(_lv_indev_proc_t *proc)
         if (indev_reset_check(proc)) {
             return;
         }
+        /* 手势回调里已要求“等到抬手再释放”（例如切屏防误触）：
+           本次触摸剩余时间不再触发长按，避免上滑切页时长按事件又把 AI 拉起来 */
+        if (indev_act->proc.wait_until_release) {
+            return;
+        }
 
         /*If there is no scrolling then check for long press time*/
         if (proc->types.pointer.scroll_obj == NULL && proc->long_pr_sent == 0) {

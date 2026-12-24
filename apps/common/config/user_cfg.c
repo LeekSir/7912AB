@@ -91,18 +91,12 @@ const u8 reset_vm_when_read_crc_err = 0; //当读取vm crc错误时复位整个v
 
 extern int bytecmp(unsigned char *p, unsigned char ch, unsigned int num);
 
-#ifdef CONFIG_BT_ENABLE
-
-#define LOCAL_NAME_LEN	32	/*BD_NAME_LEN_MAX*/
-
-static char edr_name[LOCAL_NAME_LEN];
-static char ble_name[LOCAL_NAME_LEN];
-static char pincode[5] = "0000";
-
 /* 没有产测写入/服务器分配 MAC 时的固定本地 MAC：
    只用 flash 唯一 ID 做 CRC，不使用 rand32()/JL_RAND，否则每次开机 MAC 都变，
    会导致蓝牙名（JL-AC79XX-<MAC 末 2 字节>）和 BLE 地址每次重启都不同，
-   手机侧看起来就是一台新设备。 */
+   手机侧看起来就是一台新设备。
+   放在 CONFIG_BT_ENABLE 之外：assign_macaddr.c 在仅开网络（无蓝牙）的工程里
+   也会调用它，不能只跟着蓝牙模块编译。 */
 void bt_make_local_mac_from_uid(u8 mac[6])
 {
     u8 flash_uid[16];
@@ -119,6 +113,14 @@ void bt_make_local_mac_from_uid(u8 mac[6])
         mac[5] = 1;
     }
 }
+
+#ifdef CONFIG_BT_ENABLE
+
+#define LOCAL_NAME_LEN	32	/*BD_NAME_LEN_MAX*/
+
+static char edr_name[LOCAL_NAME_LEN];
+static char ble_name[LOCAL_NAME_LEN];
+static char pincode[5] = "0000";
 
 const u8 *bt_get_mac_addr(void)
 {

@@ -20,6 +20,8 @@ lv_ui guider_ui;
 
 extern int spt5113c_get_touch(int *x, int *y, int *down);
 
+static volatile u8 lvgl_touch_down;
+
 static void lvgl_touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
     int rx = 0, ry = 0, down = 0;
@@ -29,6 +31,7 @@ static void lvgl_touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
        整机装配方向相对 MADCTL 0x60 旋转了 180°，两轴都取反：
        logical x = 295 - ry, logical y = rx */
     spt5113c_get_touch(&rx, &ry, &down);
+    lvgl_touch_down = down ? 1 : 0;
 
     /* 息屏下吞掉所有触摸，只有双击才唤醒；唤醒那一下吞到抬手，避免误点界面 */
     const int lx = 295 - ry;
@@ -110,8 +113,12 @@ static void lvgl_demo_task(void *priv)
                 watch_ui_screen_wake_done();
             }
 
-            /* LVGL 任务必须让出 CPU，否则会抢语音/网络 */
-            if (time_till_next >= 1000 / OS_TICKS_PER_SEC) {
+            /* LVGL 任务必须让出 CPU，否则会抢语音/网络。
+               但手指按住/拖动期间不能睡满 10ms 系统 tick，否则触摸采样和下一帧
+               渲染会错过 TE，滑动掉到 30fps 并出现拖影/撕裂；这里短暂 udelay 让出。 */
+            if (lvgl_touch_down) {
+                udelay(500);
+            } else if (time_till_next >= 1000 / OS_TICKS_PER_SEC) {
                 msleep(time_till_next);
             } else {
                 msleep(5);

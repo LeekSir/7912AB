@@ -12,6 +12,15 @@
 #define BOOL_DEFINE_CONFLICT
 #include "lv_port_disp.h"
 #include "lcd_drive.h"
+#include "os/os_api.h"
+
+#ifndef LVGL_DIRECT_FB
+#if defined(CONFIG_STORY_LCD_LANDSCAPE)
+#define LVGL_DIRECT_FB 1
+#else
+#define LVGL_DIRECT_FB 0
+#endif
+#endif
 
 /*********************
  *      DEFINES
@@ -41,6 +50,98 @@ static void disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_
  *  STATIC VARIABLES
  **********************/
 static lv_disp_drv_t disp_drv;                         /*Descriptor of a display driver*/
+
+#if LVGL_DIRECT_FB
+/* 异步推屏：LVGL 线程只做转置并投递，等 TE / 启动 SPI DMA 放到高优先级线程。
+   LVGL 线程不再被 wait_te 阻塞，渲染下一帧与 TE 等待/上一帧 DMA 并行；
+   高优先级保证 TE 沿到来后能尽快启动 DMA，避免被 WiFi/音频任务抢占导致撕裂。 */
+#define LVGL_FLUSH_BUF_CNT 2
+#define LVGL_FLUSH_DMA_NONE 0xFF
+
+typedef struct {
+    lv_coord_t y1, y2, v1, v2;
+    u32 len;
+    u8 do_push;
+} lvgl_flush_job_t;
+
+static lv_color_t lvgl_flush_native[LVGL_FLUSH_BUF_CNT][MY_DISP_HOR_RES * MY_DISP_VER_RES] __attribute__((aligned(4)));
+static lvgl_flush_job_t lvgl_flush_jobs[LVGL_FLUSH_BUF_CNT];
+static OS_SEM lvgl_flush_free_sem[LVGL_FLUSH_BUF_CNT];
+static OS_SEM lvgl_flush_ready_sem;
+static u8 lvgl_flush_head;
+static u8 lvgl_flush_tail;
+static u8 lvgl_flush_last_dma = LVGL_FLUSH_DMA_NONE;
+
+static void lvgl_lcd_flush_task(void *priv)
+{
+    (void)priv;
+    u32 flush_ms_acc = 0, flush_cnt = 0;
+    u32 te_wait_acc = 0, te_wait_cnt = 0, te_timeout_cnt = 0;
+
+    while (1) {
+        os_sem_pend(&lvgl_flush_ready_sem, 0);
+
+        u8 idx = lvgl_flush_head;
+        lvgl_flush_head = (u8)((idx + 1) % LVGL_FLUSH_BUF_CNT);
+        lvgl_flush_job_t job = lvgl_flush_jobs[idx];
+
+        u32 t0 = timer_get_ms();
+        lcd_lvgl_wait_done();
+        if (lvgl_flush_last_dma != LVGL_FLUSH_DMA_NONE) {
+            os_sem_post(&lvgl_flush_free_sem[lvgl_flush_last_dma]);
+            lvgl_flush_last_dma = LVGL_FLUSH_DMA_NONE;
+        }
+
+        if (job.do_push) {
+            u8 te_ok = 0;
+            if (lcd_lvgl_async_supported()) {
+                lcd_lvgl_set_window(job.y1, job.y2, job.v1, job.v2);
+            }
+            u32 tw = timer_get_ms();
+#if LVGL_WAIT_TE
+            te_ok = lcd_lvgl_wait_te(LVGL_TE_TIMEOUT_TICKS);
+#else
+            te_ok = 1;
+#endif
+            te_wait_acc += timer_get_ms() - tw;
+            te_wait_cnt++;
+            if (!te_ok) te_timeout_cnt++;
+
+            if (lcd_lvgl_async_supported()) {
+                lcd_lvgl_write_async((u8 *)lvgl_flush_native[idx], job.len);
+                lvgl_flush_last_dma = idx;
+            } else {
+                lcd_lvgl_full(job.y1, job.y2, job.v1, job.v2, (char *)lvgl_flush_native[idx]);
+                os_sem_post(&lvgl_flush_free_sem[idx]);
+            }
+        } else {
+            os_sem_post(&lvgl_flush_free_sem[idx]);
+        }
+        flush_ms_acc += timer_get_ms() - t0;
+        flush_cnt++;
+
+        {
+            static u32 time_lapse_hdl;
+            static u8 fps_cnt;
+            ++fps_cnt;
+            u32 tdiff = time_lapse(&time_lapse_hdl, 1000);
+            if (tdiff) {
+                printf("lv draw %d fps, flush %dms/%d avg %dms, te %dms to %d/%d\n",
+                       fps_cnt * 1000 / (int)tdiff, (int)flush_ms_acc, (int)flush_cnt,
+                       flush_cnt ? (int)(flush_ms_acc / flush_cnt) : 0,
+                       te_wait_cnt ? (int)(te_wait_acc / te_wait_cnt) : 0,
+                       (int)te_timeout_cnt, (int)te_wait_cnt);
+                fps_cnt = 0;
+                flush_ms_acc = 0;
+                flush_cnt = 0;
+                te_wait_acc = 0;
+                te_wait_cnt = 0;
+                te_timeout_cnt = 0;
+            }
+        }
+    }
+}
+#endif
 
 /**********************
  *      MACROS
@@ -113,14 +214,6 @@ void lv_port_disp_init(void)
     lv_disp_draw_buf_init(&draw_buf_dsc_2, buf_2_1, buf_2_2, MY_DISP_HOR_RES * 10);   /*Initialize the display buffer*/
 #endif
 
-#ifndef LVGL_DIRECT_FB
-#if defined(CONFIG_STORY_LCD_LANDSCAPE)
-#define LVGL_DIRECT_FB 1
-#else
-#define LVGL_DIRECT_FB 0
-#endif
-#endif
-
 #if LVGL_DIRECT_FB
     /* 持久整屏显存 + direct_mode：
        LVGL 只把本轮脏区域按绝对坐标画进这块显存（保留局部重绘的渲染性能），
@@ -183,6 +276,16 @@ void lv_port_disp_init(void)
 
     /*Finally register the driver*/
     lv_disp_drv_register(&disp_drv);
+
+#if LVGL_DIRECT_FB
+    os_sem_create(&lvgl_flush_free_sem[0], 1);
+    os_sem_create(&lvgl_flush_free_sem[1], 1);
+    os_sem_create(&lvgl_flush_ready_sem, 0);
+    if (thread_fork("lvgl_flush", 27, 2 * 1024, 0, NULL,
+                    lvgl_lcd_flush_task, NULL) < 0) {
+        printf("lvgl_flush task fork fail\n");
+    }
+#endif
 
 #ifdef THREE_FB_ACCELERATION
     /* next_offline_fb 变量保存下一帧的 offline_fb 地址  */
@@ -297,20 +400,13 @@ static void disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_
     if (disp_flush_enabled) {
 #if LVGL_DIRECT_FB
         lv_disp_draw_buf_t *draw_buf = lv_disp_get_draw_buf(_lv_refr_get_disp_refreshing());
-        /* 双缓冲转置缓冲：一块给正在进行的 SPI DMA 发送，另一块给下一帧转置，
-           这样渲染下一帧 + 转置可以与上一帧 14ms 的 SPI 传输重叠。
-           每块最多整屏 296x240（与显存同尺寸）。 */
-        static lv_color_t buf_native[2][MY_DISP_HOR_RES * MY_DISP_VER_RES] __attribute__((aligned(4)));
-        static u8 native_cur;
         (void)color_p;
 
         /* direct_mode 下 flush_cb 的 area 参数是整屏 buf_area，不是真实脏区；
-           直接取本轮 inv_areas 求脏矩形并集，最后一块脏区域才等 TE 推送。
-           持久显存里未改动区域本来就是最新画面，只推脏矩形减少转置和 SPI 时间。 */
+           直接取本轮 inv_areas 求脏矩形并集，最后一块脏区域才转置并投递推屏。 */
         if (draw_buf->flushing_last) {
             lv_coord_t x1 = 0, y1 = 0;
             lv_coord_t x2 = MY_DISP_HOR_RES - 1, y2 = MY_DISP_VER_RES - 1;
-            u8 te_ok = 0;
             u8 do_push = 0;
             u8 any = 0;
             lv_coord_t v1 = 0, v2 = 0;
@@ -350,12 +446,16 @@ static void disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_
             if (y1 < 0) y1 = 0;
             if (y2 >= MY_DISP_VER_RES) y2 = MY_DISP_VER_RES - 1;
 
-            /* 横屏脏矩形 x1..x2, y1..y2 → 原生竖屏 u = y1..y2, v = 295-x2 .. 295-x1。
-               先在等 TE 之前完成转置和开窗，TE 后只剩启动 DMA，不浪费写入窗口。 */
-            t0 = timer_get_ms();
+            u8 idx = lvgl_flush_tail;
+            lvgl_flush_tail = (u8)((idx + 1) % LVGL_FLUSH_BUF_CNT);
+
+            /* 等这块转置缓冲的上一帧 DMA 用完，再做转置；
+               LVGL 渲染线程只做内存转置，不等待 TE/SPI */
+            os_sem_pend(&lvgl_flush_free_sem[idx], 0);
+
             if (y2 >= y1 && x2 >= x1) {
                 const lv_color_t *fb = (const lv_color_t *)draw_buf->buf_act;
-                lv_color_t *dst = buf_native[native_cur];
+                lv_color_t *dst = lvgl_flush_native[idx];
                 v1 = MY_DISP_HOR_RES - 1 - x2;
                 v2 = MY_DISP_HOR_RES - 1 - x1;
 
@@ -374,56 +474,14 @@ static void disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_
                 }
                 len = (u32)(y2 - y1 + 1) * (u32)(v2 - v1 + 1) * sizeof(lv_color_t);
                 do_push = 1;
-
-                /* 等上一帧异步 DMA 完成，然后提前发窗口命令（不等 TE） */
-                lcd_lvgl_wait_done();
-                if (lcd_lvgl_async_supported()) {
-                    lcd_lvgl_set_window(y1, y2, v1, v2);
-                }
             }
-            flush_ms_acc += timer_get_ms() - t0;
 
-            t0 = timer_get_ms();
-#if LVGL_WAIT_TE
-            te_ok = lcd_lvgl_wait_te(LVGL_TE_TIMEOUT_TICKS);
-#endif
-            te_wait_acc += timer_get_ms() - t0;
-            te_wait_cnt++;
-            if (!te_ok) te_timeout_cnt++;
-
-            t0 = timer_get_ms();
-            if (do_push) {
-                if (lcd_lvgl_async_supported()) {
-                    /* 启动数据 DMA 后立即返回，LVGL 可并行渲染下一帧 */
-                    lcd_lvgl_write_async((u8 *)buf_native[native_cur], len);
-                } else {
-                    lcd_lvgl_full(y1, y2, v1, v2, (char *)buf_native[native_cur]);
-                }
-                native_cur ^= 1;
-            }
-            flush_ms_acc += timer_get_ms() - t0;
-            flush_cnt++;
-
-            {
-                static u32 time_lapse_hdl;
-                static u8 fps_cnt;
-                ++fps_cnt;
-                u32 tdiff = time_lapse(&time_lapse_hdl, 1000);
-                if (tdiff) {
-                    printf("lv draw %d fps, flush %dms/%d avg %dms, te %dms to %d/%d, band %dx%d\n",
-                           fps_cnt * 1000 / (int)tdiff, (int)flush_ms_acc, (int)flush_cnt,
-                           flush_cnt ? (int)(flush_ms_acc / flush_cnt) : 0,
-                           te_wait_cnt ? (int)(te_wait_acc / te_wait_cnt) : 0,
-                           (int)te_timeout_cnt, (int)te_wait_cnt,
-                           (int)(y2 - y1 + 1), (int)(v2 - v1 + 1));
-                    fps_cnt = 0;
-                    flush_ms_acc = 0;
-                    flush_cnt = 0;
-                    te_wait_acc = 0;
-                    te_wait_cnt = 0;
-                    te_timeout_cnt = 0;
-                }
-            }
+            lvgl_flush_job_t *job = &lvgl_flush_jobs[idx];
+            job->y1 = y1; job->y2 = y2;
+            job->v1 = v1; job->v2 = v2;
+            job->len = len;
+            job->do_push = do_push;
+            os_sem_post(&lvgl_flush_ready_sem);
         }
 #else
         lv_disp_draw_buf_t *draw_buf = lv_disp_get_draw_buf(_lv_refr_get_disp_refreshing());

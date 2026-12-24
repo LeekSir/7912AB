@@ -115,13 +115,15 @@ u32  bt_music_total_ms;
 u32  bt_music_pos_ms;
 
 /* UI 调音量：本地 A2DP 解码器立即生效，同时同步给手机（AVRCP absolute volume） */
+#define BT_MUSIC_VOL_MAX 80   /* 最大音量下调到 80%：满音量会破音 */
+
 void bt_music_set_volume(int volume)
 {
     if (volume < 0) {
         volume = 0;
     }
-    if (volume > 100) {
-        volume = 100;
+    if (volume > BT_MUSIC_VOL_MAX) {
+        volume = BT_MUSIC_VOL_MAX;
     }
 
     __this->media_volume = (u8)volume;
@@ -251,6 +253,9 @@ static void bt_set_music_device_volume(int volume)
         return;
     }
     volume = volume * 100 / 127;
+    if (volume > BT_MUSIC_VOL_MAX) {
+        volume = BT_MUSIC_VOL_MAX;
+    }
     log_info("bt music set volume : %d", volume);
     __this->media_volume = volume;
     set_app_music_volume(volume, BT_MUSIC_MODE);
@@ -1271,7 +1276,8 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         break;
     case BT_STATUS_A2DP_MEDIA_STOP:
         log_info(" BT_STATUS_A2DP_MEDIA_STOP");
-        bt_music_pos_ms = 0;
+        /* 暂停也会走 MEDIA_STOP：保留最后上报的播放位置，
+           否则 UI 进度条/时间会在每次暂停时归零；断开连接时才清零 */
         if (__this->a2dp_drop_frame_timer) {
             sys_timeout_del(__this->a2dp_drop_frame_timer);
             __this->a2dp_drop_frame_timer = 0;

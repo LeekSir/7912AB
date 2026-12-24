@@ -660,6 +660,9 @@ int aisp_open(u16 sample_rate)
         __this->run_flag = 0;
     }
     __this->exit_flag = 0;
+    /* 新一轮 open 从自动开麦开始：清掉上一次 close/suspend 残留的挂起请求，
+       否则任务加载完模型后会跳过 aisp_resume()，编码器永远不开 */
+    aisp_suspend_req = 0;
     __this->mic_enc = server_open("audio_server", "enc");
     if (!__this->mic_enc) {
         printf("[KWS] open enc server fail\n");

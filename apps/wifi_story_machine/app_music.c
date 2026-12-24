@@ -81,7 +81,7 @@ struct __wechat_url {
 #define CONFIG_STORE_VOLUME
 #define VOLUME_STEP 5
 #define MIN_VOLUME_VALUE	0
-#define MAX_VOLUME_VALUE	100
+#define MAX_VOLUME_VALUE	80   /* 最大音量下调到 80%，避免满音量破音 */
 #define INIT_VOLUME_VALUE   60
 
 #if defined CONFIG_NO_SDRAM_ENABLE
@@ -3873,15 +3873,17 @@ static int app_music_main()
     puts("action_music_play_main\n");
 
 #ifdef CONFIG_STORE_VOLUME
-    if (syscfg_read(CFG_MUSIC_VOL, &__this->volume, sizeof(__this->volume)) < 0 ||
-        __this->volume < MIN_VOLUME_VALUE || __this->volume > MAX_VOLUME_VALUE) {
+    if (syscfg_read(CFG_MUSIC_VOL, &__this->volume, sizeof(__this->volume)) < 0) {
         __this->volume = INIT_VOLUME_VALUE;
     }
 #else
     __this->volume = INIT_VOLUME_VALUE;
 #endif
-    if (__this->volume < 0 || __this->volume > MAX_VOLUME_VALUE) {
-        __this->volume = INIT_VOLUME_VALUE;
+    if (__this->volume < MIN_VOLUME_VALUE) {
+        __this->volume = MIN_VOLUME_VALUE;
+    }
+    if (__this->volume > MAX_VOLUME_VALUE) {
+        __this->volume = MAX_VOLUME_VALUE;   /* 旧配置 100% 升级后夹到新上限 */
     }
 
     led_ui_post_msg("init");

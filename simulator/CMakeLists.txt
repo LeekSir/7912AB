@@ -53,6 +53,8 @@ set(UI_SOURCES
     "${UI_CUSTOM_DIR}/lv_font_watch_14.c"
     "${UI_CUSTOM_DIR}/lv_font_supp_20.c"
     "${UI_CUSTOM_DIR}/lv_font_supp_14.c"
+    "${UI_CUSTOM_DIR}/lv_font_supp2_20.c"
+    "${UI_CUSTOM_DIR}/lv_font_supp2_14.c"
     "${UI_CUSTOM_DIR}/lv_font_music_16.c"
     "${UI_CUSTOM_DIR}/sunflower_logo.c"
 )
