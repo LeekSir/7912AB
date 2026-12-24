@@ -144,7 +144,7 @@ extern const lv_img_dsc_t sunflower_logo_img;  /* custom/sunflower_logo.c：开�
 #define WATCH_SHOT     0
 
 /* 空闲息屏省电：3 分钟无操作（触摸/语音交互）→ 关背光并暂停画面刷新，
-   双击屏幕或语音“小杰”唤醒；单击电源键也可手动进入息屏。
+   双击屏幕或语音“小杰”唤醒；单击电源键可切换息屏/唤醒。
    超时时间可由编译参数覆盖（便于模拟器验证）。 */
 #define WATCH_IDLE_SCREEN_OFF_ENABLE 1
 #ifndef WATCH_IDLE_SCREEN_OFF_MS
@@ -9965,10 +9965,11 @@ static void wake_poll_cb(lv_timer_t * t)
         watch_ui_screen_wake();
     }
 
-    /* 单击电源键：亮屏时进入息屏休眠（长按 3s 关机由板级状态机处理） */
+    /* 单击电源键：亮屏进入息屏，息屏时唤醒（类似手机电源键；长按 3s 关机由板级状态机处理） */
     if(power_key_take_short_click()) {
-        if(!screen_off && !power_key_is_user_off()) {
-            screen_enter_off();
+        if(!power_key_is_user_off()) {
+            if(screen_off) watch_ui_screen_wake();
+            else           screen_enter_off();
         }
     }
 
