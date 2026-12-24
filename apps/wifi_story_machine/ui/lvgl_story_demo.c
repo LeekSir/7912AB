@@ -20,8 +20,6 @@ lv_ui guider_ui;
 
 extern int spt5113c_get_touch(int *x, int *y, int *down);
 
-static uint8_t touch_wake_swallow;      /* 息屏点亮的这一下触摸在抬手前不传给 LVGL */
-
 static void lvgl_touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
     int rx = 0, ry = 0, down = 0;
@@ -32,22 +30,16 @@ static void lvgl_touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
        logical x = 295 - ry, logical y = rx */
     spt5113c_get_touch(&rx, &ry, &down);
 
-    /* 息屏时按下只负责点亮屏幕，抬手前不把这次触摸传给 LVGL，
-       避免点亮那一下误触发页面按钮；唤醒后需要重新点才操作界面 */
-    if(touch_wake_swallow) {
-        if(!down) touch_wake_swallow = 0;
-        data->state = LV_INDEV_STATE_RELEASED;
-        return;
-    }
-    if(down && (watch_ui_screen_is_off() || watch_ui_screen_wake_pending())) {
-        watch_ui_screen_wake();
-        touch_wake_swallow = 1;
+    /* 息屏下吞掉所有触摸，只有双击才唤醒；唤醒那一下吞到抬手，避免误点界面 */
+    const int lx = 295 - ry;
+    const int ly = rx;
+    if(watch_ui_wake_touch_filter(down ? 1 : 0, lx, ly)) {
         data->state = LV_INDEV_STATE_RELEASED;
         return;
     }
 
-    data->point.x = 295 - ry;
-    data->point.y = rx;
+    data->point.x = (lv_coord_t)lx;
+    data->point.y = (lv_coord_t)ly;
     data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 

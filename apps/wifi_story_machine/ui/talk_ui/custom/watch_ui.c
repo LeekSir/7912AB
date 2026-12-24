@@ -81,6 +81,7 @@ extern volatile uint8_t lv_sw_transform_no_aa;
 /* 硬件背光 / 电源键状态（板级 board_7911B.c） */
 extern void lcd_bl_pinstate(u8 state);
 extern u8 power_key_is_user_off(void);
+extern u8 power_key_take_short_click(void);
 
 /*********************
  *      字体 / 图片
@@ -143,11 +144,16 @@ extern const lv_img_dsc_t sunflower_logo_img;  /* custom/sunflower_logo.c：开�
 #define WATCH_SHOT     0
 
 /* 空闲息屏省电：3 分钟无操作（触摸/语音交互）→ 关背光并暂停画面刷新，
-   触摸屏幕或语音“小杰”唤醒。超时时间可由编译参数覆盖（便于模拟器验证）。 */
+   双击屏幕或语音“小杰”唤醒；单击电源键也可手动进入息屏。
+   超时时间可由编译参数覆盖（便于模拟器验证）。 */
 #define WATCH_IDLE_SCREEN_OFF_ENABLE 1
 #ifndef WATCH_IDLE_SCREEN_OFF_MS
 #define WATCH_IDLE_SCREEN_OFF_MS (3 * 60 * 1000)
 #endif
+/* 息屏双击唤醒：单次轻点最大按住时间、两次轻点最大间隔、位置容差(px) */
+#define WATCH_WAKE_TAP_MAX_MS   350
+#define WATCH_WAKE_DOUBLE_MS    400
+#define WATCH_WAKE_TAP_SLOP     40
 
 /**********************
  *      数据类型
@@ -412,6 +418,16 @@ static lv_timer_t *ai_poll_tmr;                      /* 轮询 agent 真实状�
 static uint8_t screen_off;              /* 1=已息屏：背光关、LVGL 停止标脏/刷新 */
 static uint8_t screen_wake_bl_pending;  /* 1=已唤醒，等首帧整屏推完再开背光 */
 static uint8_t screen_user_off_seen;    /* 1=检测到用户关机（USB 供电时 MCU 仍在跑） */
+
+/* ---- 息屏双击唤醒触摸状态 ---- */
+static uint8_t  wake_touch_down;        /* 上一次触摸采样是否按下 */
+static uint8_t  wake_touch_moved;       /* 本次按下期间位移是否超过阈值 */
+static uint8_t  wake_touch_swallow;     /* 1=唤醒后这一下按住在抬手前不交给 LVGL */
+static uint8_t  wake_tap_armed;         /* 1=息屏下已识别一次有效轻点，等待第二下 */
+static uint32_t wake_down_ms;
+static uint32_t wake_tap_ms;
+static int      wake_down_x, wake_down_y;
+static int      wake_tap_x, wake_tap_y;
 
 /* ---- 设置：蓝牙子页 / WiFi 配网 / 关于本机 ---- */
 static lv_obj_t *  scr_bt;
@@ -9949,6 +9965,13 @@ static void wake_poll_cb(lv_timer_t * t)
         watch_ui_screen_wake();
     }
 
+    /* 单击电源键：亮屏时进入息屏休眠（长按 3s 关机由板级状态机处理） */
+    if(power_key_take_short_click()) {
+        if(!screen_off && !power_key_is_user_off()) {
+            screen_enter_off();
+        }
+    }
+
     if(!wake_word_req) {
         /* 升级期间不要重开/恢复 KWS，避免占 CPU 和 MIC */
         if(ota_step_busy()) return;
@@ -9992,10 +10015,10 @@ static void wake_poll_cb(lv_timer_t * t)
 }
 
 /**********************
- *   息屏省电：3 分钟无操作关背光/停刷新，触摸或唤醒词点亮
+ *   息屏省电：3 分钟无操作关背光/停刷新，双击触摸或唤醒词点亮
  **********************/
 /* 息屏期间关掉 LVGL 标脏与背光，不再渲染/推屏省电；KWS 与触摸轮询线程保持运行，
-   保证触摸点亮和“小杰”语音唤醒可用。 */
+   保证双击触摸点亮和“小杰”语音唤醒可用。 */
 static void screen_invalidate_all(void)
 {
     lv_obj_t * scr = lv_scr_act();
@@ -10058,6 +10081,81 @@ uint8_t watch_ui_screen_wake_pending(void)
 void watch_ui_screen_wake_done(void)
 {
     screen_wake_bl_pending = 0;
+}
+
+/* 息屏/唤醒阶段的触摸过滤：息屏下所有触摸都吞掉，只统计“两次有效轻点”来唤醒；
+   单击、长按、滑动都不点亮，避免误触。唤醒后这一次按压吞到抬手，避免误点界面。 */
+uint8_t watch_ui_wake_touch_filter(uint8_t down, int x, int y)
+{
+    const uint32_t now = lv_tick_get();
+
+    if(wake_touch_swallow) {
+        if(!down) wake_touch_swallow = 0;
+        return 1;
+    }
+
+    const uint8_t off = watch_ui_screen_is_off();
+    const uint8_t pending = watch_ui_screen_wake_pending();
+
+    if(!off && !pending) {
+        /* 正常亮屏：清掉息屏轻点状态，触摸直接交给 LVGL */
+        wake_touch_down = 0;
+        wake_tap_armed = 0;
+        return 0;
+    }
+
+    if(pending) {
+        /* 已唤醒等首帧亮屏：触摸吞掉，若正按着则一直吞到抬手 */
+        if(down) wake_touch_swallow = 1;
+        wake_touch_down = 0;
+        wake_tap_armed = 0;
+        return 1;
+    }
+
+    /* 息屏且未唤醒：全部吞掉，只统计轻点 */
+    if(down) {
+        if(!wake_touch_down) {
+            if(wake_tap_armed &&
+               (uint32_t)(now - wake_tap_ms) <= WATCH_WAKE_DOUBLE_MS &&
+               abs(x - wake_tap_x) <= WATCH_WAKE_TAP_SLOP &&
+               abs(y - wake_tap_y) <= WATCH_WAKE_TAP_SLOP) {
+                /* 第二下按下：判定双击，唤醒并吞掉本次按压到抬手 */
+                wake_tap_armed = 0;
+                wake_touch_down = 1;
+                wake_touch_moved = 0;
+                wake_down_x = x;
+                wake_down_y = y;
+                wake_touch_swallow = 1;
+                watch_ui_screen_wake();
+                return 1;
+            }
+            wake_touch_down = 1;
+            wake_touch_moved = 0;
+            wake_down_ms = now;
+            wake_down_x = x;
+            wake_down_y = y;
+        } else if(!wake_touch_moved &&
+                  (abs(x - wake_down_x) > WATCH_WAKE_TAP_SLOP ||
+                   abs(y - wake_down_y) > WATCH_WAKE_TAP_SLOP)) {
+            wake_touch_moved = 1;
+        }
+        return 1;
+    }
+
+    /* 抬手：时间、位移都在轻点窗口内才武装，等待第二下 */
+    if(wake_touch_down) {
+        wake_touch_down = 0;
+        if(!wake_touch_moved &&
+           (uint32_t)(now - wake_down_ms) <= WATCH_WAKE_TAP_MAX_MS) {
+            wake_tap_armed = 1;
+            wake_tap_ms = now;
+            wake_tap_x = x;
+            wake_tap_y = y;
+        } else {
+            wake_tap_armed = 0;
+        }
+    }
+    return 1;
 }
 
 static void idle_check_cb(lv_timer_t * t)

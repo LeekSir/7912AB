@@ -21,12 +21,13 @@ int  sim_fb_take_dirty(void);
 /* 保存当前帧为 24 位 BMP，成功返回 true */
 bool sim_fb_save_bmp(const char *path);
 
-/* 通用热键：Space=唤醒词, B=切换蓝牙, W=切换 WiFi, S=截图 */
+/* 通用热键：Space=唤醒词, B=切换蓝牙, W=切换 WiFi, S=截图, P=单击电源键 */
 void sim_handle_hotkey(int key);
 
 /* 桩层 */
 void sim_stubs_tick(void);
 void sim_stub_toggle_bt(void);
 void sim_stub_toggle_wifi(void);
+void sim_stub_power_key_click(void);
 
 #endif /* SIM_RUNTIME_H */

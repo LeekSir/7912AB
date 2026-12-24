@@ -311,6 +311,14 @@ void lcd_bl_pinstate(u8 state)
     printf("[SIM] backlight %s\n", sim_backlight_on ? "on" : "off");
 }
 u8 power_key_is_user_off(void) { return 0; }
+static int sim_power_short_click;
+void sim_stub_power_key_click(void) { sim_power_short_click = 1; }
+u8 power_key_take_short_click(void)
+{
+    u8 v = sim_power_short_click ? 1 : 0;
+    sim_power_short_click = 0;
+    return v;
+}
 
 /* ==================== 蓝牙 / 音乐 ==================== */
 static int bt_connected = 1;

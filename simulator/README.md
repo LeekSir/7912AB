@@ -60,6 +60,7 @@ SDL_VIDEODRIVER=dummy ./simulator/build/ai_speaker_sim --shot clock.bmp --delay 
   - `B`：切换蓝牙连接（模拟手机连上/断开；可用于测试配对、蓝牙设置和音乐页）
   - `W`：切换 WiFi 已连接 / 断开
   - `S`：保存当前画面到 `ui_shot.bmp`（当前工作目录）
+  - `P`：模拟单击电源键，进入息屏休眠
 - 自动演示/截图（仅 SDL 后端支持）：`--shot out.bmp --delay 4000`，
   以及 `--key space@3500`、`--tap x,y@5000`（可重复，时间单位 ms）。
 
@@ -75,8 +76,8 @@ SDL_VIDEODRIVER=dummy ./simulator/build/ai_speaker_sim --shot clock.bmp --delay 
 - 电量固定 86% 未充电；闹钟、日历、亮度等页面逻辑是真实 UI 代码。
 - OTA：模拟当前版本 `2612151203`，点检查更新约 0.9s 后显示新版本 `2612151300`，
   点下载约 3.5s 进度到 100% 并进入“正在重启”（对应双备份写入完成）。
-- 空闲息屏：3 分钟无操作自动关背光并停止画面刷新；点击屏幕或按 `Space`（唤醒词）点亮。
-  调试时可在编译参数加 `-DWATCH_IDLE_SCREEN_OFF_MS=2000` 缩短超时。
+- 空闲息屏：3 分钟无操作自动关背光并停止画面刷新，单击电源键（模拟器按 `P`）也可手动息屏；
+  双击屏幕或按 `Space`（唤醒词）点亮。调试时可在编译参数加 `-DWATCH_IDLE_SCREEN_OFF_MS=2000` 缩短超时。
 
 ## 目录说明
 

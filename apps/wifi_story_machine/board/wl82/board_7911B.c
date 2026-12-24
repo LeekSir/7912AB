@@ -994,6 +994,8 @@ void debug_uart_init()
 #define PWR_KEY_ADC_VALID_MIN   2
 #define PWR_KEY_ADC_VALID_MAX   0xfffe
 #define PWR_KEY_RELEASE_CNT     3       /* 3 × 10ms 释放消抖 */
+#define PWR_KEY_CLICK_MIN_MS    30      /* 运行态短按（单击）有效按压范围 */
+#define PWR_KEY_CLICK_MAX_MS    800
 
 /* 低电量保护：20% 自动关机；低电关机后允许再开机，开机 1 分钟内不关机
    （期间 UI 会提示电量低），1 分钟后仍未检测到充电器则再次关机，避免过放。
@@ -1023,6 +1025,9 @@ static volatile u8 power_key_user_off;         /* 用户已关机（USB 供电�
 static u32 power_boot_grace_until;             /* 开机低电保护截止时间戳(ms) */
 static u8  power_low_off_cnt;                  /* 低电未充电确认计数 */
 static u32 power_low_print_ms;                 /* 低电提示日志节流 */
+static volatile u8 power_key_short_click;      /* 1=运行态单击已抬手，待 UI 消费 */
+static u8  power_key_run_release_cnt;          /* 运行态抬手消抖计数 */
+static u32 power_key_release_ms;               /* 运行态首次检测到松开的时刻 */
 
 u32 power_key_adc_value(void)
 {
@@ -1076,6 +1081,16 @@ unsigned char PWR_CTL(unsigned char on_off)
 u8 power_key_is_user_off(void)
 {
     return power_key_user_off;
+}
+
+/* UI 轮询消费：运行态单击电源键（非长按关机）事件 */
+u8 power_key_take_short_click(void)
+{
+    u8 click = power_key_short_click;
+    if (click) {
+        power_key_short_click = 0;
+    }
+    return click;
 }
 
 /* 关机/开机时直接控制背光。按住 S1 时硬件电源仍被按键保持，
@@ -1261,9 +1276,27 @@ static void power_key_scan(void *priv)
             break;
         }
         if (!power_key_is_down()) {
-            power_key_low_active = 0;
+            if (power_key_low_active) {
+                /* 抬手消抖后再判定短按，避免毛刺误触发休眠 */
+                if (power_key_run_release_cnt == 0) {
+                    power_key_release_ms = jiffies_msec();
+                }
+                if (++power_key_run_release_cnt < PWR_KEY_RELEASE_CNT) {
+                    break;
+                }
+                u32 held_ms = power_key_release_ms - power_key_low_start;
+                power_key_low_active = 0;
+                power_key_run_release_cnt = 0;
+                if (held_ms >= PWR_KEY_CLICK_MIN_MS && held_ms < PWR_KEY_CLICK_MAX_MS) {
+                    power_key_short_click = 1;
+                    printf("STORY_BRINGUP: short click -> sleep\r\n");
+                }
+            } else {
+                power_key_run_release_cnt = 0;
+            }
             break;
         }
+        power_key_run_release_cnt = 0;
         if (!power_key_low_active) {
             power_key_low_active = 1;
             power_key_low_start = jiffies_msec();
@@ -1272,6 +1305,8 @@ static void power_key_scan(void *priv)
                按住 S1 时电源仍被按键保持，只断 PB7 要等松手才掉电，
                所以不能等松手才灭屏，否则看起来像没关机 */
             printf("STORY_BRINGUP: power off\r\n");
+            power_key_short_click = 0;
+            power_key_low_active = 0;
             power_key_user_off = 1;
             power_key_display(0);
             PWR_CTL(0);

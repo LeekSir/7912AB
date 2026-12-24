@@ -18,7 +18,6 @@ static lv_ui sim_ui;
 static int  sim_ptr_x;
 static int  sim_ptr_y;
 static bool sim_ptr_down;
-static int  sim_touch_wake_swallow;
 static int  sim_fb_blanked;
 
 static void sim_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_p)
@@ -41,14 +40,7 @@ static void sim_indev_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
     (void)drv;
 
-    if(sim_touch_wake_swallow) {
-        if(!sim_ptr_down) sim_touch_wake_swallow = 0;
-        data->state = LV_INDEV_STATE_RELEASED;
-        return;
-    }
-    if(sim_ptr_down && (watch_ui_screen_is_off() || watch_ui_screen_wake_pending())) {
-        watch_ui_screen_wake();
-        sim_touch_wake_swallow = 1;
+    if(watch_ui_wake_touch_filter(sim_ptr_down ? 1 : 0, sim_ptr_x, sim_ptr_y)) {
         data->state = LV_INDEV_STATE_RELEASED;
         return;
     }
@@ -139,6 +131,10 @@ void sim_handle_hotkey(int key)
         else printf("[SIM] screenshot failed\n");
         break;
     }
+    case 'p':
+        printf("[SIM] power key short click\n");
+        sim_stub_power_key_click();
+        break;
     default:
         break;
     }
