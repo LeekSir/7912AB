@@ -37,6 +37,7 @@
 #include "ui_theme.h"
 #include "ui_speaker.h"
 #include "ai_bg.h"
+#include "alarm_sound.h"
 /* stdbool.h 已把 bool 定义成 _Bool，SDK 的 cpu.h 会再 typedef unsigned char bool，
    必须在包含 SDK 头前定义该宏跳过它 */
 #define BOOL_DEFINE_CONFLICT
@@ -523,6 +524,92 @@ static const char * alarm_rep_names[4] = { "不重复", "工作日", "每天", "
 static const char * ring_names[4]      = { "经典", "轻柔", "清晨", "鸟鸣" };
 static const char * week_cn[7]         = { "一", "二", "三", "四", "五", "六", "日" };
 
+/* 闹钟配置持久化（VM_STORY_ALARM_INDEX）：显式序列化，避免结构体 bool/padding 差异 */
+#define ALARM_CFG_MAGIC     0x5A
+#define ALARM_CFG_VERSION   1
+typedef struct {
+    u8 hh, mm;
+    u8 rep;
+    u8 ring;
+    u8 days;
+    u8 used;
+    u8 on;
+} alarm_rec_t;
+
+typedef struct {
+    u8 magic;
+    u8 version;
+    u8 count;
+    u8 reserved;
+    alarm_rec_t list[ALARM_CNT];
+} alarm_cfg_t;
+
+static int alarm_cfg_valid(const alarm_cfg_t *cfg)
+{
+    if(cfg->magic != ALARM_CFG_MAGIC || cfg->version != ALARM_CFG_VERSION ||
+       cfg->count != ALARM_CNT) {
+        return 0;
+    }
+    for(u8 i = 0; i < ALARM_CNT; i++) {
+        const alarm_rec_t *r = &cfg->list[i];
+        if(r->hh > 23 || r->mm > 59 || r->rep > ALARM_REP_CUSTOM || r->ring >= 4) {
+            return 0;
+        }
+        if(r->used > 1 || r->on > 1) {
+            return 0;
+        }
+        if(r->days & ~0x7F) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void alarm_save_cfg(void)
+{
+    alarm_cfg_t cfg;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.magic   = ALARM_CFG_MAGIC;
+    cfg.version = ALARM_CFG_VERSION;
+    cfg.count   = ALARM_CNT;
+    for(u8 i = 0; i < ALARM_CNT; i++) {
+        cfg.list[i].hh   = alarms[i].hh;
+        cfg.list[i].mm   = alarms[i].mm;
+        cfg.list[i].rep  = alarms[i].rep;
+        cfg.list[i].ring = alarms[i].ring;
+        cfg.list[i].days = alarms[i].days;
+        cfg.list[i].used = alarms[i].used ? 1 : 0;
+        cfg.list[i].on   = alarms[i].on ? 1 : 0;
+    }
+    int n = syscfg_write(VM_STORY_ALARM_INDEX, &cfg, sizeof(cfg));
+    if(n != (int)sizeof(cfg)) {
+        printf("[ALARM] save cfg fail n=%d size=%u\n", n, (unsigned)sizeof(cfg));
+    }
+}
+
+static void alarm_load_cfg(void)
+{
+    alarm_cfg_t cfg;
+
+    memset(&cfg, 0, sizeof(cfg));
+    int n = syscfg_read(VM_STORY_ALARM_INDEX, &cfg, sizeof(cfg));
+    if(n == (int)sizeof(cfg) && alarm_cfg_valid(&cfg)) {
+        for(u8 i = 0; i < ALARM_CNT; i++) {
+            alarms[i].hh   = cfg.list[i].hh;
+            alarms[i].mm   = cfg.list[i].mm;
+            alarms[i].rep  = cfg.list[i].rep;
+            alarms[i].ring = cfg.list[i].ring;
+            alarms[i].days = cfg.list[i].days;
+            alarms[i].used = cfg.list[i].used ? true : false;
+            alarms[i].on   = cfg.list[i].on ? true : false;
+        }
+        printf("[ALARM] cfg loaded (%u)\n", (unsigned)sizeof(cfg));
+    } else {
+        printf("[ALARM] no saved cfg (n=%d), use defaults\n", n);
+    }
+}
+
 static lv_obj_t * scr_alarm;
 static lv_obj_t * scr_alarm_edit;
 static lv_obj_t * scr_ring;
@@ -653,6 +740,7 @@ static void alarm_open(void);
 static void alarm_edit_open(uint8_t idx);
 static void ring_open(void);
 static void alarm_ring_open(void);
+static void alarm_ring_leave(void);
 static void alarm_list_refresh(void);
 static void act_alarm(void);
 static void music_open(void);
@@ -1158,6 +1246,12 @@ static void boot_done_cb(lv_timer_t * t)
 
     /* 开机动画结束、系统已稳定：这时再确保本地 KWS 已启动（对齐旧豆包页时序） */
     kws_ensure_open();
+
+    /* 开机动画期间闹钟已到点抢屏：不要切回表盘打断响铃 */
+    if(lv_scr_act() == scr_alarm_ring) {
+        printf("WATCH_UI: boot done while alarm ringing, keep alarm screen\n");
+        return;
+    }
 
     /* 上次点了「重新配网」：旧配网信息已清空，开机直接进扫描页 */
     {
@@ -1733,6 +1827,7 @@ static void clock_tick_cb(lv_timer_t * t)
                 alarm_ring_idx = (uint8_t)i;
                 if(a->rep == ALARM_REP_NONE) {      /* 不重复：响一次自动关 */
                     a->on = false;
+                    alarm_save_cfg();
                     alarm_list_refresh();
                 }
                 alarm_ring_open();
@@ -3176,6 +3271,7 @@ static void factory_reset_task(void *priv)
     syscfg_write(CFG_JD_BOT_ID, &bot_zero, 1);
 
     factory_clear_syscfg(VM_HTTP_SINGLE_UPDATE_URL, 512);
+    factory_clear_syscfg(VM_STORY_ALARM_INDEX, sizeof(alarm_cfg_t));
     factory_clear_syscfg(VM_UPG_INDEX, 64);
     for(u16 id = VM_FLASH_BREAKPOINT_INDEX; id <= VM_USB1_BREAKPOINT_INDEX; id++) {
         factory_clear_syscfg(id, 64);
@@ -8177,6 +8273,7 @@ static void alarm_row_sw_cb(lv_event_t * e)
     const uint8_t i = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
     if(i >= ALARM_CNT) return;
     alarms[i].on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+    alarm_save_cfg();
 
     /* 必须整体刷新：ui_st.alarm_on / 设置页计数 / 表盘小闹钟图标
      * 都依赖「是否还有开启的闹钟」，只改这一行会留下旧状态。 */
@@ -8372,6 +8469,7 @@ static void alarm_save_cb(lv_event_t * e)
     alarms[slot].days = ed_days;
     alarms[slot].used = true;
     alarms[slot].on   = ed_on;
+    alarm_save_cfg();
 
     alarm_list_refresh();
     toast_show("闹钟已保存");
@@ -8678,6 +8776,7 @@ static void ring_open(void)
 /* ---------------- 11.4 到点响铃 ---------------- */
 static void alarm_ring_leave(void)
 {
+    alarm_sound_stop();
     if(alarm_snooze_tmr) {
         lv_timer_del(alarm_snooze_tmr);
         alarm_snooze_tmr = NULL;
@@ -8698,7 +8797,8 @@ static void alarm_ring_stop_cb(lv_event_t * e)
 
 static void alarm_snooze_fire_cb(lv_timer_t * t)
 {
-    (void)t;
+    /* lv_timer_create 默认是周期定时器，这里必须删掉自己，否则每 60s 永远重响 */
+    lv_timer_del(t);
     alarm_snooze_tmr = NULL;
     alarm_ring_open();
 }
@@ -8721,12 +8821,26 @@ static void alarm_ring_open(void)
     watch_ui_screen_wake();
 
     alarm_ring_prev = lv_scr_act();
-    mus_playing = false;                     /* 闹钟优先级最高：抢占播放 */
+    if(alarm_ring_prev == scr_boot) alarm_ring_prev = NULL;   /* 开机中响铃，结束后回表盘 */
+    /* 闹钟优先级最高：暂停蓝牙音乐，避免与铃声叠加 */
+    if(ui_st.src == UI_SRC_BT && mus_playing && get_total_connect_dev() > 0) {
+        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
+        if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
+    }
+    mus_playing = false;
 
     alarm_t * a = &alarms[alarm_ring_idx < ALARM_CNT ? alarm_ring_idx : 0];
     if(alarm_ring_time_lbl) lv_label_set_text_fmt(alarm_ring_time_lbl, "%02d:%02d", a->hh, a->mm);
     if(alarm_ring_sub_lbl)
         lv_label_set_text_fmt(alarm_ring_sub_lbl, "%s · %s", alarm_rep_names[a->rep], ring_names[a->ring]);
+
+    /* 播放内置合成铃声（循环到停止/稍后再响）；音量用系统音量并保底 20 */
+    {
+        u8 ring = (a->ring < 4) ? a->ring : 0;
+        u8 vol  = ui_st.vol;
+        if(vol < 20) vol = 20;
+        alarm_sound_play(ring, vol);
+    }
 
     lv_scr_load_anim(scr_alarm_ring, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
 }
@@ -10157,6 +10271,9 @@ static void wake_poll_cb(lv_timer_t * t)
     if(power_key_is_user_off()) {
         if(!screen_user_off_seen) {
             screen_user_off_seen = 1;
+            /* 关机时若正在闹钟响铃：停铃声、退掉响铃页，重新开机回原页面 */
+            if(lv_scr_act() == scr_alarm_ring) alarm_ring_leave();
+            else                                alarm_sound_stop();
             screen_enter_off();
         }
     } else if(screen_user_off_seen) {
@@ -10398,6 +10515,8 @@ void watch_ui_init(lv_ui * ui)
                    st.year, st.month, st.day, st.hour, st.min, st.sec);
         }
     }
+
+    alarm_load_cfg();
 
     build_boot_screen();
     build_clock_screen();

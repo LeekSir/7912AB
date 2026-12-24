@@ -18,6 +18,7 @@ UI_FILES = [
     "watch_ui.c",
     "ui_speaker.c",
     "ui_speaker.h",
+    "alarm_sound.h",
     "ui_theme.h",
     "custom.h",
     "lv_font_watch_20.c",

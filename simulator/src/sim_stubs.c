@@ -320,6 +320,23 @@ u8 power_key_take_short_click(void)
     return v;
 }
 
+/* 闹钟铃声桩：记录当前播放的铃声编号并打印日志 */
+static int sim_alarm_ring = -1;
+int alarm_sound_play(uint8_t ring_id, uint8_t volume)
+{
+    sim_alarm_ring = ring_id;
+    printf("[SIM] alarm sound play ring=%u vol=%u\n", (unsigned)ring_id, (unsigned)volume);
+    return 0;
+}
+void alarm_sound_stop(void)
+{
+    if (sim_alarm_ring >= 0) {
+        printf("[SIM] alarm sound stop\n");
+    }
+    sim_alarm_ring = -1;
+}
+int alarm_sound_is_playing(void) { return sim_alarm_ring >= 0; }
+
 /* ==================== 蓝牙 / 音乐 ==================== */
 static int bt_connected = 1;
 static int bt_playing = 1;

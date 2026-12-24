@@ -275,6 +275,7 @@ typedef enum JL_CONFIG_ERR_TABLE {
 #define    VM_STORY_OTA_REBOOT_MAGIC    0x4F544131 //"OTA1"
 #define    VM_STORY_WIFI_RECONFIG_INDEX 172 //故事机“重新配网”标志（掉电保持）
 #define    VM_STORY_BG_INDEX            173 //故事机主页 AI 表情背景选择（AI_BG_*，掉电保持）
+#define    VM_STORY_ALARM_INDEX         175 //故事机闹钟配置（4 个闹钟，掉电保持）
 
 #define    CFG_PRODUCT_UUID_INDEX       246
 #define    CFG_PRODUCT_SN_INDEX         247
