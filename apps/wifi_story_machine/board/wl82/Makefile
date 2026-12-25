@@ -754,6 +754,7 @@ c_SRC_FILES := \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/ui_speaker.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/ai_bg.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/alarm_sound.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/audio_focus.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/watch_ui.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_cn_16.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_mini_10.c \

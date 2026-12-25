@@ -18,6 +18,8 @@ UI_FILES = [
     "watch_ui.c",
     "ui_speaker.c",
     "ui_speaker.h",
+    "audio_focus.c",
+    "audio_focus.h",
     "alarm_sound.h",
     "ui_theme.h",
     "custom.h",
@@ -25,6 +27,8 @@ UI_FILES = [
     "lv_font_watch_14.c",
     "lv_font_supp_20.c",
     "lv_font_supp_14.c",
+    "lv_font_supp2_20.c",
+    "lv_font_supp2_14.c",
     "lv_font_music_16.c",
     "sunflower_logo.c",
 ]

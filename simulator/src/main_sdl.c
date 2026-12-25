@@ -166,6 +166,7 @@ int main(int argc, char **argv)
                 case SDLK_w:     sim_handle_hotkey('w'); break;
                 case SDLK_s:     sim_handle_hotkey('s'); break;
                 case SDLK_p:     sim_handle_hotkey('p'); break;
+                case SDLK_c:     sim_handle_hotkey('c'); break;
                 default: break;
                 }
                 break;

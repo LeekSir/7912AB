@@ -767,6 +767,7 @@ static void phone_num_play_start(void)
     }
 }
 
+#if !CONFIG_STORY_UI_LVGL_DEMO
 static void phone_ring_play_timer(void *priv)
 {
     struct intent it = {0};
@@ -791,6 +792,7 @@ static void phone_ring_play_start(void)
         __this->phone_timer_id = sys_timeout_add(NULL, phone_ring_play_timer, 1000);
     }
 }
+#endif /* !CONFIG_STORY_UI_LVGL_DEMO */
 
 static void sync_call_volume_timer(void *p)
 {
@@ -843,6 +845,17 @@ static void a2dp_audio_codec_open(void)
 int get_a2dp_drop_frame_timer(void)
 {
     return __this->a2dp_drop_frame_timer;
+}
+
+/* 供 LVGL 通话 UI 查询：来电号码 / 手机是否走带内铃声（带内则本地不再叠加响铃） */
+const char *bt_music_get_income_phone_num(void)
+{
+    return (const char *)__this->income_phone_num;
+}
+
+u8 bt_music_is_inband_ringtone(void)
+{
+    return __this->inband_ringtone ? 1 : 0;
 }
 
 void bt_ble_module_init(void)
@@ -1166,9 +1179,12 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
 #endif
             __this->phone_ring_flag = 1;
             __this->phone_income_flag = 1;
+            /* 新一轮来电：清掉上一次号码，号码事件回来后由 UI 刷新 */
+            __this->income_phone_len = 0;
+            memset(__this->income_phone_num, 0, sizeof(__this->income_phone_num));
 #if BT_PHONE_NUMBER
             phone_num_play_start();
-#else
+#elif !CONFIG_STORY_UI_LVGL_DEMO
             phone_ring_play_start();
 #endif
             user_send_cmd_prepare(USER_CTRL_HFP_CALL_CURRENT, 0, NULL); //发命令获取电话号码
@@ -1181,6 +1197,8 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         lmp_private_esco_suspend_resume(4);
         esco_dump_packet = ESCO_DUMP_PACKET_CALL;
         __this->phone_income_flag = 0;
+        __this->income_phone_len = 0;
+        memset(__this->income_phone_num, 0, sizeof(__this->income_phone_num));
         user_send_cmd_prepare(USER_CTRL_HFP_CALL_CURRENT, 0, NULL); //发命令获取电话号码
         break;
     case BT_STATUS_PHONE_ACTIVE:

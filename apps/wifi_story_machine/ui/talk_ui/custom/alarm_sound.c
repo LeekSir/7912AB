@@ -13,7 +13,7 @@
 
 #define AS_SR               16000       /* 输出采样率 */
 #define AS_FRAMES_PER_MS    (AS_SR / 1000)
-#define AS_RING_CNT         4
+#define AS_RING_CNT         5           /* 4 首闹钟 + 1 首来电铃声 */
 #define AS_OUT_BUF_LEN      4096
 
 /* 64 点正弦表（32767 * sin(2*pi*i/64)） */
@@ -65,14 +65,29 @@ static const as_note_t seq_bird[] = {
     { 3400, 2600, 100 }, { 0,    0, 520 },
 };
 
+/* 来电铃声：传统双音“叮铃铃”节奏（1.3kHz/1.7kHz 快速交替，响 2 组停一拍） */
+static const as_note_t seq_call[] = {
+    { 1300, 1300, 45 }, { 1700, 1700, 45 },
+    { 1300, 1300, 45 }, { 1700, 1700, 45 },
+    { 1300, 1300, 45 }, { 1700, 1700, 45 },
+    { 1300, 1300, 45 }, { 1700, 1700, 45 },
+    { 0,       0, 180 },
+    { 1300, 1300, 45 }, { 1700, 1700, 45 },
+    { 1300, 1300, 45 }, { 1700, 1700, 45 },
+    { 1300, 1300, 45 }, { 1700, 1700, 45 },
+    { 1300, 1300, 45 }, { 1700, 1700, 45 },
+    { 0,       0, 1200 },
+};
+
 static const as_note_t * const as_seqs[AS_RING_CNT] = {
-    seq_classic, seq_gentle, seq_morning, seq_bird,
+    seq_classic, seq_gentle, seq_morning, seq_bird, seq_call,
 };
 static const u16 as_seq_lens[AS_RING_CNT] = {
     sizeof(seq_classic) / sizeof(seq_classic[0]),
     sizeof(seq_gentle)  / sizeof(seq_gentle[0]),
     sizeof(seq_morning) / sizeof(seq_morning[0]),
     sizeof(seq_bird)    / sizeof(seq_bird[0]),
+    sizeof(seq_call)    / sizeof(seq_call[0]),
 };
 
 typedef struct {
@@ -135,8 +150,8 @@ static s16 as_next_sample(void)
         }
 
         u32 env;
-        if (as_ctx.ring == 0 || as_ctx.ring == 3) {
-            /* 蜂鸣/鸟鸣：4ms 淡入，10ms 淡出，中间保持 */
+        if (as_ctx.ring == 0 || as_ctx.ring == 3 || as_ctx.ring == 4) {
+            /* 蜂鸣/鸟鸣/来电铃：4ms 淡入，10ms 淡出，中间保持 */
             const u32 fade_in = 4 * AS_FRAMES_PER_MS;
             const u32 fade_out = 10 * AS_FRAMES_PER_MS;
             if (pos < fade_in) {
@@ -195,6 +210,7 @@ int alarm_sound_play(uint8_t ring_id, uint8_t volume)
     if (ring_id >= AS_RING_CNT) {
         ring_id = 0;
     }
+    /* 来电铃声 4 的谐波/包络与闹钟一致，按 ring 值分派即可 */
     alarm_sound_stop();
 
     memset(&as_ctx, 0, sizeof(as_ctx));

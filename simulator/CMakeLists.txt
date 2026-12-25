@@ -49,6 +49,7 @@ file(GLOB_RECURSE LVGL_SOURCES CONFIGURE_DEPENDS "${LVGL_DIR}/src/*.c")
 set(UI_SOURCES
     "${UI_CUSTOM_DIR}/watch_ui.c"
     "${UI_CUSTOM_DIR}/ui_speaker.c"
+    "${UI_CUSTOM_DIR}/audio_focus.c"
     "${UI_CUSTOM_DIR}/lv_font_watch_20.c"
     "${UI_CUSTOM_DIR}/lv_font_watch_14.c"
     "${UI_CUSTOM_DIR}/lv_font_supp_20.c"

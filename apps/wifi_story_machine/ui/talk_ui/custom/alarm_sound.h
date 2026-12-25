@@ -9,7 +9,8 @@
 
 #include <stdint.h>
 
-/* ring_id: 0=经典 1=轻柔 2=清晨 3=鸟鸣；volume: 0..100 */
+/* ring_id: 0=经典 1=轻柔 2=清晨 3=鸟鸣 4=来电铃声；volume: 0..100 */
+#define ALARM_SOUND_RING_CALL   4
 int  alarm_sound_play(uint8_t ring_id, uint8_t volume);
 void alarm_sound_stop(void);
 int  alarm_sound_is_playing(void);

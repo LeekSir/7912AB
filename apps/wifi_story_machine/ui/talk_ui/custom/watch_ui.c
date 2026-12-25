@@ -38,6 +38,7 @@
 #include "ui_speaker.h"
 #include "ai_bg.h"
 #include "alarm_sound.h"
+#include "audio_focus.h"
 /* stdbool.h 已把 bool 定义成 _Bool，SDK 的 cpu.h 会再 typedef unsigned char bool，
    必须在包含 SDK 头前定义该宏跳过它 */
 #define BOOL_DEFINE_CONFLICT
@@ -83,6 +84,9 @@ extern volatile uint8_t lv_sw_transform_no_aa;
 extern void lcd_bl_pinstate(u8 state);
 extern u8 power_key_is_user_off(void);
 extern u8 power_key_take_short_click(void);
+/* 蓝牙 HFP 通话状态 / 来电信息（bt_music.c） */
+extern const char *bt_music_get_income_phone_num(void);
+extern u8 bt_music_is_inband_ringtone(void);
 
 /*********************
  *      字体 / 图片
@@ -227,6 +231,7 @@ static lv_obj_t *scr_ota;
 static lv_obj_t *scr_photos;
 static lv_obj_t *scr_sw;
 static lv_obj_t *scr_phone;
+static lv_obj_t *scr_call;                 /* 来电/通话全屏页 */
 static lv_obj_t *scr_cc;                   /* 控制中心 */
 static lv_obj_t *scr_notif;                /* 通知中心 */
 #define NOTIF_CNT 2
@@ -371,6 +376,10 @@ static uint32_t    mus_cmd_tick;
 static bool        mus_ducking;                      /* AI 唤醒压低音量中 */
 static uint8_t     mus_vol_save = 62;                /* ducking 前的音量 */
 static bool        mus_playing = true;
+/* 音频焦点：音乐（蓝牙/在线/后续 SD）的焦点持有与暂停恢复状态 */
+static uint8_t     music_focus_held;                 /* 1=已请求 AUDIO_FOCUS_MUSIC */
+static uint8_t     music_focus_paused;               /* 1=被高优先级暂停，释放后恢复 */
+static uint32_t    music_focus_grace_until;          /* 恢复后等待手机回传播放态的时间戳 */
 static int32_t     mus_pos = 0;                      /* 已播秒数 */
 #define MUS_LEN 213
 static int32_t     mus_total = 0;                    /* 当前曲目总秒数（0=未拿到，蓝牙显示 --:--） */
@@ -398,7 +407,7 @@ static lv_timer_t *ai_auto_tmr;                      /* 三态自动推进 */
 static lv_obj_t *  ai_prev;                          /* 唤醒前的页面 */
 static uint8_t     ai_state;
 static uint32_t    ai_color = 0x0A84FF;              /* 当前平台主色 */
-static bool        ai_ducked;                        /* 是否压低了音乐 */
+static uint8_t     ai_preempted;                     /* 1=被闹钟打断，等 agent 回空闲中 */
 
 /* AI 平台：豆包 / 千问（京东暂时屏蔽），点顶部芯片即时切换 */
 #define AI_PLATFORM_CNT 2
@@ -647,6 +656,20 @@ static uint32_t   alarm_warn_tick;                   /* 上次「即将响铃」
 static lv_obj_t * alarm_ring_prev;                   /* 响铃前所在页面，停止后回去 */
 static lv_timer_t *alarm_snooze_tmr;                 /* 「稍后再响」一次性定时器 */
 static lv_obj_t * alarm_add_row;                     /* 列表底部「新增闹钟」 */
+static uint8_t    alarm_ringing;                     /* 1=闹钟音/页正在响 */
+static int8_t     alarm_pending_after_call = -1;     /* 通话中到点的闹钟，挂断后补响 */
+
+/* ---- 蓝牙 HFP 来电 / 通话 ---- */
+static lv_obj_t * call_title_lbl;
+static lv_obj_t * call_state_lbl;
+static lv_obj_t * call_num_lbl;
+static lv_obj_t * call_reject_btn;
+static lv_obj_t * call_reject_lbl;
+static lv_obj_t * call_answer_btn;
+static lv_obj_t * call_answer_lbl;
+static lv_obj_t * call_prev_scr;                     /* 来电前页面，挂断/拒接后返回 */
+static uint8_t    call_last_status = BT_CALL_HANGUP;
+static uint8_t    call_ringing;                      /* 1=本地来电铃声正在播放 */
 
 /* ---- 日期与时间设置 ---- */
 static lv_obj_t * dt_val_lbl[5];                     /* 年/月/日/时/分 */
@@ -691,6 +714,12 @@ static void build_ota_screen(void);
 static void build_photos_screen(void);
 static void build_sw_screen(void);
 static void build_phone_screen(void);
+static void build_call_screen(void);
+static void call_poll_cb(lv_timer_t * t);
+static void call_ui_refresh(void);
+static void call_ringtone_start(void);
+static void call_ringtone_stop(void);
+static void alarm_abort_for_call(void);
 static void photos_open(void);
 static void sw_open(void);
 static void phone_open(void);
@@ -713,6 +742,9 @@ static void wifi_connect_start(void);
 static void wifi_status_poll_cb(lv_timer_t * t);
 static void ai_kws_suspend(void);
 static void ai_kws_resume(void);
+static void ai_preempt_for_alarm(void);
+static void ai_preempt_for_call(void);
+static void music_focus_sync(void);
 static void ota_state_apply(void);
 static void ota_begin_check(void);
 static void ota_begin_download(void);
@@ -1248,8 +1280,9 @@ static void boot_done_cb(lv_timer_t * t)
     kws_ensure_open();
 
     /* 开机动画期间闹钟已到点抢屏：不要切回表盘打断响铃 */
-    if(lv_scr_act() == scr_alarm_ring) {
-        printf("WATCH_UI: boot done while alarm ringing, keep alarm screen\n");
+    /* 开机动画期间闹钟已到点/来电抢屏：不要切回表盘打断 */
+    if(lv_scr_act() == scr_alarm_ring || lv_scr_act() == scr_call) {
+        printf("WATCH_UI: boot done while alarm/call active, keep screen\n");
         return;
     }
 
@@ -1823,6 +1856,15 @@ static void clock_tick_cb(lv_timer_t * t)
 
             if(now == amin && lv_scr_act() != scr_alarm_ring &&
                (alarm_last_fire_tick == 0 || (uint32_t)(lv_tick_get() - alarm_last_fire_tick) > 90000)) {
+                /* 通话中不打断通话，记下待响闹钟，挂断后补响 */
+                if(get_call_status() != BT_CALL_HANGUP ||
+                   audio_focus_top() == AUDIO_FOCUS_CALL) {
+                    if(alarm_pending_after_call < 0) {
+                        alarm_pending_after_call = (int8_t)i;
+                        printf("[ALARM] call active, defer idx=%d\n", i);
+                    }
+                    break;
+                }
                 alarm_last_fire_tick = lv_tick_get();
                 alarm_ring_idx = (uint8_t)i;
                 if(a->rep == ALARM_REP_NONE) {      /* 不重复：响一次自动关 */
@@ -4726,6 +4768,7 @@ static void music_enter(ui_src_t src)
         mus_total = MUS_LEN;
         mus_refresh();
     }
+    music_focus_sync();
 }
 
 /* 蓝牙连接状态变化（配对 / 设置页 / 手机侧断开时调用） */
@@ -4734,9 +4777,17 @@ void watch_ui_bt_state(bool connected)
     ui_st.bt_ok = connected;
     speaker_statusbar_refresh();
 
-    /* 蓝牙源播放中被断开：自动回待机主页 */
-    if(!connected && lv_scr_act() == scr_music && ui_st.src == UI_SRC_BT) {
-        lv_scr_load(scr_clock);
+    /* 蓝牙源播放中被断开：停止音乐焦点并自动回待机主页 */
+    if(!connected && ui_st.src == UI_SRC_BT) {
+        mus_playing = false;
+        music_focus_paused = 0;
+        if(music_focus_held) {
+            music_focus_held = 0;
+            audio_focus_release(AUDIO_FOCUS_MUSIC);
+        }
+        if(lv_scr_act() == scr_music) {
+            lv_scr_load(scr_clock);
+        }
     }
     /* 解除配对过程中的断开不要弹“蓝牙已断开”，最终由完成提示统一告知 */
     if(!bt_unpair_busy) {
@@ -4766,6 +4817,209 @@ void watch_ui_music_duck(bool on)
     }
     if(ui_st.src == UI_SRC_BT) {
         bt_music_set_volume(ui_st.vol);     /* 蓝牙音源把压低后的音量同步给手机 */
+    }
+    /* 后续 SD 本地播放器在这里按 ui_st.vol 同步解码音量 */
+}
+
+/* ---------------- 音频焦点：音乐暂停/恢复/压低 ---------------- */
+static int music_is_playing_now(void)
+{
+    if(!mus_playing) {
+        return 0;
+    }
+    if(ui_st.src == UI_SRC_BT && get_total_connect_dev() <= 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static int music_focus_active(void)
+{
+    return music_focus_held || music_focus_paused || music_is_playing_now();
+}
+
+/* 高优先级（闹钟等）抢占时暂停正在播放的音乐；若手机侧在闹钟期间又播放，会再次暂停 */
+static void music_pause_for_focus(void)
+{
+    int playing = music_is_playing_now();
+
+    if(playing) {
+        if(ui_st.src == UI_SRC_BT) {
+            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
+            mus_cmd_pending = 1;
+            mus_cmd_target  = 0;
+            mus_cmd_tick    = lv_tick_get();
+        }
+        /* 在线/后续 SD：在此调用对应播放器的暂停接口 */
+        printf("[AUDIO_FOCUS] pause music\n");
+    }
+
+    if(!music_focus_paused) {
+        music_focus_paused = 1;
+        if(!music_focus_held) {
+            music_focus_held = 1;
+            audio_focus_request(AUDIO_FOCUS_MUSIC);
+        }
+    }
+    if(mus_playing) {
+        mus_playing = false;
+        if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
+    }
+}
+
+/* 高优先级释放后恢复被暂停的音乐；若此时还有 AI 焦点，随后会被压低音量 */
+static void music_resume_from_focus(void)
+{
+    if(!music_focus_paused) {
+        return;
+    }
+    music_focus_paused = 0;
+
+    if(power_key_is_user_off()) {
+        if(music_focus_held) {
+            music_focus_held = 0;
+            audio_focus_release(AUDIO_FOCUS_MUSIC);
+        }
+        return;
+    }
+    music_focus_grace_until = lv_tick_get() + 1500;
+
+    if(ui_st.src == UI_SRC_BT) {
+        if(get_total_connect_dev() > 0) {
+            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PLAY, 0, NULL);
+            mus_cmd_pending = 1;
+            mus_cmd_target  = 1;
+            mus_cmd_tick    = lv_tick_get();
+            mus_bt_pos_tick = lv_tick_get();
+            mus_playing = true;
+            if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PAUSE);
+            printf("[AUDIO_FOCUS] resume music (BT)\n");
+        } else {
+            mus_playing = false;
+            if(music_focus_held) {
+                music_focus_held = 0;
+                audio_focus_release(AUDIO_FOCUS_MUSIC);
+            }
+        }
+    } else {
+        /* 在线/后续 SD：在此调用对应播放器的恢复接口 */
+        mus_playing = true;
+        printf("[AUDIO_FOCUS] resume music\n");
+    }
+}
+
+/* 根据当前是否在播同步 MUSIC 焦点；AI 占用焦点时新开始的音乐自动压低 */
+static void music_focus_sync(void)
+{
+    audio_focus_owner_t top = audio_focus_top();
+
+    if(top == AUDIO_FOCUS_ALARM || top == AUDIO_FOCUS_CALL) {
+        if(music_is_playing_now()) {
+            music_pause_for_focus();
+        }
+        return;
+    }
+    if(music_focus_paused) {
+        return;
+    }
+
+    if(music_is_playing_now()) {
+        if(!music_focus_held) {
+            music_focus_held = 1;
+            audio_focus_request(AUDIO_FOCUS_MUSIC);
+            top = audio_focus_top();
+        }
+        if(top == AUDIO_FOCUS_AI && !mus_ducking) {
+            watch_ui_music_duck(true);
+        }
+    } else if(music_focus_held) {
+        if((int32_t)(music_focus_grace_until - lv_tick_get()) < 0) {
+            music_focus_held = 0;
+            audio_focus_release(AUDIO_FOCUS_MUSIC);
+        }
+    }
+}
+
+static void watch_ui_audio_focus_cb(audio_focus_owner_t top,
+                                    audio_focus_owner_t old, void *priv)
+{
+    (void)priv;
+    printf("[AUDIO_FOCUS] %d -> %d\n", (int)old, (int)top);
+
+    if(top == AUDIO_FOCUS_CALL) {
+        /* 来电/通话最高优先级：打断闹钟、停 AI/麦、暂停音乐 */
+        alarm_abort_for_call();
+        ai_preempt_for_call();
+        music_pause_for_focus();
+        return;
+    }
+    if(top == AUDIO_FOCUS_ALARM) {
+        ai_preempt_for_alarm();
+        music_pause_for_focus();
+        return;
+    }
+    if((old == AUDIO_FOCUS_ALARM || old == AUDIO_FOCUS_CALL) &&
+       !(old == AUDIO_FOCUS_CALL && alarm_pending_after_call >= 0)) {
+        music_resume_from_focus();
+    }
+    if(old == AUDIO_FOCUS_CALL && top != AUDIO_FOCUS_ALARM) {
+        ai_kws_resume();
+    }
+    if(top == AUDIO_FOCUS_AI) {
+        if(music_focus_active()) {
+            watch_ui_music_duck(true);
+        }
+    } else if(mus_ducking) {
+        watch_ui_music_duck(false);
+    }
+}
+
+/* 来电抢占正在响的闹钟：停声、清稍后响定时器、释放 ALARM 焦点（CALL 仍为最高） */
+static void alarm_abort_for_call(void)
+{
+    if(!alarm_ringing && lv_scr_act() != scr_alarm_ring) {
+        return;
+    }
+    alarm_sound_stop();
+    alarm_ringing = 0;
+    if(alarm_snooze_tmr) {
+        lv_timer_del(alarm_snooze_tmr);
+        alarm_snooze_tmr = NULL;
+    }
+    if(call_prev_scr == NULL || call_prev_scr == scr_alarm_ring) {
+        lv_obj_t * prev = alarm_ring_prev;
+        if(prev == scr_boot) prev = NULL;
+        call_prev_scr = prev;
+    }
+    alarm_ring_prev = NULL;
+    audio_focus_release(AUDIO_FOCUS_ALARM);
+    printf("[CALL] preempt alarm\n");
+}
+
+/* 本地来电铃声：手机不走带内铃声时才播，避免双重响铃 */
+static void call_ringtone_start(void)
+{
+    if(call_ringing) {
+        return;
+    }
+    if(bt_music_is_inband_ringtone()) {
+        printf("[CALL] inband ringtone, skip local ring\n");
+        return;
+    }
+    u8 vol = mus_ducking ? mus_vol_save : ui_st.vol;
+    if(vol < 30) vol = 30;
+    if(alarm_sound_play(ALARM_SOUND_RING_CALL, vol) == 0) {
+        call_ringing = 1;
+        printf("[CALL] local ringtone start\n");
+    }
+}
+
+static void call_ringtone_stop(void)
+{
+    if(call_ringing) {
+        alarm_sound_stop();
+        call_ringing = 0;
+        printf("[CALL] local ringtone stop\n");
     }
 }
 
@@ -4926,6 +5180,7 @@ static void bt_status_poll_cb(lv_timer_t * t)
     }
 
     mus_bt_sync();      /* 250ms：播放页平滑同步 AVRCP 状态/歌名/进度/音量 */
+    music_focus_sync(); /* 后台蓝牙播放/暂停也要同步给音频焦点 */
     /* 配对页/蓝牙页文字保持原 500ms 节奏，避免无谓的 snprintf/比较翻倍 */
     if ((++poll_div & 1) == 0) {
         bt_status_text_refresh();   /* 远端设备名可能稍后到，文字变了才刷 */
@@ -5627,7 +5882,8 @@ static void wifi_reconfig_all(void)
     ai_kws_suspend();
     ai_real = 0;
     ai_state = AI_IDLE;
-    if(ai_ducked) { watch_ui_music_duck(false); ai_ducked = false; }
+    ai_preempted = 0;
+    audio_focus_release(AUDIO_FOCUS_AI);
     ai_prev = NULL;
     ai_open_pending = 0;
 
@@ -6869,6 +7125,7 @@ static void mus_play_cb(lv_event_t * e)
         mus_bt_req_schedule(350);
     }
     mus_playing = target;
+    music_focus_sync();
     if(mus_play_sym) {
         lv_label_set_text(mus_play_sym, mus_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
     }
@@ -6955,6 +7212,7 @@ static void mus_bt_sync(void)
     }
     if(playing != mus_playing) {
         mus_playing = playing;
+        music_focus_sync();
         if(mus_play_sym) {
             lv_label_set_text(mus_play_sym, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
         }
@@ -8191,6 +8449,186 @@ static void build_phone_screen(void)
     phone_refresh();
 }
 
+/* ---------------- 10.4 来电 / HFP 通话全屏页 ---------------- */
+static void call_answer_cb(lv_event_t * e)
+{
+    (void)e;
+    if(get_call_status() == BT_CALL_INCOMING) {
+        user_send_cmd_prepare(USER_CTRL_HFP_CALL_ANSWER, 0, NULL);
+    }
+}
+
+static void call_hangup_cb(lv_event_t * e)
+{
+    (void)e;
+    if(get_call_status() != BT_CALL_HANGUP) {
+        user_send_cmd_prepare(USER_CTRL_HFP_CALL_HANGUP, 0, NULL);
+    }
+}
+
+static void call_ui_refresh(void)
+{
+    if(scr_call == NULL) return;
+
+    u8 st = (get_total_connect_dev() > 0) ? get_call_status() : BT_CALL_HANGUP;
+    if(st == BT_CALL_HANGUP) return;
+
+    const bool incoming = (st == BT_CALL_INCOMING);
+    const char *state = "来电";
+    if(st == BT_CALL_OUTGOING) state = "正在连接";
+    else if(st == BT_CALL_ACTIVE || st == BT_CALL_ALERT) state = "通话中";
+    if(call_state_lbl) label_set_text_if_changed(call_state_lbl, state);
+
+    const char *num = bt_music_get_income_phone_num();
+    if(num == NULL || num[0] == '\0') num = "未知号码";
+    if(call_num_lbl) label_set_text_if_changed(call_num_lbl, num);
+
+    if(call_answer_btn) {
+        if(incoming) lv_obj_clear_flag(call_answer_btn, LV_OBJ_FLAG_HIDDEN);
+        else         lv_obj_add_flag(call_answer_btn, LV_OBJ_FLAG_HIDDEN);
+    }
+    if(call_reject_lbl) label_set_text_if_changed(call_reject_lbl, incoming ? "拒绝" : "断开");
+    if(call_reject_btn) {
+        if(incoming) lv_obj_align(call_reject_btn, LV_ALIGN_BOTTOM_LEFT, 36, -18);
+        else         lv_obj_align(call_reject_btn, LV_ALIGN_BOTTOM_MID, 0, -18);
+    }
+}
+
+static void call_screen_show(void)
+{
+    if(scr_call == NULL) return;
+    call_ui_refresh();
+    if(lv_scr_act() != scr_call) {
+        /* 来电要立刻显示并配合息屏首帧亮屏，直接切屏不做转场动画 */
+        lv_scr_load(scr_call);
+    }
+}
+
+static void call_screen_hide(uint8_t animated)
+{
+    if(lv_scr_act() != scr_call) {
+        call_prev_scr = NULL;
+        return;
+    }
+    lv_obj_t * dst = scr_clock;
+    if(call_prev_scr && lv_obj_is_valid(call_prev_scr)) dst = call_prev_scr;
+    call_prev_scr = NULL;
+    if(dst == scr_phone) phone_refresh();
+    if(animated) lv_scr_load_anim(dst, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
+    else         lv_scr_load(dst);
+}
+
+static void build_call_screen(void)
+{
+    scr_call = lv_obj_create(NULL);
+    lv_obj_remove_style_all(scr_call);
+    lv_obj_set_style_bg_color(scr_call, C_BG, 0);
+    lv_obj_set_style_bg_opa(scr_call, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(scr_call, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(scr_call, LV_OBJ_FLAG_CLICKABLE);
+
+    make_glow(scr_call, 148 - 70, 82 - 70, 140, 0x30D158, 0x0F4F22, 20);
+    speaker_statusbar(scr_call);
+
+    call_title_lbl = lv_label_create(scr_call);
+    lv_obj_set_style_text_font(call_title_lbl, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(call_title_lbl, C_SUB, 0);
+    lv_label_set_text(call_title_lbl, "蓝牙通话");
+    lv_obj_align(call_title_lbl, LV_ALIGN_TOP_MID, 0, 8);
+
+    call_state_lbl = lv_label_create(scr_call);
+    lv_obj_set_style_text_font(call_state_lbl, &lv_font_watch_20, 0);
+    lv_obj_set_style_text_color(call_state_lbl, C_WHITE, 0);
+    lv_label_set_text(call_state_lbl, "来电");
+    lv_obj_align(call_state_lbl, LV_ALIGN_TOP_MID, 0, 48);
+
+    call_num_lbl = lv_label_create(scr_call);
+    lv_obj_set_style_text_font(call_num_lbl, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(call_num_lbl, C_SUB, 0);
+    lv_label_set_text(call_num_lbl, "未知号码");
+    lv_obj_align(call_num_lbl, LV_ALIGN_TOP_MID, 0, 92);
+
+    call_reject_btn = simple_pill_btn(scr_call, "拒绝", 0, 0, 100, 32,
+                                      call_hangup_cb, &call_reject_lbl);
+    lv_obj_set_style_bg_color(call_reject_btn, lv_color_hex(0xFF453A), 0);
+    lv_obj_set_style_border_width(call_reject_btn, 0, 0);
+    lv_obj_align(call_reject_btn, LV_ALIGN_BOTTOM_LEFT, 36, -18);
+
+    call_answer_btn = simple_pill_btn(scr_call, "接听", 0, 0, 100, 32,
+                                      call_answer_cb, &call_answer_lbl);
+    lv_obj_set_style_bg_color(call_answer_btn, lv_color_hex(0x30D158), 0);
+    lv_obj_set_style_border_width(call_answer_btn, 0, 0);
+    lv_obj_align(call_answer_btn, LV_ALIGN_BOTTOM_RIGHT, -36, -18);
+}
+
+static void call_poll_cb(lv_timer_t * t)
+{
+    (void)t;
+    /* 用户已关机（USB 供电）时按无通话处理：不亮屏、不响铃 */
+    u8 st = (get_total_connect_dev() > 0 && !power_key_is_user_off())
+                ? get_call_status() : BT_CALL_HANGUP;
+
+    if(st == call_last_status) {
+        if(st != BT_CALL_HANGUP && lv_scr_act() == scr_call) {
+            call_ui_refresh();
+        }
+        return;
+    }
+
+    u8 old = call_last_status;
+    call_last_status = st;
+    printf("[CALL] status %u -> %u\n", (unsigned)old, (unsigned)st);
+
+    if(st == BT_CALL_HANGUP) {
+        call_ringtone_stop();
+        if(audio_focus_has(AUDIO_FOCUS_CALL)) {
+            audio_focus_release(AUDIO_FOCUS_CALL);
+        }
+        int pending = alarm_pending_after_call;
+        alarm_pending_after_call = -1;
+        if(pending >= 0) {
+            /* 通话结束，补响通话期间被推迟的闹钟 */
+            call_screen_hide(0);
+            alarm_ring_idx = (uint8_t)pending;
+            alarm_t *a = &alarms[alarm_ring_idx];
+            if(a->rep == ALARM_REP_NONE) {
+                a->on = false;
+                alarm_save_cfg();
+                alarm_list_refresh();
+            }
+            alarm_last_fire_tick = lv_tick_get();
+            alarm_ring_open();
+        } else {
+            call_screen_hide(1);
+        }
+        return;
+    }
+
+    /* 进入来电/拨号/通话态：记录返回页，点亮屏幕，获取 CALL 焦点 */
+    if(old == BT_CALL_HANGUP) {
+        if(lv_scr_act() == scr_alarm_ring) {
+            call_prev_scr = alarm_ring_prev;
+            if(call_prev_scr == scr_boot) call_prev_scr = NULL;
+        } else if(lv_scr_act() != scr_call) {
+            call_prev_scr = lv_scr_act();
+            if(call_prev_scr == scr_boot) call_prev_scr = NULL;
+        }
+    }
+    watch_ui_screen_wake();
+
+    if(st == BT_CALL_INCOMING) {
+        audio_focus_request(AUDIO_FOCUS_CALL);
+        if(audio_focus_top() == AUDIO_FOCUS_CALL) {
+            call_ringtone_start();
+        }
+        call_screen_show();
+    } else {
+        call_ringtone_stop();
+        audio_focus_request(AUDIO_FOCUS_CALL);
+        call_screen_show();
+    }
+}
+
 /**********************
  *   11. 闹钟：列表 / 编辑 / 铃声 / 响铃
  **********************/
@@ -8777,6 +9215,8 @@ static void ring_open(void)
 static void alarm_ring_leave(void)
 {
     alarm_sound_stop();
+    alarm_ringing = 0;
+    audio_focus_release(AUDIO_FOCUS_ALARM);
     if(alarm_snooze_tmr) {
         lv_timer_del(alarm_snooze_tmr);
         alarm_snooze_tmr = NULL;
@@ -8816,29 +9256,38 @@ static void alarm_ring_open(void)
     if(scr_alarm_ring == NULL) return;
     /* USB 供电下用户长按关机后不弹闹钟界面（否则黑屏且触摸被吞，无法操作） */
     if(power_key_is_user_off()) return;
+    /* 通话中不打断通话：记下当前闹钟，挂断后补响 */
+    if(get_call_status() != BT_CALL_HANGUP || audio_focus_top() == AUDIO_FOCUS_CALL) {
+        alarm_pending_after_call = (int8_t)alarm_ring_idx;
+        printf("[ALARM] call active, defer alarm idx=%d\n", alarm_ring_idx);
+        return;
+    }
 
     /* 闹钟到点/稍后再响：息屏状态下也自动点亮屏幕 */
     watch_ui_screen_wake();
 
     alarm_ring_prev = lv_scr_act();
     if(alarm_ring_prev == scr_boot) alarm_ring_prev = NULL;   /* 开机中响铃，结束后回表盘 */
-    /* 闹钟优先级最高：暂停蓝牙音乐，避免与铃声叠加 */
-    if(ui_st.src == UI_SRC_BT && mus_playing && get_total_connect_dev() > 0) {
-        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
+
+    /* 闹钟最高优先级：获取音频焦点，自动停止 AI 播报/收音并暂停音乐 */
+    audio_focus_request(AUDIO_FOCUS_ALARM);
+    if(!music_focus_paused && mus_playing) {
+        mus_playing = false;
         if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
     }
-    mus_playing = false;
 
     alarm_t * a = &alarms[alarm_ring_idx < ALARM_CNT ? alarm_ring_idx : 0];
     if(alarm_ring_time_lbl) lv_label_set_text_fmt(alarm_ring_time_lbl, "%02d:%02d", a->hh, a->mm);
     if(alarm_ring_sub_lbl)
         lv_label_set_text_fmt(alarm_ring_sub_lbl, "%s · %s", alarm_rep_names[a->rep], ring_names[a->ring]);
 
-    /* 播放内置合成铃声（循环到停止/稍后再响）；音量用系统音量并保底 20 */
+    /* 播放内置合成铃声（循环到停止/稍后再响）；音量用系统音量并保底 30，
+       注意 AI duck 时 ui_st.vol 是压低后的值，闹钟要用 saved 的原始音量 */
     {
         u8 ring = (a->ring < 4) ? a->ring : 0;
-        u8 vol  = ui_st.vol;
-        if(vol < 20) vol = 20;
+        u8 vol  = mus_ducking ? mus_vol_save : ui_st.vol;
+        if(vol < 30) vol = 30;
+        alarm_ringing = 1;
         alarm_sound_play(ring, vol);
     }
 
@@ -9264,6 +9713,46 @@ static void ai_voice_back_to_idle(void)
     ai_kws_resume();
 }
 
+/* 闹钟抢占 AI：停止当前收音/播报并回到 idle，页面保留在闹钟后面 */
+static void ai_preempt_for_alarm(void)
+{
+    if(!ai_real) {
+        return;
+    }
+    if(ai_state == AI_IDLE && !ai_talking && !ai_listen_beep) {
+        return;
+    }
+    if(ai_auto_tmr) {
+        lv_timer_del(ai_auto_tmr);
+        ai_auto_tmr = NULL;
+    }
+    story_voice_stop_talk();
+    ai_talking = 0;
+    ai_listen_beep = 0;
+    ai_preempted = 1;
+    ai_set_state(AI_IDLE);
+    ai_kws_resume();
+    printf("[AUDIO_FOCUS] preempt AI -> idle\n");
+}
+
+/* 来电/通话抢占 AI：停当前轮并挂起 KWS，避免和 SCO 通话抢占 MIC0 */
+static void ai_preempt_for_call(void)
+{
+    if(ai_real && (ai_state != AI_IDLE || ai_talking || ai_listen_beep)) {
+        if(ai_auto_tmr) {
+            lv_timer_del(ai_auto_tmr);
+            ai_auto_tmr = NULL;
+        }
+        story_voice_stop_talk();
+        ai_talking = 0;
+        ai_listen_beep = 0;
+        ai_preempted = 1;
+        ai_set_state(AI_IDLE);
+        printf("[AUDIO_FOCUS] preempt AI for call\n");
+    }
+    ai_kws_suspend();
+}
+
 /* 从静止等待进入「听」：挂起 KWS、激活云端 agent，就绪后自动开麦。
    with_beep=1（唤醒词触发）时开麦前先播本地“叮咚”提示音，和旧豆包页一致。 */
 static void ai_request_listen(uint8_t with_beep)
@@ -9334,6 +9823,21 @@ static void ai_voice_poll_cb(lv_timer_t * t)
     if (!ai_real) {
         return;
     }
+    if(audio_focus_top() == AUDIO_FOCUS_ALARM ||
+       audio_focus_top() == AUDIO_FOCUS_CALL) {
+        return;     /* 闹钟/通话期间不再推进 AI 状态 */
+    }
+    if(ai_preempted) {
+        int st = story_voice_get_state();
+        if(st == STORY_VOICE_STATE_IDLE || st == STORY_VOICE_STATE_READY ||
+           st == STORY_VOICE_STATE_ERROR) {
+            ai_preempted = 0;
+            if(ai_state != AI_IDLE) ai_set_state(AI_IDLE);
+            ai_kws_resume();
+        } else {
+            return;     /* 等 agent 真正停下当前轮，避免状态被拉回「在听/回答」 */
+        }
+    }
 
     switch (story_voice_get_state()) {
     case STORY_VOICE_STATE_CONNECTING:
@@ -9392,7 +9896,8 @@ static void ai_close(void)
 {
     if(ai_auto_tmr) { lv_timer_del(ai_auto_tmr); ai_auto_tmr = NULL; }
     ai_voice_release();
-    if(ai_ducked) { watch_ui_music_duck(false); ai_ducked = false; }
+    ai_preempted = 0;
+    audio_focus_release(AUDIO_FOCUS_AI);
 
     /* 退出对话页统一回到应用页（之前从配网自动进对话时 ai_prev 是 WiFi 页） */
     ai_prev = NULL;
@@ -9405,6 +9910,10 @@ void watch_ui_ai_open(void)
     const uint8_t start_on_open = ai_wake_start;
     ai_wake_start = 0;
 
+    if(get_call_status() != BT_CALL_HANGUP) {
+        speaker_toast("通话中");
+        return;
+    }
     if(ui_st.mic_muted) {
         speaker_toast("麦克风已关闭");     /* 静音时不进收音 */
         return;
@@ -9430,9 +9939,10 @@ void watch_ui_ai_open(void)
     ai_prev = lv_scr_act();
     if(ai_prev == scr_ai) ai_prev = scr_clock;
 
-    /* 音乐播放中被唤醒：ducking，对话结束恢复 */
-    ai_ducked = (ai_prev == scr_music && mus_playing);
-    if(ai_ducked) watch_ui_music_duck(true);
+    /* 请求 AI 音频焦点：无论从哪页唤醒、哪种音乐源在播，都统一压低/接管 */
+    music_focus_sync();
+    audio_focus_request(AUDIO_FOCUS_AI);
+    ai_preempted = 0;
 
     lv_scr_load(scr_ai);
 
@@ -10087,7 +10597,7 @@ static void wshot_cb(lv_timer_t * t)
         /* 阶段 4 验收：Mic 静音 → 只弹 toast，不进对话页 */
         if(ai_auto_tmr) { lv_timer_del(ai_auto_tmr); ai_auto_tmr = NULL; }
         ai_prev = NULL;
-        ai_ducked = false;
+        ai_preempted = 0;
         ui_st.mic_muted = true;
         lv_scr_load(scr_clock);          /* 截图用直接切屏，避免转场动画干扰 */
         if(clock_face[face_idx]) {       /* 停掉表盘弹入动画，落到终态 */
@@ -10289,11 +10799,13 @@ static void wake_poll_cb(lv_timer_t * t)
         }
     }
 
+    const int call_busy = (get_call_status() != BT_CALL_HANGUP);
+
     if(!wake_word_req) {
         /* 升级期间不要重开/恢复 KWS，避免占 CPU 和 MIC */
         if(ota_step_busy()) return;
-        /* 允许 KWS 运行的条件：没静音、没被上层挂起；对话页只在静止等待时跑 */
-        const int kws_can_run = !ui_st.mic_muted && !ai_kws_suspended &&
+        /* 允许 KWS 运行的条件：没静音、没被上层挂起、不在通话中；对话页只在静止等待时跑 */
+        const int kws_can_run = !call_busy && !ui_st.mic_muted && !ai_kws_suspended &&
                                 (act != scr_ai || (ai_real && ai_state == AI_IDLE));
         /* 对齐旧豆包页 wf_wake_poll：空闲时周期性 aisp_resume()（幂等），
            防止被其他模块 suspend 后一直不再开麦。对话页内由 ai_voice_poll_cb 管。 */
@@ -10308,8 +10820,9 @@ static void wake_poll_cb(lv_timer_t * t)
     }
     wake_word_req = 0;
 
-    /* 已关机（USB 供电时 MCU 仍在跑）不响应唤醒；息屏时先点亮屏幕，再进对话/收音 */
+    /* 已关机（USB 供电时 MCU 仍在跑）不响应唤醒；通话中不抢页面/麦克风 */
     if(power_key_is_user_off()) return;
+    if(call_busy) return;
     watch_ui_screen_wake();
 
     if(act == NULL || act == scr_boot || act == scr_alarm_ring || act == scr_ota) return;
@@ -10486,6 +10999,7 @@ static void idle_check_cb(lv_timer_t * t)
 
     /* 以下状态正在进行中，不能息屏；持续重置计时，结束后重新按 3 分钟算 */
     if(act == NULL || act == scr_boot || act == scr_alarm_ring ||
+       get_call_status() != BT_CALL_HANGUP ||
        (d != NULL && d->scr_to_load != NULL) ||     /* 页面切换动画中（prev_scr 被立即切屏打断后可能残留） */
        ota_step_busy() ||
        (act == scr_ai && (ai_state != AI_IDLE || ai_talking))) {
@@ -10504,6 +11018,7 @@ static void idle_check_cb(lv_timer_t * t)
 void watch_ui_init(lv_ui * ui)
 {
     gui = ui;
+    audio_focus_init(watch_ui_audio_focus_cb, NULL);
 
     /* 开机先从 RTC 取时间（上次同步/手动设置会保留）；未校时则保持默认值，
        等连上 WiFi 后由 NTP 任务更新时间。 */
@@ -10540,6 +11055,7 @@ void watch_ui_init(lv_ui * ui)
     build_photos_screen();
     build_sw_screen();
     build_phone_screen();
+    build_call_screen();
     build_alarm_list_screen();
     build_alarm_edit_screen();
     build_ring_screen();
@@ -10572,6 +11088,8 @@ void watch_ui_init(lv_ui * ui)
 
     /* 唤醒词：KWS 回调只置位，这里 100ms 轮询一次（不在 KWS 任务里碰 LVGL） */
     lv_timer_create(wake_poll_cb, 100, NULL);
+    /* 蓝牙 HFP 来电/通话状态全局轮询（250ms） */
+    lv_timer_create(call_poll_cb, 250, NULL);
 
     /* 空闲检测：3 分钟无操作息屏，触摸/唤醒词点亮 */
 #if !WATCH_SHOT && WATCH_IDLE_SCREEN_OFF_ENABLE

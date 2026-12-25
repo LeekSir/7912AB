@@ -362,8 +362,26 @@ static void sim_bt_apply_song(void)
     bt_music_pos_ms = 0;
 }
 
+static int sim_call_status = BT_CALL_HANGUP;
 u8 get_total_connect_dev(void) { return bt_connected ? 1 : 0; }
 u8 get_bt_connect_status(void) { return (bt_connected && bt_playing) ? BT_STATUS_PLAYING_MUSIC : 1; }
+u8 get_call_status(void) { return (u8)sim_call_status; }
+const char *bt_music_get_income_phone_num(void) { return "13800138000"; }
+u8 bt_music_is_inband_ringtone(void) { return 0; }
+
+void sim_stub_call_next(void)
+{
+    if (sim_call_status == BT_CALL_HANGUP) sim_call_status = BT_CALL_INCOMING;
+    else if (sim_call_status == BT_CALL_INCOMING) sim_call_status = BT_CALL_ACTIVE;
+    else sim_call_status = BT_CALL_HANGUP;
+    printf("[SIM_CALL] status -> %d\n", sim_call_status);
+}
+
+void sim_stub_call_set(int st)
+{
+    sim_call_status = st;
+    printf("[SIM_CALL] status -> %d\n", sim_call_status);
+}
 
 void bt_connection_enable(void)
 {
@@ -419,6 +437,18 @@ void user_send_cmd_prepare(int cmd, int param, void *arg)
         song_idx = (song_idx + SONG_CNT - 1) % SONG_CNT;
         sim_bt_apply_song();
         printf("[SIM_BT] PREV -> %s\n", bt_music_title);
+        break;
+    case USER_CTRL_HFP_CALL_ANSWER:
+        sim_call_status = BT_CALL_ACTIVE;
+        printf("[SIM_CALL] ANSWER -> ACTIVE\n");
+        break;
+    case USER_CTRL_HFP_CALL_HANGUP:
+        sim_call_status = BT_CALL_HANGUP;
+        printf("[SIM_CALL] HANGUP\n");
+        break;
+    case USER_CTRL_HFP_CALL_LAST_NO:
+        sim_call_status = BT_CALL_OUTGOING;
+        printf("[SIM_CALL] LAST_NO -> OUTGOING\n");
         break;
     default:
         break;

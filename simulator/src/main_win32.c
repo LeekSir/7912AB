@@ -88,6 +88,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
             case 'W':      sim_handle_hotkey('w'); break;
             case 'S':      sim_handle_hotkey('s'); break;
             case 'P':      sim_handle_hotkey('p'); break;
+            case 'C':      sim_handle_hotkey('c'); break;
             default: break;
             }
         }

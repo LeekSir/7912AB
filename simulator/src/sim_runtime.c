@@ -135,6 +135,10 @@ void sim_handle_hotkey(int key)
         printf("[SIM] power key short click\n");
         sim_stub_power_key_click();
         break;
+    case 'c':
+        /* 模拟手机侧来电/接通/挂断状态切换：无 -> 来电 -> 通话中 -> 无 */
+        sim_stub_call_next();
+        break;
     default:
         break;
     }

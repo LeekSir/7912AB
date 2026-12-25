@@ -29,5 +29,7 @@ void sim_stubs_tick(void);
 void sim_stub_toggle_bt(void);
 void sim_stub_toggle_wifi(void);
 void sim_stub_power_key_click(void);
+void sim_stub_call_next(void);
+void sim_stub_call_set(int st);
 
 #endif /* SIM_RUNTIME_H */

@@ -61,6 +61,7 @@ SDL_VIDEODRIVER=dummy ./simulator/build/ai_speaker_sim --shot clock.bmp --delay 
   - `W`：切换 WiFi 已连接 / 断开
   - `S`：保存当前画面到 `ui_shot.bmp`（当前工作目录）
   - `P`：模拟单击电源键（亮屏时息屏，息屏时唤醒）
+  - `C`：模拟手机侧蓝牙来电/通话状态切换（无 → 来电 → 通话中 → 挂断）
 - 自动演示/截图（仅 SDL 后端支持）：`--shot out.bmp --delay 4000`，
   以及 `--key space@3500`、`--tap x,y@5000`（可重复，时间单位 ms）。
 
@@ -72,6 +73,7 @@ SDL_VIDEODRIVER=dummy ./simulator/build/ai_speaker_sim --shot clock.bmp --delay 
   进度按时间推进。
 - AI 对话：默认就绪；轻触 AI 页圆核或按 `Space` 进入“在听”，约 2.2s 自动进入思考、1.6s 后回答、2.6s 后回空闲；
   播放中再点一下圆核会提前结束收音。平台芯片（豆包/千问）只切换 UI 配色。
+- 蓝牙通话：按 `C` 模拟来电/通话状态；来电会自动弹全屏来电页并响本地铃声（模拟），接听/拒绝/断开按钮走真实的 `USER_CTRL_HFP_CALL_*` 桩。
 - KWS：始终就绪（所以 AI 页唤醒提示不会出现橙色“未唤醒”状态）。
 - 电量固定 86% 未充电；闹钟、日历、亮度等页面逻辑是真实 UI 代码。
 - OTA：模拟当前版本 `2612151203`，点检查更新约 0.9s 后显示新版本 `2612151300`，
