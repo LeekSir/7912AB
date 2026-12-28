@@ -245,6 +245,7 @@ static int bt_wait_connect_and_phone_connect_switch(void *p)
 #define SYS_BT_EVENT_TYPE_DECODE_STATUS (('D' << 24) | ('E' << 16) | ('C' << 8) | '\0')
 #define BT_MUSIC_DEC_EVENT_VOL_SET	0x01
 #define BT_MUSIC_DEC_EVENT_MUTE_SET	0x02
+#define BT_MUSIC_DEC_EVENT_CHANNEL_SET	0x03	/* 音频通道切换（在 app_core 上下文执行） */
 
 static void bt_set_music_device_volume(int volume)
 {
@@ -320,15 +321,15 @@ u8 bt_music_channel_enabled(void)
     return bt_music_channel_on ? 1 : 0;
 }
 
-void bt_music_set_channel(u8 on)
+/* 真正的通道切换动作（打开/关闭 A2DP 解码、AVRCP PAUSE）必须在 app_core
+   事件任务上下文执行：earphone_a2dp_audio_codec_open() 里的
+   server_register_event_handler() 会把 audio_server 事件绑到调用者任务上，
+   从 LVGL 线程调用会把事件发给 lvgl_demo 导致 wait_send_event 死等/队列卡死。 */
+static void bt_music_channel_apply(u8 on)
 {
-    on = on ? 1 : 0;
-    if (bt_music_channel_on == on) {
-        return;
+    if (on != bt_music_channel_on) {
+        return;     /* 已有更新的通道选择 */
     }
-    bt_music_channel_on = on;
-    printf("[BT_MUSIC] audio channel %s\n", on ? "BT" : "off");
-
     if (!on) {
         if (__this->dec_server) {
             __this->dec_server = NULL;
@@ -350,6 +351,21 @@ void bt_music_set_channel(u8 on)
             a2dp_audio_codec_open();
         }
     }
+}
+
+void bt_music_set_channel(u8 on)
+{
+    on = on ? 1 : 0;
+    if (bt_music_channel_on == on) {
+        return;
+    }
+    bt_music_channel_on = on;
+    printf("[BT_MUSIC] audio channel %s\n", on ? "BT" : "off");
+
+    struct bt_event evt = {0};
+    evt.event = BT_MUSIC_DEC_EVENT_CHANNEL_SET;
+    evt.value = on;
+    bt_event_notify(BT_EVENT_FROM_USER, &evt);
 }
 
 static void music_player_time_deal(void *priv)
@@ -1935,6 +1951,9 @@ static int bt_music_decode_event_handler(struct bt_event *bt)
             req.dec.attr = 0;
             return server_request(__this->dec_server, AUDIO_REQ_DEC, &req);
         }
+        break;
+    case BT_MUSIC_DEC_EVENT_CHANNEL_SET:
+        bt_music_channel_apply(bt->value ? 1 : 0);
         break;
     default:
         break;
