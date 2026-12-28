@@ -307,6 +307,51 @@ void phonebook_packet_handler(u8 type, const u8 *name, const u8 *number, const u
 
 static u8 music_info_poll_cnt;
 
+/* 音频通道选择：只有用户在播放界面选了“蓝牙”，才允许打开 A2DP 解码占用 DAC；
+   否则手机连接后自动推流时只丢包并回 AVRCP 暂停，不抢 SD/其它音源。 */
+static volatile u8 bt_music_channel_on;
+static u8 bt_a2dp_streaming;            /* 1=A2DP 正在推流（MEDIA_START~MEDIA_STOP） */
+
+static void a2dp_audio_codec_open(void);
+static void a2dp_drop_frame(void *p);
+
+u8 bt_music_channel_enabled(void)
+{
+    return bt_music_channel_on ? 1 : 0;
+}
+
+void bt_music_set_channel(u8 on)
+{
+    on = on ? 1 : 0;
+    if (bt_music_channel_on == on) {
+        return;
+    }
+    bt_music_channel_on = on;
+    printf("[BT_MUSIC] audio channel %s\n", on ? "BT" : "off");
+
+    if (!on) {
+        if (__this->dec_server) {
+            __this->dec_server = NULL;
+            earphone_a2dp_audio_codec_close();
+            __this->media_play_flag = 0;
+        }
+        if (bt_a2dp_streaming && !__this->a2dp_drop_frame_timer) {
+            __this->a2dp_drop_frame_timer = sys_timer_add(NULL, a2dp_drop_frame, 100);
+        }
+        if (get_total_connect_dev() > 0) {
+            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
+        }
+    } else {
+        if (bt_a2dp_streaming) {
+            if (__this->a2dp_drop_frame_timer) {
+                sys_timeout_del(__this->a2dp_drop_frame_timer);
+                __this->a2dp_drop_frame_timer = 0;
+            }
+            a2dp_audio_codec_open();
+        }
+    }
+}
+
 static void music_player_time_deal(void *priv)
 {
     u16 ch = get_curr_channel_state();
@@ -829,6 +874,13 @@ static u8 bt_music_app_volume(void)
 
 static void a2dp_audio_codec_open(void)
 {
+    if (!bt_music_channel_on) {
+        /* 未选择蓝牙音源：不打开 A2DP 解码（不占 audio_server/DAC），继续丢包 */
+        if (!__this->a2dp_drop_frame_timer) {
+            __this->a2dp_drop_frame_timer = sys_timer_add(NULL, a2dp_drop_frame, 100);
+        }
+        return;
+    }
     if (__this->a2dp_drop_frame_timer) {
         sys_timeout_del(__this->a2dp_drop_frame_timer);
         __this->a2dp_drop_frame_timer = 0;
@@ -1272,11 +1324,24 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         break;
     case BT_STATUS_A2DP_MEDIA_START:
         log_info(" BT_STATUS_A2DP_MEDIA_START");
+        bt_a2dp_streaming = 1;
         /* 主动拉一次歌曲信息和播放进度给 UI */
         user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_MUSIC_INFO, 0, NULL);
         user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_PLAY_TIME, 0, NULL);
         __this->call_flag = 0;
         __this->mute = 0;
+        if (!bt_music_channel_on) {
+            /* 用户没选蓝牙通道：手机自动推流时只丢包 + 暂停手机，不抢占音频输出 */
+            __this->media_type = bt->value;
+            __this->media_play_flag = 0;
+            if (!__this->a2dp_drop_frame_timer) {
+                __this->a2dp_drop_frame_timer = sys_timer_add(NULL, a2dp_drop_frame, 100);
+            }
+            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
+            printf("[BT_MUSIC] A2DP start ignored (channel off)\n");
+            bt_music_player_time_timer_deal(1);
+            break;
+        }
         if (get_bt_connecting_flag()) {
             __this->media_type = bt->value;
             __this->a2dp_drop_frame_timer = sys_timer_add(NULL, a2dp_drop_frame, 100);
@@ -1294,6 +1359,7 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         break;
     case BT_STATUS_A2DP_MEDIA_STOP:
         log_info(" BT_STATUS_A2DP_MEDIA_STOP");
+        bt_a2dp_streaming = 0;
         /* 暂停也会走 MEDIA_STOP：保留最后上报的播放位置，
            否则 UI 进度条/时间会在每次暂停时归零；断开连接时才清零 */
         if (__this->a2dp_drop_frame_timer) {

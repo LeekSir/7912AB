@@ -24,10 +24,10 @@ extern "C" {
 
 #define SD_MEDIA_MAX_PHOTOS     24
 #define SD_MEDIA_MAX_MUSIC      32
-#define SD_MEDIA_NAME_LEN       64
+#define SD_MEDIA_NAME_LEN       128
 
 #define SD_MEDIA_BROWSE_MAX     40
-#define SD_MEDIA_BROWSE_NAME_LEN 96
+#define SD_MEDIA_BROWSE_NAME_LEN 128
 
 #define SD_MEDIA_KIND_UNKNOWN   0
 #define SD_MEDIA_KIND_JPG       1
@@ -39,6 +39,7 @@ typedef struct {
     char     name[SD_MEDIA_NAME_LEN];   /* UTF-8 文件名（已去扩展名，用于显示） */
     char     key[SD_MEDIA_NAME_LEN];    /* UTF-8 完整文件名（用于掉电记忆匹配） */
     uint32_t size;
+    uint16_t scan_idx;                  /* fselect(FSEL_BY_NUMBER) 用的原始序号 */
     uint8_t  kind;
 } sd_media_file_t;
 
@@ -69,8 +70,20 @@ int  sd_media_photo_decode(int idx, lv_color_t *dst, int dst_w, int dst_h);
 /* 读取第 idx 张图片原始文件字节（GIF 动图背景用；尾部额外补 1KB 零防越界） */
 int  sd_media_photo_read_raw(int idx, uint8_t **out_buf, uint32_t *out_size, uint32_t max_size);
 
+/* 任意相对路径（相对 storage/sd0/C）访问：供「SD卡」文件列表点击文件用 */
+uint8_t sd_media_path_image_kind(const char *rel_path);
+int  sd_media_photo_decode_path(const char *rel_path, lv_color_t *dst, int dst_w, int dst_h);
+int  sd_media_photo_read_raw_path(const char *rel_path, uint8_t **out_buf,
+                                  uint32_t *out_size, uint32_t max_size);
+
+/* 热插拔轮询（LVGL 任务周期调用）：返回 1=卡拔出 2=卡插入/重新挂载 0=无变化 */
+int  sd_media_poll(void);
+/* 强制重新探测 SD 卡（卸载+断电重上电+重新挂载，带节流）：0=成功 -1=失败/太频繁 */
+int  sd_media_reprobe(void);
+
 /* ---------------- mp3 播放（music/ 目录） ---------------- */
 int  sd_music_play(int index);
+int  sd_music_play_path(const char *rel_path);  /* 按路径播放（SD卡文件列表点击 mp3） */
 int  sd_music_set_playing(int play);     /* 1=播放 0=暂停 */
 int  sd_music_next(void);
 int  sd_music_prev(void);

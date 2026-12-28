@@ -1670,6 +1670,17 @@ void bt_text_to_utf8(char *dst, int dst_size, const u8 *src, int src_len)
     }
 
     /* Fall back to GBK/CP936. */
+    bt_gbk_to_utf8(dst, dst_size, src, len);
+}
+
+/* Direct GBK/CP936 -> UTF-8 (no UTF-8 auto-detection: FAT 8.3 names are 内码). */
+void bt_gbk_to_utf8(char *dst, int dst_size, const u8 *src, int src_len)
+{
+    if (dst == NULL || dst_size <= 0) return;
+    dst[0] = 0;
+    if (src == NULL || src_len <= 0) return;
+
+    int len = src_len;
     int n = 0;
     int i = 0;
     int cap = dst_size - 1;

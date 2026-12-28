@@ -217,6 +217,29 @@ int sdcard_storage_device_format(const char *sd_name)
     return err;
 }
 
+/* 强制重新探测 SD 卡：卸载旧文件系统并重新挂载（调用方应先重新给卡上电）。
+   7912AB 没有卡检测引脚，拔插卡后旧挂载已失效而 SD_CMD_DECT 不会自动恢复；
+   这里重置挂载/在线状态后走 mount -> dev_open -> sdx_init_card 重新识别卡。 */
+int sdcard_storage_device_reprobe(const char *sd_name)
+{
+    int id;
+    char name[4] = {0};
+    extern void force_set_sd_online(char *sdx);
+
+    if (!sd_name || strlen(sd_name) != 3) {
+        return -EPERM;
+    }
+    id = sd_name[2] - '0';
+    if (id < 0 || id > 1) {
+        return -EPERM;
+    }
+
+    unmount_sd_to_fs(sd_name);
+    strcpy(name, sd_name);
+    force_set_sd_online(name);
+    return mount_sd_to_fs(sd_name);
+}
+
 #ifdef CONFIG_DMSDX_ENABLE
 int sdcard_storage_subdevice_format(const char *dev_name)
 {

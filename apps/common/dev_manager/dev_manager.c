@@ -1042,8 +1042,9 @@ static void dev_manager_task(void *p)
 		printf("sd add fail\n");
 	} else {
 #if (TCFG_SD_ALWAY_ONLINE_ENABLE && (TCFG_SD0_ENABLE || TCFG_SD1_ENABLE))
-        extern void sdx_dev_detect_timer_del();
-        sdx_dev_detect_timer_del();
+        /* 7912AB 需要 SD 卡热插拔：不能删掉 sdx 的卡检测定时器，
+           否则拔插卡后不会再有 DEVICE_EVENT_FROM_SD 的 IN/OUT 事件（挂载状态也不刷新）。
+           这里只保留开机强制在线 + 首次挂载，检测定时器继续按 detect_time_interval 探测。 */
 #endif
     }
 #endif
