@@ -33,6 +33,13 @@
 #define TCFG_DAC_MUTE_VALUE     1
 #undef PORT_VCC33_CTRL_IO
 
+/* SD 卡电源：SD_PW_EN_IC = PA4，低电平给 TF 卡供电（高电平时卡不上电，
+   旧卡仅靠 I/O 寄生半应答、新卡完全无响应）。
+   注意：开机 early init 阶段先保持高，等系统启动后再拉低；提前拉低会在
+   开机 0.44s 触发早期 SD 事件挂载，日志停在容量识别后不再继续。 */
+#undef SD_PW_EN_LEVEL
+#define SD_PW_EN_LEVEL          1
+
 /* SD0 组修正：本板 SD0 接 PA5..PA10，按 SDK 组表属于 B 组
      cmd=PA7  clk=PA8  dat0=PA9  dat1=PA10  dat2=PA5  dat3=PA6
    原理图确认 PA9=SD0_DAT0；D 组(PC5..PC10)是开发板/摄像头参考板的接法，

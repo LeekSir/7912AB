@@ -69,6 +69,7 @@ typedef struct {
     lv_obj_t *img;
     lv_timer_t *timer;
     bool active;
+    bool sd_pending;        /* 开机待恢复 SD 照片背景 */
     u8 current;
     bool inited;
 } ai_bg_ctx_t;
@@ -501,11 +502,21 @@ int ai_bg_init(lv_obj_t *parent)
 
     u8 saved = 0xFF;
     int n = syscfg_read(VM_STORY_BG_INDEX, &saved, sizeof(saved));
-    if (n != (int)sizeof(saved) || saved >= AI_BG_BUILTIN_CNT) {
+    if (n != (int)sizeof(saved) || (saved >= AI_BG_BUILTIN_CNT && saved != AI_BG_SD)) {
         saved = AI_BG_OFF;      /* 默认保持原表盘；在相册里点选 GIF 后才启用 */
     }
-    ai_bg_select(saved);
-    printf("AI_BG: init img=%p saved=%u ok=%d\n", b->img, saved, b->raw != NULL);
+    if (saved == AI_BG_SD) {
+        /* SD 卡此时还没上电（3s 后才由 sd_media 初始化），先挂起；
+           运行态保持原表盘（不遮住表盘），等 watch_ui 轮询到 SD 就绪后再解码恢复图片。
+           VM 记忆保持不变，卡不在/解码失败也不会擦除用户设置。 */
+        b->current = AI_BG_OFF;
+        b->sd_pending = true;
+        if (b->img) lv_obj_add_flag(b->img, LV_OBJ_FLAG_HIDDEN);
+        printf("AI_BG: init img=%p saved=SD(pending)\n", b->img);
+    } else {
+        ai_bg_select(saved);
+        printf("AI_BG: init img=%p saved=%u ok=%d\n", b->img, saved, b->raw != NULL);
+    }
     return 0;
 }
 
@@ -516,6 +527,7 @@ u8 ai_bg_current(void)
 
 const char *ai_bg_name(u8 id)
 {
+    if (id == AI_BG_SD) return "SD图片";
     return (id < AI_BG_BUILTIN_CNT) ? k_names[id] : "未知";
 }
 
@@ -526,8 +538,19 @@ int ai_bg_select(u8 id)
         return -1;
     }
     if (id == b->current) {
+        if (id == AI_BG_OFF) {
+            /* 挂起的 SD 背景恢复失败时运行态是原表盘，但 VM 仍记着 SD；
+               用户在相册明确点「原表盘」时要把它覆盖掉 */
+            u8 saved = 0xFF;
+            b->sd_pending = false;
+            if (syscfg_read(VM_STORY_BG_INDEX, &saved, sizeof(saved)) != (int)sizeof(saved) ||
+                saved != AI_BG_OFF) {
+                syscfg_write(VM_STORY_BG_INDEX, &id, sizeof(id));
+            }
+        }
         return 0;
     }
+    b->sd_pending = false;
 
     if (id == AI_BG_OFF) {
         free_source(b);
@@ -571,6 +594,74 @@ int ai_bg_set_from_file(const char *path)
         return -1;
     }
     return apply_blob(b, newblob, 0xFF);
+}
+
+int ai_bg_set_static_image(const lv_color_t *pixels, const char *sd_key)
+{
+    ai_bg_ctx_t *b = &g_bg;
+    if (!b->inited || pixels == NULL || b->fb == NULL) {
+        return -1;
+    }
+
+    free_source(b);
+    if (b->timer) {
+        lv_timer_pause(b->timer);
+    }
+
+    memcpy(b->fb, pixels, (size_t)AIBG_W * AIBG_H * sizeof(lv_color_t));
+    b->w = AIBG_W;
+    b->h = AIBG_H;
+    b->frames = 1;
+    b->cur_frame = 0;
+    b->frame0 = NULL;
+    b->frame0_size = 0;
+    b->delta_cursor = 0;
+    b->current = AI_BG_SD;
+    b->sd_pending = false;
+
+    if (b->img) {
+        lv_obj_clear_flag(b->img, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_invalidate(b->img);
+    }
+
+    if (sd_key != NULL && sd_key[0] != 0) {
+        /* 用户主动选择：先写文件名再写背景索引，文件名限制在 62 字节以内
+           （写 len+1 <= 63，读取缓冲 64 字节），掉电时不会出现索引指向空 key */
+        char key[64] = {0};
+        size_t len = strlen(sd_key);
+        if (len > sizeof(key) - 2) {
+            len = sizeof(key) - 2;
+        }
+        memcpy(key, sd_key, len);
+        key[len] = 0;
+        syscfg_write(VM_STORY_BG_SD_INDEX, key, (u16)(len + 1));
+        u8 id = AI_BG_SD;
+        syscfg_write(VM_STORY_BG_INDEX, &id, sizeof(id));
+    }
+    printf("AI_BG: set static SD image key=%s\n",
+           (sd_key && sd_key[0]) ? sd_key : "(restore)");
+    return 0;
+}
+
+int ai_bg_sd_pending(void)
+{
+    return (g_bg.inited && g_bg.sd_pending) ? 1 : 0;
+}
+
+void ai_bg_sd_fail(void)
+{
+    ai_bg_ctx_t *b = &g_bg;
+    if (!b->inited) {
+        return;
+    }
+    b->sd_pending = false;
+    b->current = AI_BG_OFF;
+    if (b->img) {
+        lv_obj_add_flag(b->img, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_invalidate(b->img);
+    }
+    /* 不覆盖 VM：卡临时不在/文件读失败时保留用户上次选择，下次开机再试 */
+    printf("AI_BG: SD bg restore fail -> runtime off (keep VM)\n");
 }
 
 void ai_bg_resume(void)

@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT
+/**
+ * SD 卡媒体服务（7912AB 故事机）：
+ *   - 开机延时给 TF 卡上电（PA4 低有效）并挂载 sd0
+ *   - 扫描 SD 卡 photo/ 下的图片、music/ 下的 mp3
+ *   - 图片解码：JPG/JPEG、PNG、BMP、GIF（首帧）-> LVGL RGB565
+ *   - 本地 mp3 播放（audio_server dec）
+ *
+ * 注意：SD 卡在 board_early_init 阶段保持断电（PA4 高），必须等系统
+ * 启动稳定后再由 sd_media_boot_init() 拉低上电；否则早期挂载会异常。
+ */
+#ifndef SD_MEDIA_H
+#define SD_MEDIA_H
+
+#include <stdint.h>
+#include "lvgl.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SD_MEDIA_PHOTO_DIR      "photo"
+#define SD_MEDIA_MUSIC_DIR      "music"
+
+#define SD_MEDIA_MAX_PHOTOS     24
+#define SD_MEDIA_MAX_MUSIC      32
+#define SD_MEDIA_NAME_LEN       64
+
+#define SD_MEDIA_KIND_UNKNOWN   0
+#define SD_MEDIA_KIND_JPG       1
+#define SD_MEDIA_KIND_PNG       2
+#define SD_MEDIA_KIND_BMP       3
+#define SD_MEDIA_KIND_GIF       4
+
+typedef struct {
+    char     name[SD_MEDIA_NAME_LEN];   /* UTF-8 文件名（已去扩展名，用于显示） */
+    char     key[SD_MEDIA_NAME_LEN];    /* UTF-8 完整文件名（用于掉电记忆匹配） */
+    uint32_t size;
+    uint8_t  kind;
+} sd_media_file_t;
+
+/* 开机延时后调用：PA4 拉低上电 + dev_manager_init 挂载 sd0（阻塞到挂载结果） */
+void sd_media_boot_init(void);
+/* 卡是否已挂载可读 */
+int  sd_media_ready(void);
+
+/* 扫描/刷新文件列表，返回文件数（<=0 表示无文件或卡未就绪） */
+int  sd_media_scan_photos(void);
+int  sd_media_scan_music(void);
+int  sd_media_photo_count(void);
+int  sd_media_music_count(void);
+const sd_media_file_t *sd_media_photo_get(int idx);
+const sd_media_file_t *sd_media_music_get(int idx);
+
+/* 把第 idx 张图片解码到 dst（dst_w x dst_h，居中裁剪铺满） */
+int  sd_media_photo_decode(int idx, lv_color_t *dst, int dst_w, int dst_h);
+
+/* ---------------- mp3 播放（music/ 目录） ---------------- */
+int  sd_music_play(int index);
+int  sd_music_set_playing(int play);     /* 1=播放 0=暂停 */
+int  sd_music_next(void);
+int  sd_music_prev(void);
+void sd_music_stop(void);
+/* 周期调用（LVGL 任务）：处理一曲播完后的自动下一首 */
+void sd_music_poll(void);
+int  sd_music_active(void);              /* 有已打开的文件（含暂停） */
+int  sd_music_is_playing(void);
+int  sd_music_position(void);            /* 秒 */
+int  sd_music_duration(void);            /* 秒，0=未知 */
+int  sd_music_current_index(void);
+const char *sd_music_current_name(void);
+void sd_music_set_volume(int vol);       /* 0..100 */
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SD_MEDIA_H */

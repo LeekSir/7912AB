@@ -272,6 +272,7 @@ static uint8_t     sp_vol_syncing;
 static uint8_t     sp_vol_pressing;
 
 extern void bt_music_set_volume(int volume);
+extern void sd_music_set_volume(int vol);
 /* watch_ui.c：把音量同步到设置页右侧取值 */
 extern void watch_ui_volume_changed(void);
 
@@ -298,6 +299,7 @@ static void sp_vol_set(uint8_t v)
     if(v > SPK_VOL_MAX) v = SPK_VOL_MAX;
     ui_st.vol = v;
     bt_music_set_volume(v);     /* 同步 DAC 音量并 AVRCP 通知手机 */
+    sd_music_set_volume(v);     /* SD 本地播放器同步解码音量 */
     watch_ui_volume_changed();  /* 设置页「音量」行同步刷新 */
 }
 

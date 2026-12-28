@@ -26,6 +26,7 @@ extern "C" {
 #define AI_BG_DOG        2
 #define AI_BG_RAB        3
 #define AI_BG_BUILTIN_CNT 4
+#define AI_BG_SD         0xFE   /* SD 卡静态照片背景（掉电记忆文件名） */
 
 #define AI_BG_THUMB_W    84
 #define AI_BG_THUMB_H    68
@@ -41,6 +42,12 @@ void ai_bg_pause(void);                     /* 离开主页/息屏时暂停，�
 
 /* 后期 SD：从任意路径加载 AIBG 文件（目前先提供底层入口，不做持久化） */
 int  ai_bg_set_from_file(const char *path);
+
+/* SD 静态照片背景：pixels 为 296x240 RGB565。
+   sd_key 非空时把文件名写入 VM 掉电保持；开机恢复时传 NULL 不覆盖记忆。 */
+int  ai_bg_set_static_image(const lv_color_t *pixels, const char *sd_key);
+int  ai_bg_sd_pending(void);    /* 1=开机待恢复 SD 背景 */
+void ai_bg_sd_fail(void);       /* 恢复失败 -> 退回原表盘 */
 
 #ifdef __cplusplus
 }

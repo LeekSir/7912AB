@@ -753,6 +753,7 @@ c_SRC_FILES := \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/custom.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/ui_speaker.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/ai_bg.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/sd_media.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/alarm_sound.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/audio_focus.c \
 	../../../../apps/wifi_story_machine/ui/talk_ui/custom/watch_ui.c \

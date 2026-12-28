@@ -39,6 +39,7 @@
 #include "ai_bg.h"
 #include "alarm_sound.h"
 #include "audio_focus.h"
+#include "sd_media.h"
 /* stdbool.h 已把 bool 定义成 _Bool，SDK 的 cpu.h 会再 typedef unsigned char bool，
    必须在包含 SDK 头前定义该宏跳过它 */
 #define BOOL_DEFINE_CONFLICT
@@ -697,6 +698,7 @@ static uint8_t    ota_fail_stage;                    /* 0=检查失败 1=下载�
 static int        ota_pct_shown;
 static uint8_t    ota_check_retry;                   /* 检查失败自动重试一次 */
 static uint8_t    ota_bt_paused;                     /* 1=升级前暂停了蓝牙音乐 */
+static uint8_t    ota_sd_paused;                     /* 1=升级前暂停了 SD 本地音乐 */
 static uint8_t    ota_ui_only;                       /* 1=仅界面资源（UIPACKRES）更新 */
 static uint8_t    ota_auto_pending;                  /* 1=OTA 升级后自动检查/下载资源 */
 
@@ -712,6 +714,7 @@ static void build_calendar_screen(void);
 static void calendar_open(void);
 static void build_ota_screen(void);
 static void build_photos_screen(void);
+static void build_photo_view_screen(void);
 static void build_sw_screen(void);
 static void build_phone_screen(void);
 static void build_call_screen(void);
@@ -777,6 +780,7 @@ static void alarm_list_refresh(void);
 static void act_alarm(void);
 static void music_open(void);
 static void mus_bt_sync(void);
+static void mus_sd_sync(void);
 static void mus_sync_cb(lv_timer_t * t);
 static void mus_refresh(void);
 static void music_enter(ui_src_t src);
@@ -2362,12 +2366,20 @@ static void act_music(void)
 {
     if(bt_paired) {
         music_enter(UI_SRC_BT);
+        return;
     }
-    else {
-        pair_from_settings = 0;
-        lv_scr_load_anim(scr_pair, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
-        toast_show("连接");
+    /* 未连蓝牙时：SD 卡 music/ 有 mp3 就直接进本地播放 */
+    if(sd_media_ready()) {
+        int cnt = sd_media_music_count();
+        if(cnt <= 0 && !sd_music_active()) cnt = sd_media_scan_music();
+        if(cnt > 0) {
+            music_enter(UI_SRC_SD);
+            return;
+        }
     }
+    pair_from_settings = 0;
+    lv_scr_load_anim(scr_pair, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+    toast_show("连接");
 }
 static void act_charge(void)    { charge_open(); }
 static void act_alarm(void)     { alarm_from_settings = 0; alarm_open(); }
@@ -4395,6 +4407,11 @@ static void ota_pause_background(void)
         mus_playing = false;
         if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
         ota_bt_paused = 1;
+    } else if(ui_st.src == UI_SRC_SD && sd_music_is_playing()) {
+        sd_music_set_playing(0);
+        mus_playing = false;
+        if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
+        ota_sd_paused = 1;
     }
 }
 
@@ -4407,6 +4424,14 @@ static void ota_resume_background(void)
             user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PLAY, 0, NULL);
             mus_playing = true;
             if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PAUSE);
+        }
+    }
+    if(ota_sd_paused) {
+        ota_sd_paused = 0;
+        if(ui_st.src == UI_SRC_SD && sd_music_active()) {
+            sd_music_set_playing(1);
+            mus_playing = sd_music_is_playing() ? true : false;
+            if(mus_play_sym) lv_label_set_text(mus_play_sym, mus_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
         }
     }
 }
@@ -4692,6 +4717,28 @@ static void music_open(void)
 /* 音源切换：右上角标签 / 标题 / 来源行 */
 static void mus_source_apply(void)
 {
+    if(ui_st.src == UI_SRC_SD) {
+        if(mus_src_tag) {
+            lv_label_set_text(mus_src_tag, "SD卡");
+            lv_obj_set_style_text_color(mus_src_tag, C_ORANGE, 0);
+        }
+        if(mus_ttl) lv_label_set_text(mus_ttl, "SD 音乐");
+        if(mus_song_lbl) {
+            const char *nm = sd_music_current_name();
+            lv_label_set_text(mus_song_lbl, (nm && nm[0]) ? nm : "SD 音乐");
+        }
+        if(mus_artist) {
+            int cnt = sd_media_music_count();
+            int idx = sd_music_current_index();
+            if(cnt > 0 && idx >= 0) {
+                lv_label_set_text_fmt(mus_artist, "SD卡 · %d/%d", idx + 1, cnt);
+            } else {
+                lv_label_set_text(mus_artist, "SD卡");
+            }
+        }
+        return;
+    }
+
     const bool bt = (ui_st.src == UI_SRC_BT);
 
     if(mus_src_tag) {
@@ -4737,12 +4784,62 @@ static void mus_tap_cb(lv_event_t * e)
     mus_ctrl_show();
 }
 
-/* 进入播放页：蓝牙源直接进；在线源离线时拒绝并提示 */
+/* 进入播放页：蓝牙源直接进；在线源离线时拒绝；SD 卡读 music/ 下 mp3 */
 static void music_enter(ui_src_t src)
 {
     if(src == UI_SRC_ONLINE && !ui_st.wifi_ok) {
         speaker_toast("网络不可用，请检查 Wi-Fi");
         return;
+    }
+
+    ui_src_t old = ui_st.src;
+
+    if(src == UI_SRC_SD) {
+        if(!sd_media_ready()) {
+            speaker_toast("SD 卡请稍等");
+            return;
+        }
+        if(!sd_music_active() && sd_media_music_count() <= 0) {
+            int cnt = sd_media_scan_music();
+            if(cnt <= 0) {
+                speaker_toast("未找到音乐");
+                return;
+            }
+        }
+        /* 先尝试打开/启动 SD 播放，成功后才暂停蓝牙并切音源，避免切换失败把蓝牙停在暂停态 */
+        if(!sd_music_active()) {
+            if(sd_music_play(0) != 0) {
+                speaker_toast("播放失败");
+                return;
+            }
+        } else if(old != UI_SRC_SD && !sd_music_is_playing()) {
+            sd_music_set_playing(1);
+        }
+        if(old != UI_SRC_SD) {
+            if(old == UI_SRC_BT && mus_playing && get_total_connect_dev() > 0) {
+                user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
+            }
+            ui_st.src = UI_SRC_SD;
+            sd_music_set_volume(ui_st.vol);
+        }
+        mus_playing = sd_music_is_playing() ? true : false;
+        mus_total = sd_music_duration();
+        mus_pos = sd_music_position();
+        if(mus_play_sym) {
+            lv_label_set_text(mus_play_sym, mus_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+        }
+        mus_source_apply();
+        speaker_statusbar_refresh();
+        music_open();
+        mus_ctrl_show();
+        mus_refresh();
+        music_focus_sync();
+        return;
+    }
+
+    if(old == UI_SRC_SD && sd_music_active()) {
+        sd_music_stop();
+        mus_playing = false;
     }
     ui_st.src = src;
     mus_source_apply();
@@ -4817,13 +4914,17 @@ void watch_ui_music_duck(bool on)
     }
     if(ui_st.src == UI_SRC_BT) {
         bt_music_set_volume(ui_st.vol);     /* 蓝牙音源把压低后的音量同步给手机 */
+    } else if(ui_st.src == UI_SRC_SD) {
+        sd_music_set_volume(ui_st.vol);     /* SD 本地播放器同步压低后的音量 */
     }
-    /* 后续 SD 本地播放器在这里按 ui_st.vol 同步解码音量 */
 }
 
 /* ---------------- 音频焦点：音乐暂停/恢复/压低 ---------------- */
 static int music_is_playing_now(void)
 {
+    if(ui_st.src == UI_SRC_SD) {
+        return sd_music_is_playing();
+    }
     if(!mus_playing) {
         return 0;
     }
@@ -4849,8 +4950,10 @@ static void music_pause_for_focus(void)
             mus_cmd_pending = 1;
             mus_cmd_target  = 0;
             mus_cmd_tick    = lv_tick_get();
+        } else if(ui_st.src == UI_SRC_SD) {
+            sd_music_set_playing(0);
         }
-        /* 在线/后续 SD：在此调用对应播放器的暂停接口 */
+        /* 在线：无真实播放器 */
         printf("[AUDIO_FOCUS] pause music\n");
     }
 
@@ -4901,8 +5004,22 @@ static void music_resume_from_focus(void)
                 audio_focus_release(AUDIO_FOCUS_MUSIC);
             }
         }
+    } else if(ui_st.src == UI_SRC_SD) {
+        if(sd_music_active()) {
+            sd_music_set_playing(1);
+            mus_playing = sd_music_is_playing() ? true : false;
+            if(mus_play_sym) {
+                lv_label_set_text(mus_play_sym, mus_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+            }
+            printf("[AUDIO_FOCUS] resume music (SD)\n");
+        } else {
+            mus_playing = false;
+            if(music_focus_held) {
+                music_focus_held = 0;
+                audio_focus_release(AUDIO_FOCUS_MUSIC);
+            }
+        }
     } else {
-        /* 在线/后续 SD：在此调用对应播放器的恢复接口 */
         mus_playing = true;
         printf("[AUDIO_FOCUS] resume music\n");
     }
@@ -5180,6 +5297,7 @@ static void bt_status_poll_cb(lv_timer_t * t)
     }
 
     mus_bt_sync();      /* 250ms：播放页平滑同步 AVRCP 状态/歌名/进度/音量 */
+    mus_sd_sync();      /* 250ms：SD 本地音乐进度/自动下一首 */
     music_focus_sync(); /* 后台蓝牙播放/暂停也要同步给音频焦点 */
     /* 配对页/蓝牙页文字保持原 500ms 节奏，避免无谓的 snprintf/比较翻倍 */
     if ((++poll_div & 1) == 0) {
@@ -7045,6 +7163,12 @@ static void mus_time_update(void)
             }
             return;
         }
+        if(ui_st.src == UI_SRC_SD) {
+            lv_snprintf(buf, sizeof(buf), "%d:%02d / --:--",
+                        (int)(pos / 60), (int)(pos % 60));
+            lv_label_set_text(mus_time, buf);
+            return;
+        }
         total = MUS_LEN;                /* 在线试听占位总长 */
     }
     if(pos > total) pos = total;
@@ -7099,6 +7223,10 @@ static void mus_tick_cb(lv_timer_t * t)
     (void)t;
     if(lv_scr_act() != scr_music) return;
     if(ui_st.src == UI_SRC_BT) return;      /* 蓝牙进度由手机 AVRCP 上报 */
+    if(ui_st.src == UI_SRC_SD) {
+        mus_sd_sync();
+        return;
+    }
     if(!mus_playing) return;
 
     if(mus_total <= 0) mus_total = MUS_LEN;
@@ -7124,7 +7252,24 @@ static void mus_play_cb(lv_event_t * e)
         mus_bt_pos_tick = lv_tick_get();
         mus_bt_req_schedule(350);
     }
-    mus_playing = target;
+    if(ui_st.src == UI_SRC_SD) {
+        if(target && !sd_music_active()) {
+            /* 上一首结束/出错后播放器已停止：重新打开当前/第一首 */
+            if(sd_music_play(0) == 0) {
+                mus_playing = sd_music_is_playing() ? true : false;
+                mus_total = sd_music_duration();
+                mus_pos = sd_music_position();
+                mus_source_apply();
+                mus_refresh();
+            } else {
+                toast_show("播放失败");
+            }
+        } else if(sd_music_set_playing(target ? 1 : 0) == 0) {
+            mus_playing = target;
+        }
+    } else {
+        mus_playing = target;
+    }
     music_focus_sync();
     if(mus_play_sym) {
         lv_label_set_text(mus_play_sym, mus_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
@@ -7142,6 +7287,24 @@ static void mus_skip_cb(lv_event_t * e)
                               0, NULL);
         mus_bt_req_retry = 1;
         mus_bt_req_schedule(500);
+        return;
+    }
+
+    if(ui_st.src == UI_SRC_SD) {
+        int ret = (dir > 0) ? sd_music_next() : sd_music_prev();
+        if(ret == 0) {
+            mus_playing = sd_music_is_playing() ? true : false;
+            mus_total = sd_music_duration();
+            mus_pos = sd_music_position();
+            if(mus_play_sym) {
+                lv_label_set_text(mus_play_sym, mus_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+            }
+            mus_source_apply();
+            mus_refresh();
+            music_focus_sync();
+        } else {
+            toast_show("播放失败");
+        }
         return;
     }
 
@@ -7268,6 +7431,69 @@ static void mus_bt_sync(void)
         speaker_volume_overlay();
         settings_value_refresh();
     }
+}
+
+/* SD 本地音乐状态同步：250ms 轮询 / 播放页 tick 调用 */
+static void mus_sd_sync(void)
+{
+    if(ui_st.src != UI_SRC_SD) return;
+    sd_music_poll();
+
+    bool playing = sd_music_is_playing() ? true : false;
+    if(playing != mus_playing) {
+        mus_playing = playing;
+        if(mus_play_sym) {
+            lv_label_set_text(mus_play_sym, mus_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+        }
+        music_focus_sync();
+    }
+
+    int total = sd_music_duration();
+    int pos = sd_music_position();
+    if(total != mus_total || pos != mus_pos) {
+        mus_total = total;
+        mus_pos = pos;
+        mus_refresh();
+    }
+
+    const char *nm = sd_music_current_name();
+    if(mus_song_lbl) {
+        label_set_text_if_changed(mus_song_lbl, (nm && nm[0]) ? nm : "SD 音乐");
+    }
+    if(mus_artist) {
+        char abuf[64];
+        int cnt = sd_media_music_count();
+        int idx = sd_music_current_index();
+        if(cnt > 0 && idx >= 0) {
+            snprintf(abuf, sizeof(abuf), "SD卡 · %d/%d", idx + 1, cnt);
+        } else {
+            snprintf(abuf, sizeof(abuf), "SD卡");
+        }
+        label_set_text_if_changed(mus_artist, abuf);
+    }
+}
+
+/* 右上角音源标签：蓝牙 <-> SD 卡切换 */
+static void mus_src_tag_cb(lv_event_t * e)
+{
+    (void)e;
+    if(ui_st.src == UI_SRC_SD) {
+        if(get_total_connect_dev() > 0) {
+            music_enter(UI_SRC_BT);
+        } else {
+            speaker_toast("蓝牙未连接");
+        }
+        return;
+    }
+    if(sd_media_ready()) {
+        int cnt = sd_media_music_count();
+        if(cnt <= 0 && !sd_music_active()) cnt = sd_media_scan_music();
+        if(cnt > 0) {
+            music_enter(UI_SRC_SD);
+            return;
+        }
+    }
+    speaker_toast("SD 卡无音乐");
 }
 
 static void mus_back_cb(lv_event_t * e)
@@ -8124,15 +8350,39 @@ static lv_obj_t * simple_pill_btn(lv_obj_t * parent, const char * txt,
 }
 
 /* ---------------- 10.1 相册 ----------------
- * 主页背景（AI 表情动画）选择页：原表盘 + 3 套内置主题。
- * 点击 GIF 卡片即设为表盘首页背景并直接回到首页，随后按原有表盘流程运行。
- * 后期扩展：在列表里追加 SD 卡图片/GIF（ai_bg_set_from_file 已留好入口）。 */
+ * 主页背景选择页：原表盘 + 3 套内置主题 + SD 卡 photo/ 目录下的图片。
+ * 内置主题点击即设为表盘首页背景并回首页；
+ * SD 图片点击进入全屏预览（放大显示），预览页可「设为背景」。
+ * 支持 JPG/JPEG、PNG、BMP、GIF（首帧）以及原有 AIBG 内置动画。 */
 #define PHOTO_CARD_W   122
 #define PHOTO_CARD_H   92
+#define PHOTO_ROW_PITCH 100
 
+static lv_obj_t *photo_scroll;
+static lv_obj_t *photo_content;
 static lv_obj_t *photo_card[AI_BG_BUILTIN_CNT];
 static lv_obj_t *photo_thumb_obj[AI_BG_BUILTIN_CNT];
 static lv_obj_t *photo_name_lbl[AI_BG_BUILTIN_CNT];
+static lv_obj_t *photo_dyn_card[SD_MEDIA_MAX_PHOTOS];
+static uint8_t   photo_dyn_cnt;
+static lv_obj_t *photo_sd_hint;
+
+/* 全屏预览页 */
+static lv_obj_t *scr_photo_view;
+static lv_obj_t *photo_view_img;
+static lv_obj_t *photo_view_title;
+static lv_obj_t *photo_view_bg_btn;
+static lv_color_t *photo_fb;
+static lv_img_dsc_t photo_view_dsc;
+static int photo_view_idx = -1;
+
+static lv_color_t *photo_fb_ensure(void)
+{
+    if(photo_fb == NULL) {
+        photo_fb = (lv_color_t *)malloc((size_t)UI_W * UI_H * sizeof(lv_color_t));
+    }
+    return photo_fb;
+}
 
 static void photos_refresh(void)
 {
@@ -8152,6 +8402,20 @@ static void photos_refresh(void)
             }
         }
     }
+
+    /* SD 背景高亮：与 VM 里保存的文件名比对 */
+    char selkey[SD_MEDIA_NAME_LEN] = {0};
+    bool sd_sel = false;
+    if (cur == AI_BG_SD && syscfg_read(VM_STORY_BG_SD_INDEX, selkey, sizeof(selkey)) > 0) {
+        selkey[sizeof(selkey) - 1] = 0;
+        sd_sel = true;
+    }
+    for (u8 i = 0; i < photo_dyn_cnt; i++) {
+        if (photo_dyn_card[i] == NULL) continue;
+        const sd_media_file_t *f = sd_media_photo_get(i);
+        bool sel = sd_sel && f && strcmp(selkey, f->key) == 0;
+        lv_obj_set_style_border_opa(photo_dyn_card[i], sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    }
 }
 
 static void photos_card_cb(lv_event_t * e)
@@ -8167,10 +8431,176 @@ static void photos_card_cb(lv_event_t * e)
     lv_scr_load_anim(scr_clock, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
 }
 
+/* ---------------- 10.1.1 SD 图片全屏预览 ---------------- */
+static void photo_view_back_cb(lv_event_t * e)
+{
+    (void)e;
+    lv_scr_load_anim(scr_photos, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
+}
+
+static void photo_view_setbg_cb(lv_event_t * e)
+{
+    (void)e;
+    if (photo_view_idx < 0 || photo_fb == NULL) return;
+    const sd_media_file_t *f = sd_media_photo_get(photo_view_idx);
+    if (f == NULL) return;
+    if (ai_bg_set_static_image(photo_fb, f->key) != 0) {
+        toast_show("设置失败");
+        return;
+    }
+    clock_bg_visibility_refresh();
+    toast_show("已设为桌面");
+    lv_scr_load_anim(scr_clock, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
+}
+
+static void photos_view_open(int idx);
+
+static void photo_view_gesture_cb(lv_event_t * e)
+{
+    if (lv_event_get_code(e) != LV_EVENT_GESTURE) return;
+    lv_indev_t * indev = lv_event_get_indev(e);
+    if (indev == NULL) return;
+    lv_dir_t dir = lv_indev_get_gesture_dir(indev);
+    if (dir == LV_DIR_RIGHT) {
+        gesture_wait_release(e);
+        lv_scr_load_anim(scr_photos, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
+    } else if (dir == LV_DIR_LEFT) {
+        int next = photo_view_idx + 1;
+        if (next >= 0 && next < sd_media_photo_count()) {
+            gesture_wait_release(e);
+            photos_view_open(next);
+        }
+    }
+}
+
+static void photos_view_open(int idx)
+{
+    if (scr_photo_view == NULL) return;
+    const sd_media_file_t *f = sd_media_photo_get(idx);
+    if (f == NULL) return;
+    lv_color_t *fb = photo_fb_ensure();
+    if (fb == NULL) {
+        toast_show("内存错误");
+        return;
+    }
+    if (sd_media_photo_decode(idx, fb, UI_W, UI_H) != 0) {
+        toast_show("图片加载失败");
+        return;
+    }
+    photo_view_idx = idx;
+    photo_view_dsc.header.always_zero = 0;
+    photo_view_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+    photo_view_dsc.header.w = UI_W;
+    photo_view_dsc.header.h = UI_H;
+    photo_view_dsc.data_size = (uint32_t)UI_W * UI_H * sizeof(lv_color_t);
+    photo_view_dsc.data = (const uint8_t *)fb;
+    lv_img_set_src(photo_view_img, &photo_view_dsc);
+    lv_obj_invalidate(photo_view_img);
+    if (photo_view_title) {
+        lv_label_set_text(photo_view_title, f->name[0] ? f->name : "图片");
+    }
+    if (lv_scr_act() != scr_photo_view) {
+        lv_scr_load_anim(scr_photo_view, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+    }
+}
+
+static void photos_sd_card_cb(lv_event_t * e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    photos_view_open(idx);
+}
+
+static void photos_sd_clear(void)
+{
+    for (uint8_t i = 0; i < photo_dyn_cnt; i++) {
+        if (photo_dyn_card[i]) {
+            lv_obj_del(photo_dyn_card[i]);
+            photo_dyn_card[i] = NULL;
+        }
+    }
+    photo_dyn_cnt = 0;
+    if (photo_sd_hint) {
+        lv_obj_del(photo_sd_hint);
+        photo_sd_hint = NULL;
+    }
+}
+
+static void photos_sd_rebuild(void)
+{
+    if (photo_content == NULL) return;
+    photos_sd_clear();
+
+    int n = 0;
+    const char *hint = NULL;
+    if (!sd_media_ready()) {
+        hint = "SD 卡未就绪";
+    } else {
+        n = sd_media_scan_photos();
+        if (n <= 0) {
+            hint = "将图片放入 SD 卡 photo 文件夹";
+        }
+    }
+
+    static const lv_coord_t xs[2] = { 20, 154 };
+    for (int i = 0; i < n && photo_dyn_cnt < SD_MEDIA_MAX_PHOTOS; i++) {
+        const sd_media_file_t *f = sd_media_photo_get(i);
+        if (f == NULL) break;
+        int slot = AI_BG_BUILTIN_CNT + i;
+        lv_obj_t * card = lv_obj_create(photo_content);
+        lv_obj_remove_style_all(card);
+        lv_obj_set_size(card, PHOTO_CARD_W, PHOTO_CARD_H);
+        lv_obj_set_pos(card, xs[slot % 2], 4 + (slot / 2) * PHOTO_ROW_PITCH);
+        lv_obj_set_style_radius(card, UI_R_CARD, 0);
+        lv_obj_set_style_bg_color(card, C_ROW, 0);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(card, 2, 0);
+        lv_obj_set_style_border_color(card, C_ORANGE, 0);
+        lv_obj_set_style_border_opa(card, LV_OPA_TRANSP, 0);
+        lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(card, photos_sd_card_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        press_feedback(card);
+
+        lv_obj_t * ic = lv_label_create(card);
+        lv_obj_set_style_text_font(ic, &lv_font_montserrat_28, 0);
+        lv_obj_set_style_text_color(ic, C_SUB, 0);
+        lv_label_set_text(ic, LV_SYMBOL_IMAGE);
+        lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 10);
+
+        lv_obj_t * name = lv_label_create(card);
+        lv_obj_set_style_text_font(name, &lv_font_music_16, 0);
+        lv_obj_set_style_text_color(name, C_WHITE, 0);
+        lv_obj_set_width(name, PHOTO_CARD_W - 12);
+        lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+        lv_label_set_text(name, f->name[0] ? f->name : "图片");
+        lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, -6);
+
+        photo_dyn_card[photo_dyn_cnt++] = card;
+    }
+
+    if (hint) {
+        photo_sd_hint = lv_label_create(photo_content);
+        lv_obj_set_style_text_font(photo_sd_hint, &lv_font_music_16, 0);
+        lv_obj_set_style_text_color(photo_sd_hint, C_SUB, 0);
+        lv_obj_set_width(photo_sd_hint, 260);
+        lv_obj_set_style_text_align(photo_sd_hint, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(photo_sd_hint, hint);
+        lv_obj_set_pos(photo_sd_hint, 18, 4 + 2 * PHOTO_ROW_PITCH + 20);
+    }
+
+    int total_cards = AI_BG_BUILTIN_CNT + photo_dyn_cnt;
+    int rows = (total_cards + 1) / 2;
+    int h = rows * PHOTO_ROW_PITCH + 10;
+    if (h < 210) h = 210;
+    if (hint && h < 4 * PHOTO_ROW_PITCH) h = 4 * PHOTO_ROW_PITCH;
+    lv_obj_set_height(photo_content, h);
+    photos_refresh();
+}
+
 static void photos_open(void)
 {
     if(scr_photos == NULL) return;
-    photos_refresh();
+    photos_sd_rebuild();
     lv_scr_load_anim(scr_photos, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
 }
 
@@ -8178,14 +8608,30 @@ static void build_photos_screen(void)
 {
     scr_photos = simple_screen_create("相册");
 
+    photo_scroll = lv_obj_create(scr_photos);
+    lv_obj_remove_style_all(photo_scroll);
+    lv_obj_set_pos(photo_scroll, 0, 30);
+    lv_obj_set_size(photo_scroll, UI_W, 210);
+    lv_obj_set_style_bg_opa(photo_scroll, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_pad_all(photo_scroll, 0, 0);
+    lv_obj_set_scroll_dir(photo_scroll, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(photo_scroll, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_flag(photo_scroll, LV_OBJ_FLAG_SCROLLABLE);
+
+    photo_content = lv_obj_create(photo_scroll);
+    lv_obj_remove_style_all(photo_content);
+    lv_obj_set_pos(photo_content, 0, 0);
+    lv_obj_set_size(photo_content, UI_W, 210);
+    lv_obj_clear_flag(photo_content, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(photo_content, LV_OBJ_FLAG_CLICKABLE);
+
     static const lv_coord_t xs[2] = { 20, 154 };
-    static const lv_coord_t ys[2] = { 32, 132 };
 
     for (u8 i = 0; i < AI_BG_BUILTIN_CNT; i++) {
-        lv_obj_t * card = lv_obj_create(scr_photos);
+        lv_obj_t * card = lv_obj_create(photo_content);
         lv_obj_remove_style_all(card);
         lv_obj_set_size(card, PHOTO_CARD_W, PHOTO_CARD_H);
-        lv_obj_set_pos(card, xs[i % 2], ys[i / 2]);
+        lv_obj_set_pos(card, xs[i % 2], 4 + (i / 2) * PHOTO_ROW_PITCH);
         lv_obj_set_style_radius(card, UI_R_CARD, 0);
         lv_obj_set_style_bg_color(card, C_ROW, 0);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
@@ -8220,6 +8666,113 @@ static void build_photos_screen(void)
         lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, -4);
         photo_name_lbl[i] = name;
     }
+}
+
+static void build_photo_view_screen(void)
+{
+    scr_photo_view = lv_obj_create(NULL);
+    lv_obj_remove_style_all(scr_photo_view);
+    lv_obj_set_style_bg_color(scr_photo_view, C_BG, 0);
+    lv_obj_set_style_bg_opa(scr_photo_view, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(scr_photo_view, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(scr_photo_view, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(scr_photo_view, photo_view_gesture_cb, LV_EVENT_GESTURE, NULL);
+
+    photo_view_img = lv_img_create(scr_photo_view);
+    lv_obj_set_pos(photo_view_img, 0, 0);
+    lv_obj_clear_flag(photo_view_img, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(photo_view_img, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t * top = lv_obj_create(scr_photo_view);
+    lv_obj_remove_style_all(top);
+    lv_obj_set_size(top, UI_W, 30);
+    lv_obj_set_pos(top, 0, 0);
+    lv_obj_set_style_bg_color(top, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(top, 130, 0);
+    lv_obj_clear_flag(top, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(top, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t * back = lv_label_create(top);
+    lv_obj_set_style_text_font(back, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(back, C_ACCENT, 0);
+    lv_label_set_text(back, LV_SYMBOL_LEFT);
+    lv_obj_set_pos(back, 36, 0);
+    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(back, 16);
+    lv_obj_add_event_cb(back, photo_view_back_cb, LV_EVENT_CLICKED, NULL);
+
+    photo_view_title = lv_label_create(top);
+    lv_obj_set_style_text_font(photo_view_title, &lv_font_music_16, 0);
+    lv_obj_set_style_text_color(photo_view_title, C_WHITE, 0);
+    lv_obj_set_width(photo_view_title, 170);
+    lv_label_set_long_mode(photo_view_title, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(photo_view_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(photo_view_title, "");
+    lv_obj_align(photo_view_title, LV_ALIGN_TOP_MID, 0, 6);
+
+    photo_view_bg_btn = lv_obj_create(scr_photo_view);
+    lv_obj_remove_style_all(photo_view_bg_btn);
+    lv_obj_set_size(photo_view_bg_btn, 124, 34);
+    lv_obj_set_pos(photo_view_bg_btn, (UI_W - 124) / 2, UI_H - 44);
+    lv_obj_set_style_radius(photo_view_bg_btn, 17, 0);
+    lv_obj_set_style_bg_color(photo_view_bg_btn, C_ROW, 0);
+    lv_obj_set_style_bg_opa(photo_view_bg_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(photo_view_bg_btn, 1, 0);
+    lv_obj_set_style_border_color(photo_view_bg_btn, C_ORANGE, 0);
+    lv_obj_set_style_border_opa(photo_view_bg_btn, 170, 0);
+    lv_obj_clear_flag(photo_view_bg_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(photo_view_bg_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(photo_view_bg_btn, photo_view_setbg_cb, LV_EVENT_CLICKED, NULL);
+    press_feedback(photo_view_bg_btn);
+
+    lv_obj_t * blbl = lv_label_create(photo_view_bg_btn);
+    lv_obj_set_style_text_font(blbl, &lv_font_music_16, 0);
+    lv_obj_set_style_text_color(blbl, C_WHITE, 0);
+    lv_label_set_text(blbl, "设为背景");
+    lv_obj_center(blbl);
+}
+
+/* 开机恢复 SD 背景：SD 卡 3s 后才上电，轮询到就绪后按 VM 文件名解码 */
+static uint8_t     sd_bg_restore_tries;
+
+static void sd_bg_restore_cb(lv_timer_t * t)
+{
+    if (!ai_bg_sd_pending()) {
+        lv_timer_del(t);
+        return;
+    }
+    if (!sd_media_ready()) {
+        if (++sd_bg_restore_tries > 60) {
+            printf("[BG] SD bg restore timeout\n");
+            ai_bg_sd_fail();
+            clock_bg_visibility_refresh();
+            lv_timer_del(t);
+        }
+        return;
+    }
+
+    int ok = 0;
+    char key[SD_MEDIA_NAME_LEN] = {0};
+    int n = syscfg_read(VM_STORY_BG_SD_INDEX, key, sizeof(key));
+    lv_color_t *fb = photo_fb_ensure();
+    if (fb && n > 0) {
+        key[sizeof(key) - 1] = 0;
+        int cnt = sd_media_scan_photos();
+        for (int i = 0; i < cnt; i++) {
+            const sd_media_file_t *f = sd_media_photo_get(i);
+            if (f && strcmp(f->key, key) == 0 &&
+                sd_media_photo_decode(i, fb, UI_W, UI_H) == 0) {
+                if (ai_bg_set_static_image(fb, NULL) == 0) ok = 1;
+                break;
+            }
+        }
+    }
+    if (!ok) {
+        printf("[BG] SD bg restore fail key=%s\n", key);
+        ai_bg_sd_fail();
+    }
+    clock_bg_visibility_refresh();
+    lv_timer_del(t);
 }
 
 /* ---------------- 10.2 计时（秒表） ---------------- */
@@ -9418,6 +9971,10 @@ static void build_music_screen(void)
     lv_label_set_text(mus_src_tag, "蓝牙");
     /* 放到状态栏下方，避免和右上角状态栏的 Mic / 电量图标重叠 */
     lv_obj_align(mus_src_tag, LV_ALIGN_TOP_RIGHT, -UI_SAFE_LR, 32);
+    /* 点音源标签切换：蓝牙 <-> SD 卡本地音乐 */
+    lv_obj_add_flag(mus_src_tag, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(mus_src_tag, 12);
+    lv_obj_add_event_cb(mus_src_tag, mus_src_tag_cb, LV_EVENT_CLICKED, NULL);
 
     /* 封面：渐变圆 + 外发光 + 轻微呼吸 */
     mus_cover = lv_obj_create(scr_music);
@@ -11053,6 +11610,7 @@ void watch_ui_init(lv_ui * ui)
     build_notif_screen();
     build_charge_screen();
     build_photos_screen();
+    build_photo_view_screen();
     build_sw_screen();
     build_phone_screen();
     build_call_screen();
@@ -11096,6 +11654,12 @@ void watch_ui_init(lv_ui * ui)
     lv_timer_create(idle_check_cb, 1000, NULL);
     lv_disp_trig_activity(NULL);        /* 从 UI 就绪开始计 3 分钟空闲 */
 #endif
+
+    /* 如果上次选的是 SD 卡照片背景，等 SD 卡挂载后恢复（卡未就绪时 30s 超时退表盘） */
+    if (ai_bg_sd_pending()) {
+        sd_bg_restore_tries = 0;
+        lv_timer_create(sd_bg_restore_cb, 500, NULL);
+    }
 
     lv_scr_load(scr_boot);
 

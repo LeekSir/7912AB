@@ -94,6 +94,10 @@ static gd_GIF *gif_open(gd_GIF *gif_base)
     /* Width x Height */
     width  = read_num(gif_base);
     height = read_num(gif_base);
+    if (width == 0 || height == 0 || (uint32_t)width * height > 1024U * 1024U) {
+        LV_LOG_WARN("invalid size\n");
+        goto fail;
+    }
     /* FDSZ */
     f_gif_read(gif_base, &fdsz, 1);
     /* Presence of GCT */
@@ -500,6 +504,13 @@ read_image(gd_GIF *gif)
     gif->fy = read_num(gif);
     gif->fw = read_num(gif);
     gif->fh = read_num(gif);
+    /* 防止恶意/损坏 GIF 的子帧越出逻辑画布：后面按 fw/fh 写 canvas/frame */
+    if (gif->fw == 0 || gif->fh == 0 ||
+        gif->fx >= gif->width || gif->fy >= gif->height ||
+        (int)gif->fx + (int)gif->fw > (int)gif->width ||
+        (int)gif->fy + (int)gif->fh > (int)gif->height) {
+        return -1;
+    }
     f_gif_read(gif, &fisrz, 1);
     interlace = fisrz & 0x40;
     /* Ignore Sort Flag. */

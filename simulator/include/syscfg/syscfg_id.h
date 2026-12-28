@@ -9,6 +9,8 @@
 #define WIFI_STA_INFO_IDX_START     180
 #define WIFI_STA_INFO_IDX_END       (WIFI_STA_INFO_IDX_START + NETWORK_SSID_INFO_CNT)
 #define VM_STORY_WIFI_RECONFIG_INDEX 172
+#define VM_STORY_BG_INDEX          173
+#define VM_STORY_BG_SD_INDEX       174
 #define VM_STORY_ALARM_INDEX       175
 #define CFG_MUSIC_VOL               83
 #define CFG_BT_MAC_ADDR             102

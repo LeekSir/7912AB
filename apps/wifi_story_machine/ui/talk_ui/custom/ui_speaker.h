@@ -10,10 +10,11 @@
 #include <stdint.h>
 #include "lvgl.h"
 
-/* 当前音源：蓝牙 A2DP / WiFi 在线点播 */
+/* 当前音源：蓝牙 A2DP / WiFi 在线点播 / SD 卡本地 mp3 */
 typedef enum {
     UI_SRC_BT = 0,
-    UI_SRC_ONLINE
+    UI_SRC_ONLINE,
+    UI_SRC_SD
 } ui_src_t;
 
 /* 全局设备状态（UI 侧唯一真值源，后续阶段直接改字段再刷新） */

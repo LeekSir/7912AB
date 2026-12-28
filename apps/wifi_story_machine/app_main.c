@@ -9,7 +9,7 @@
 #include "event/device_event.h"
 #include "event/net_event.h"
 #include "wifi/wifi_connect.h"
-#ifdef CONFIG_STORY_SD_SELFTEST
+#ifdef CONFIG_STORY_SD_MEDIA
 #include "asm/gpio.h"
 #include "asm/clock.h"
 #include "asm/WL82.h"
@@ -269,171 +269,18 @@ static void story_bringup_hb(void *p)
     }
 }
 
-#ifdef CONFIG_STORY_SD_SELFTEST
-/* 临时 SD 自检：开机 3s 后按旧豆包页升级按钮的路径初始化并挂载 sd0，
-   只打印驱动/挂载日志，不执行升级。调完删掉或关掉宏 */
-static volatile int sd_pin_mon_run;
+#ifdef CONFIG_STORY_SD_MEDIA
+/* 开机 3s 后给 TF 卡上电（PA4 低有效）并挂载 sd0（dev_manager_init），
+   供相册读取 photo/ 图片与音乐读取 music/ 下的 mp3。 */
+extern void sd_media_boot_init(void);
+extern int sd_media_ready(void);
 
-static void story_sd_dump_pins(const char *tag)
+static void story_sd_init_task(void *p)
 {
-    u32 out = JL_PORTA->OUT, in = JL_PORTA->IN, dir = JL_PORTA->DIR;
-    u32 pu = JL_PORTA->PU, pd = JL_PORTA->PD, die = JL_PORTA->DIE;
-
-    printf("SD_GPIO[%s]: PA4 O%d I%d D%d PU%d PD%d DIE%d | "
-           "CMD7 O%d I%d D%d PU%d DIE%d | CLK8 O%d I%d D%d PU%d DIE%d | "
-           "DAT9 O%d I%d D%d PU%d DIE%d\r\n", tag,
-           (out >> 4) & 1, (in >> 4) & 1, (dir >> 4) & 1, (pu >> 4) & 1, (pd >> 4) & 1, (die >> 4) & 1,
-           (out >> 7) & 1, (in >> 7) & 1, (dir >> 7) & 1, (pu >> 7) & 1, (die >> 7) & 1,
-           (out >> 8) & 1, (in >> 8) & 1, (dir >> 8) & 1, (pu >> 8) & 1, (die >> 8) & 1,
-           (out >> 9) & 1, (in >> 9) & 1, (dir >> 9) & 1, (pu >> 9) & 1, (die >> 9) & 1);
-    printf("SD_REG[%s]: IOMAP_CON0=%08x SD0_CON0=%08x CON1=%08x CON2=%08x | PB8 O%d D%d PU%d | SDPG_CON=0x%02x\r\n", tag,
-           JL_IOMAP->CON0, JL_SD0->CON0, JL_SD0->CON1, JL_SD0->CON2,
-           (JL_PORTB->OUT >> 8) & 1, (JL_PORTB->DIR >> 8) & 1, (JL_PORTB->PU >> 8) & 1,
-           p33_rx_1byte(P3_SDPG_CON));
-}
-
-/* 采样 PA7/PA8/PA9 电平变化次数：验证 SD 控制器有没有真的输出 CLK/CMD 波形。
-   只读 IN 寄存器，不改变引脚配置。 */
-static void sd_pin_monitor_task(void *p)
-{
-    u32 last = timer_get_ms();
-    u32 sum7 = 0, sum8 = 0, sum9 = 0, c0_chg = 0;
-    u32 c0_or = 0, c0_and = 0xffffffff;
-    int cpu = current_cpu_id();
-    volatile u8 *cb = (volatile u8 *)0x01c1933cUL;
-    u8 prev_op = 0;
-    u8 snap_cmd8[4] = {0}, snap_cmd41[4] = {0}, snap_cmd55[4] = {0};
-    u32 cnt_cmd8 = 0, cnt_cmd41 = 0, cnt_cmd55 = 0;
-
-    printf("SD_MON: task start cpu=%d\r\n", cpu);
-    while (1) {
-        u32 in, p7, p8, p9, c7 = 0, c8 = 0, c9 = 0;
-        u32 now, el, pc0 = JL_SD0->CON0;
-
-        if (!sd_pin_mon_run) {
-            os_time_dly(20);
-            last = timer_get_ms();
-            sum7 = sum8 = sum9 = 0;
-            c0_chg = 0;
-            c0_or = 0;
-            c0_and = 0xffffffff;
-            continue;
-        }
-
-        in = JL_PORTA->IN;
-        p7 = (in >> 7) & 1;
-        p8 = (in >> 8) & 1;
-        p9 = (in >> 9) & 1;
-        for (u32 i = 0; i < 60000; i++) {
-            u32 cur = JL_PORTA->IN;
-            u32 c0 = JL_SD0->CON0;
-            u32 b7 = (cur >> 7) & 1;
-            u32 b8 = (cur >> 8) & 1;
-            u32 b9 = (cur >> 9) & 1;
-            u8 op = cb[0];
-            if (b7 != p7) { c7++; p7 = b7; }
-            if (b8 != p8) { c8++; p8 = b8; }
-            if (b9 != p9) { c9++; p9 = b9; }
-            c0_or |= c0;
-            c0_and &= c0;
-            if (c0 != pc0) { c0_chg++; pc0 = c0; }
-            if (op != prev_op) {
-                /* 新命令刚写入 opcode 时，响应区还是上一条命令的响应 */
-                if (prev_op == 0x48) {
-                    snap_cmd8[0] = cb[7]; snap_cmd8[1] = cb[8];
-                    snap_cmd8[2] = cb[9]; snap_cmd8[3] = cb[10];
-                    cnt_cmd8++;
-                } else if (prev_op == 0x69) {
-                    snap_cmd41[0] = cb[7]; snap_cmd41[1] = cb[8];
-                    snap_cmd41[2] = cb[9]; snap_cmd41[3] = cb[10];
-                    cnt_cmd41++;
-                } else if (prev_op == 0x77) {
-                    snap_cmd55[0] = cb[7]; snap_cmd55[1] = cb[8];
-                    snap_cmd55[2] = cb[9]; snap_cmd55[3] = cb[10];
-                    cnt_cmd55++;
-                }
-                prev_op = op;
-            }
-        }
-        sum7 += c7; sum8 += c8; sum9 += c9;
-        now = timer_get_ms();
-        if ((u32)(now - last) >= 500) {
-            u32 cptr = JL_SD0->CPTR;
-            el = now - last;
-            printf("SD_MON t=%u el=%ums cpu=%d: CMD7 lv=%u e=%u | CLK8 lv=%u e=%u | DAT9 lv=%u e=%u | "
-                   "CON0=%08x chg=%u or=%08x and=%08x CON1=%08x cptr=%08x\r\n",
-                   now, el, cpu, p7, sum7, p8, sum8, p9, sum9,
-                   JL_SD0->CON0, c0_chg, c0_or, c0_and, JL_SD0->CON1, cptr);
-            {
-                /* 诊断：sd0_cmd_buf 固定地址（见 sdk.map），打印命令/响应缓冲区 */
-                printf("SD_BUF live: %02x %02x %02x %02x %02x  %02x %02x %02x %02x %02x %02x %02x %02x\r\n",
-                       cb[0], cb[1], cb[2], cb[3], cb[4],
-                       cb[5], cb[6], cb[7], cb[8], cb[9], cb[10], cb[11], cb[12]);
-                printf("SD_RESP: cmd8 n=%u [%02x %02x %02x %02x] | cmd41 n=%u [%02x %02x %02x %02x] | cmd55 n=%u [%02x %02x %02x %02x]\r\n",
-                       cnt_cmd8, snap_cmd8[0], snap_cmd8[1], snap_cmd8[2], snap_cmd8[3],
-                       cnt_cmd41, snap_cmd41[0], snap_cmd41[1], snap_cmd41[2], snap_cmd41[3],
-                       cnt_cmd55, snap_cmd55[0], snap_cmd55[1], snap_cmd55[2], snap_cmd55[3]);
-                cnt_cmd8 = cnt_cmd41 = cnt_cmd55 = 0;
-            }
-            if (cptr >= 0x1c00000 && cptr < 0x1c40000) {
-                u8 *b = (u8 *)cptr;
-                printf("SD_BUF: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\r\n",
-                       b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-                       b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
-            }
-            sum7 = sum8 = sum9 = 0;
-            c0_chg = 0; c0_or = 0; c0_and = 0xffffffff;
-            last = now;
-        }
-        if (cpu != 1) {
-            os_time_dly(1);
-        }
-    }
-}
-
-static void story_sd_selftest_task(void *p)
-{
-    struct __dev *dev = NULL;
-    FILE *fp;
-    u32 t0;
-
-    sd_pin_mon_run = 1;
-    os_task_create(sd_pin_monitor_task, NULL, 4, 1024, 0, "#C1sd_pin_mon");
-
-    story_sd_dump_pins("boot");
-    os_time_dly(300);   /* 3s：等系统/UI 稳定 */
-
-    story_sd_dump_pins("selftest_start");
-    printf("SD_SELFTEST: start pa4_out=%d pa4_in=%d sys=%d hsb=%d lsb=%d sd=%d\r\n",
-           (JL_PORTA->OUT >> 4) & 1, (JL_PORTA->IN >> 4) & 1,
-           clk_get("sys"), clk_get("hsb"), clk_get("timer"), clk_get("sd"));
-
-    t0 = timer_get_ms();
-    dev_manager_init();
-    sd_pin_mon_run = 0;
-    story_sd_dump_pins("done");
-    printf("SD_SELFTEST: dev_manager_init done, cost %ums\r\n",
-           (u32)(timer_get_ms() - t0));
-
-    dev = dev_manager_find_spec("sd0", 0);
-    printf("SD_SELFTEST: sd0 dev=0x%08x ready=%d\r\n",
-           (u32)dev, sdcard_storage_device_ready("sd0"));
-    if (dev) {
-        const char *root = dev_manager_get_root_path(dev);
-        printf("SD_SELFTEST: root=%s\r\n", root ? root : "(null)");
-
-        fp = fopen("storage/sd0/C/update.ufw", "r");
-        printf("SD_SELFTEST: fopen update.ufw=%s\r\n", fp ? "OK" : "FAIL");
-        if (fp) {
-            u8 hdr[8] = {0};
-            int n = fread(hdr, 1, sizeof(hdr), fp);
-            printf("SD_SELFTEST: fread=%d hdr=%02x %02x %02x %02x\r\n",
-                   n, hdr[0], hdr[1], hdr[2], hdr[3]);
-            fclose(fp);
-        }
-    }
-    printf("SD_SELFTEST: done\r\n");
-
+    (void)p;
+    os_time_dly(300);
+    sd_media_boot_init();
+    printf("SD_MEDIA: boot init done ready=%d\r\n", sd_media_ready());
     while (1) {
         os_time_dly(1000);
     }
@@ -702,10 +549,9 @@ void app_main()
         extern void power_key_boot_decide(void);
         power_key_boot_decide();
     }
-    /* SD 不在开机时挂载：卡异常会拖住启动/电源键，改为豆包页“升级”按需初始化 */
     os_task_create(story_bringup_hb, NULL, 10, 1024, 0, "story_bringup_hb");
-#ifdef CONFIG_STORY_SD_SELFTEST
-    os_task_create(story_sd_selftest_task, NULL, 4, 1024, 0, "sd_selftest");
+#ifdef CONFIG_STORY_SD_MEDIA
+    os_task_create(story_sd_init_task, NULL, 4, 1024, 0, "sd_init");
 #endif
 #ifdef CONFIG_STORY_AUDIO_TEST
     os_task_create(story_mic_test_task, NULL, 11, 2048, 0, "story_mic_test");

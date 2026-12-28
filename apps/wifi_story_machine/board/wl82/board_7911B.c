@@ -1390,20 +1390,10 @@ void board_early_init()
 #ifndef SD_PW_EN_LEVEL
 #define SD_PW_EN_LEVEL 1
 #endif
-    /* SD 卡电源 PW_EN = PA4；极性可用 SD_PW_EN_LEVEL 覆盖做排除测试 */
+    /* SD 卡电源 SD_PW_EN_IC = PA4，低有效（SD_PW_EN_LEVEL=0 供电） */
     gpio_direction_output(IO_PORTA_04, SD_PW_EN_LEVEL);
     mdelay(10);
     printf("SD: PW_EN PA4=%d (level=%d)\n", gpio_read(IO_PORTA_04), SD_PW_EN_LEVEL);
-    /* 实验：SD power gate（PB8 = SDGAT/SD Power Gate，原理图 SD_PW_EN_IC 低有效） */
-    {
-        extern void sdpg_config(int enable);
-        sdpg_config(1);                     /* 配置 P3_SDPG_CON + PB8 为强输出 */
-        gpio_set_pull_up(IO_PORTB_08, 0);
-        gpio_direction_output(IO_PORTB_08, 0); /* SD_PW_EN_IC 拉低 = 给 TF 卡供电 */
-        printf("SD: power gate PB8 OUT=%d DIR=%d PU=%d, SDPG_CON=0x%02x\n",
-               (JL_PORTB->OUT >> 8) & 1, (JL_PORTB->DIR >> 8) & 1, (JL_PORTB->PU >> 8) & 1,
-               p33_rx_1byte(P3_SDPG_CON));
-    }
     devices_init();
 }
 
