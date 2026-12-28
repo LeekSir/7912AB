@@ -296,6 +296,7 @@ static const app_def_t apps[] = {
     { LV_SYMBOL_BELL,         "闹钟", 0xFFE066, 0xDFA200, 9 },
     { LV_SYMBOL_LOOP,         "计时", 0x9A9AFF, 0x3F3FD6, 12 },   /* 图标用自绘秒表 */
     { LV_SYMBOL_CALL,         "电话", 0x7BE87B, 0x1E9E1E, 13 },
+    { LV_SYMBOL_SD_CARD,      "SD卡", 0x58D6C8, 0x1B8E85, 14 },
 };
 #define APP_CNT ((uint8_t)(sizeof(apps) / sizeof(apps[0])))
 
@@ -715,6 +716,8 @@ static void calendar_open(void);
 static void build_ota_screen(void);
 static void build_photos_screen(void);
 static void build_photo_view_screen(void);
+static void build_sd_files_screen(void);
+static void sd_files_open(void);
 static void build_sw_screen(void);
 static void build_phone_screen(void);
 static void build_call_screen(void);
@@ -2347,6 +2350,7 @@ static void zoom_reveal(lv_obj_t * from, uint32_t color, void (*action)(void))
 /* App 打开动作表（供圆形放大转场调用） */
 static void act_settings(void)  { lv_scr_load_anim(scr_settings, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false); }
 static void act_photos(void)    { photos_open(); }
+static void act_sd_files(void)  { sd_files_open(); }
 static void act_sw(void)        { sw_open(); }
 static void act_phone(void)     { phone_open(); }
 static void act_network(void)
@@ -2424,6 +2428,9 @@ static void app_open_id(uint8_t id)
         break;
     case 13:
         zoom_reveal(NULL, c, act_phone);
+        break;
+    case 14:
+        zoom_reveal(NULL, c, act_sd_files);
         break;
     default:
         toast_show("开发中");
@@ -8349,20 +8356,16 @@ static lv_obj_t * simple_pill_btn(lv_obj_t * parent, const char * txt,
     return b;
 }
 
-/* ---------------- 10.1 相册 ----------------
- * 主页背景选择页：原表盘 + 3 套内置主题 + SD 卡 photo/ 目录下的图片。
- * 内置主题点击即设为表盘首页背景并回首页；
- * SD 图片点击进入全屏预览（放大显示），预览页可「设为背景」。
- * 支持 JPG/JPEG、PNG、BMP、GIF（首帧）以及原有 AIBG 内置动画。 */
+/* ---------------- 10.1 相册（只展示 SD 卡 photo/ 里的图片） ----------------
+ * 相册页只显示 SD 卡 photo/ 目录下的图片（JPG/PNG/BMP/GIF，GIF 做背景时为动图）。
+ * 点图片进入全屏预览，预览页可「设为背景」；顶部「原表盘」恢复默认表盘。
+ * SD 卡目录/文件列表放在单独的「SD卡」App（10.1.3）。 */
 #define PHOTO_CARD_W   122
 #define PHOTO_CARD_H   92
 #define PHOTO_ROW_PITCH 100
 
 static lv_obj_t *photo_scroll;
 static lv_obj_t *photo_content;
-static lv_obj_t *photo_card[AI_BG_BUILTIN_CNT];
-static lv_obj_t *photo_thumb_obj[AI_BG_BUILTIN_CNT];
-static lv_obj_t *photo_name_lbl[AI_BG_BUILTIN_CNT];
 static lv_obj_t *photo_dyn_card[SD_MEDIA_MAX_PHOTOS];
 static uint8_t   photo_dyn_cnt;
 static lv_obj_t *photo_sd_hint;
@@ -8384,29 +8387,23 @@ static lv_color_t *photo_fb_ensure(void)
     return photo_fb;
 }
 
+static const char *photo_kind_tag(uint8_t kind)
+{
+    switch(kind) {
+    case SD_MEDIA_KIND_JPG: return "JPG";
+    case SD_MEDIA_KIND_PNG: return "PNG";
+    case SD_MEDIA_KIND_BMP: return "BMP";
+    case SD_MEDIA_KIND_GIF: return "GIF";
+    default: return "IMG";
+    }
+}
+
 static void photos_refresh(void)
 {
-    u8 cur = ai_bg_current();
-    for (u8 i = 0; i < AI_BG_BUILTIN_CNT; i++) {
-        if (photo_card[i] == NULL) continue;
-        bool sel = (cur == i);
-        lv_obj_set_style_border_opa(photo_card[i], sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-        if (photo_name_lbl[i]) {
-            lv_obj_set_style_text_color(photo_name_lbl[i], sel ? C_ORANGE : C_WHITE, 0);
-        }
-        if (photo_thumb_obj[i] && lv_obj_has_flag(photo_thumb_obj[i], LV_OBJ_FLAG_HIDDEN)) {
-            const lv_img_dsc_t *dsc = ai_bg_thumb(i);
-            if (dsc) {
-                lv_img_set_src(photo_thumb_obj[i], dsc);
-                lv_obj_clear_flag(photo_thumb_obj[i], LV_OBJ_FLAG_HIDDEN);
-            }
-        }
-    }
-
-    /* SD 背景高亮：与 VM 里保存的文件名比对 */
     char selkey[SD_MEDIA_NAME_LEN] = {0};
     bool sd_sel = false;
-    if (cur == AI_BG_SD && syscfg_read(VM_STORY_BG_SD_INDEX, selkey, sizeof(selkey)) > 0) {
+    if (ai_bg_current() == AI_BG_SD &&
+        syscfg_read(VM_STORY_BG_SD_INDEX, selkey, sizeof(selkey)) > 0) {
         selkey[sizeof(selkey) - 1] = 0;
         sd_sel = true;
     }
@@ -8418,17 +8415,36 @@ static void photos_refresh(void)
     }
 }
 
-static void photos_card_cb(lv_event_t * e)
+static void photos_reset_face_cb(lv_event_t * e)
 {
-    u8 id = (u8)(uintptr_t)lv_event_get_user_data(e);
-    if (ai_bg_select(id) != 0) {
-        toast_show("背景加载失败");
+    (void)e;
+    if (ai_bg_select(AI_BG_OFF) != 0) {
+        toast_show("设置失败");
         return;
     }
-    photos_refresh();
     clock_bg_visibility_refresh();
-    /* 选好 GIF 背景后直接进表盘首页，之后就是原来的正常流程 */
+    toast_show("设置成功");
     lv_scr_load_anim(scr_clock, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
+}
+
+/* 把第 idx 张图片设为表盘背景：GIF 优先走动图，失败则用预览首帧静态图 */
+static int photos_apply_background(int idx, const sd_media_file_t *f, bool persist)
+{
+    if (f == NULL) return -1;
+    const char *key = persist ? f->key : NULL;
+
+    if (f->kind == SD_MEDIA_KIND_GIF) {
+        uint8_t *buf = NULL;
+        uint32_t sz = 0;
+        if (sd_media_photo_read_raw(idx, &buf, &sz, 1536u * 1024u) == 0) {
+            if (ai_bg_set_gif_data(buf, sz, key) == 0) {
+                return 0;
+            }
+            free(buf);
+        }
+    }
+    if (photo_fb == NULL) return -1;
+    return ai_bg_set_static_image(photo_fb, key);
 }
 
 /* ---------------- 10.1.1 SD 图片全屏预览 ---------------- */
@@ -8444,7 +8460,7 @@ static void photo_view_setbg_cb(lv_event_t * e)
     if (photo_view_idx < 0 || photo_fb == NULL) return;
     const sd_media_file_t *f = sd_media_photo_get(photo_view_idx);
     if (f == NULL) return;
-    if (ai_bg_set_static_image(photo_fb, f->key) != 0) {
+    if (photos_apply_background(photo_view_idx, f, true) != 0) {
         toast_show("设置失败");
         return;
     }
@@ -8497,7 +8513,10 @@ static void photos_view_open(int idx)
     lv_img_set_src(photo_view_img, &photo_view_dsc);
     lv_obj_invalidate(photo_view_img);
     if (photo_view_title) {
-        lv_label_set_text(photo_view_title, f->name[0] ? f->name : "图片");
+        char tbuf[SD_MEDIA_NAME_LEN + 8];
+        snprintf(tbuf, sizeof(tbuf), "[%s] %s", photo_kind_tag(f->kind),
+                 f->name[0] ? f->name : "图片");
+        lv_label_set_text(photo_view_title, tbuf);
     }
     if (lv_scr_act() != scr_photo_view) {
         lv_scr_load_anim(scr_photo_view, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
@@ -8533,7 +8552,7 @@ static void photos_sd_rebuild(void)
     int n = 0;
     const char *hint = NULL;
     if (!sd_media_ready()) {
-        hint = "SD 卡未就绪";
+        hint = "SD 卡请稍等";
     } else {
         n = sd_media_scan_photos();
         if (n <= 0) {
@@ -8545,7 +8564,7 @@ static void photos_sd_rebuild(void)
     for (int i = 0; i < n && photo_dyn_cnt < SD_MEDIA_MAX_PHOTOS; i++) {
         const sd_media_file_t *f = sd_media_photo_get(i);
         if (f == NULL) break;
-        int slot = AI_BG_BUILTIN_CNT + i;
+        int slot = i;
         lv_obj_t * card = lv_obj_create(photo_content);
         lv_obj_remove_style_all(card);
         lv_obj_set_size(card, PHOTO_CARD_W, PHOTO_CARD_H);
@@ -8563,9 +8582,15 @@ static void photos_sd_rebuild(void)
 
         lv_obj_t * ic = lv_label_create(card);
         lv_obj_set_style_text_font(ic, &lv_font_montserrat_28, 0);
-        lv_obj_set_style_text_color(ic, C_SUB, 0);
-        lv_label_set_text(ic, LV_SYMBOL_IMAGE);
+        lv_obj_set_style_text_color(ic, f->kind == SD_MEDIA_KIND_GIF ? C_ORANGE : C_SUB, 0);
+        lv_label_set_text(ic, f->kind == SD_MEDIA_KIND_GIF ? LV_SYMBOL_PLAY : LV_SYMBOL_IMAGE);
         lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 10);
+
+        lv_obj_t * tag = lv_label_create(card);
+        lv_obj_set_style_text_font(tag, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(tag, f->kind == SD_MEDIA_KIND_GIF ? C_ORANGE : C_SUB, 0);
+        lv_label_set_text(tag, photo_kind_tag(f->kind));
+        lv_obj_align(tag, LV_ALIGN_TOP_RIGHT, -8, 6);
 
         lv_obj_t * name = lv_label_create(card);
         lv_obj_set_style_text_font(name, &lv_font_music_16, 0);
@@ -8582,17 +8607,15 @@ static void photos_sd_rebuild(void)
         photo_sd_hint = lv_label_create(photo_content);
         lv_obj_set_style_text_font(photo_sd_hint, &lv_font_music_16, 0);
         lv_obj_set_style_text_color(photo_sd_hint, C_SUB, 0);
-        lv_obj_set_width(photo_sd_hint, 260);
+        lv_obj_set_width(photo_sd_hint, 240);
         lv_obj_set_style_text_align(photo_sd_hint, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(photo_sd_hint, hint);
-        lv_obj_set_pos(photo_sd_hint, 18, 4 + 2 * PHOTO_ROW_PITCH + 20);
+        lv_obj_set_pos(photo_sd_hint, 28, 84);
     }
 
-    int total_cards = AI_BG_BUILTIN_CNT + photo_dyn_cnt;
-    int rows = (total_cards + 1) / 2;
+    int rows = (photo_dyn_cnt + 1) / 2;
     int h = rows * PHOTO_ROW_PITCH + 10;
     if (h < 210) h = 210;
-    if (hint && h < 4 * PHOTO_ROW_PITCH) h = 4 * PHOTO_ROW_PITCH;
     lv_obj_set_height(photo_content, h);
     photos_refresh();
 }
@@ -8601,12 +8624,23 @@ static void photos_open(void)
 {
     if(scr_photos == NULL) return;
     photos_sd_rebuild();
+    lv_obj_scroll_to_y(photo_scroll, 0, LV_ANIM_OFF);
     lv_scr_load_anim(scr_photos, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
 }
 
 static void build_photos_screen(void)
 {
     scr_photos = simple_screen_create("相册");
+
+    /* 右上角：恢复原表盘（相册只展示 SD 卡图片，内置主题入口移到此处收口） */
+    lv_obj_t * reset = lv_label_create(scr_photos);
+    lv_obj_set_style_text_font(reset, &lv_font_music_16, 0);
+    lv_obj_set_style_text_color(reset, C_ACCENT, 0);
+    lv_label_set_text(reset, "原表盘");
+    lv_obj_align(reset, LV_ALIGN_TOP_RIGHT, -UI_SAFE_LR, 5);
+    lv_obj_add_flag(reset, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(reset, 12);
+    lv_obj_add_event_cb(reset, photos_reset_face_cb, LV_EVENT_CLICKED, NULL);
 
     photo_scroll = lv_obj_create(scr_photos);
     lv_obj_remove_style_all(photo_scroll);
@@ -8624,48 +8658,6 @@ static void build_photos_screen(void)
     lv_obj_set_size(photo_content, UI_W, 210);
     lv_obj_clear_flag(photo_content, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(photo_content, LV_OBJ_FLAG_CLICKABLE);
-
-    static const lv_coord_t xs[2] = { 20, 154 };
-
-    for (u8 i = 0; i < AI_BG_BUILTIN_CNT; i++) {
-        lv_obj_t * card = lv_obj_create(photo_content);
-        lv_obj_remove_style_all(card);
-        lv_obj_set_size(card, PHOTO_CARD_W, PHOTO_CARD_H);
-        lv_obj_set_pos(card, xs[i % 2], 4 + (i / 2) * PHOTO_ROW_PITCH);
-        lv_obj_set_style_radius(card, UI_R_CARD, 0);
-        lv_obj_set_style_bg_color(card, C_ROW, 0);
-        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(card, 2, 0);
-        lv_obj_set_style_border_color(card, C_ORANGE, 0);
-        lv_obj_set_style_border_opa(card, LV_OPA_TRANSP, 0);
-        lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(card, photos_card_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
-        press_feedback(card);
-        photo_card[i] = card;
-
-        if (i == AI_BG_OFF) {
-            lv_obj_t * ic = lv_label_create(card);
-            lv_obj_set_style_text_font(ic, &lv_font_montserrat_28, 0);
-            lv_obj_set_style_text_color(ic, C_SUB, 0);
-            lv_label_set_text(ic, LV_SYMBOL_HOME);
-            lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 16);
-        } else {
-            lv_obj_t * img = lv_img_create(card);
-            lv_obj_set_size(img, AI_BG_THUMB_W, AI_BG_THUMB_H);
-            lv_obj_align(img, LV_ALIGN_TOP_MID, 0, 4);
-            lv_obj_clear_flag(img, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
-            photo_thumb_obj[i] = img;
-        }
-
-        lv_obj_t * name = lv_label_create(card);
-        lv_obj_set_style_text_font(name, &lv_font_ai_bg_14, 0);
-        lv_obj_set_style_text_color(name, C_WHITE, 0);
-        lv_label_set_text(name, ai_bg_name(i));
-        lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, -4);
-        photo_name_lbl[i] = name;
-    }
 }
 
 static void build_photo_view_screen(void)
@@ -8754,17 +8746,32 @@ static void sd_bg_restore_cb(lv_timer_t * t)
     int ok = 0;
     char key[SD_MEDIA_NAME_LEN] = {0};
     int n = syscfg_read(VM_STORY_BG_SD_INDEX, key, sizeof(key));
-    lv_color_t *fb = photo_fb_ensure();
-    if (fb && n > 0) {
+    if (n > 0) {
         key[sizeof(key) - 1] = 0;
         int cnt = sd_media_scan_photos();
         for (int i = 0; i < cnt; i++) {
             const sd_media_file_t *f = sd_media_photo_get(i);
-            if (f && strcmp(f->key, key) == 0 &&
-                sd_media_photo_decode(i, fb, UI_W, UI_H) == 0) {
-                if (ai_bg_set_static_image(fb, NULL) == 0) ok = 1;
-                break;
+            if (!f || strcmp(f->key, key) != 0) continue;
+
+            if (f->kind == SD_MEDIA_KIND_GIF) {
+                uint8_t *buf = NULL;
+                uint32_t sz = 0;
+                if (sd_media_photo_read_raw(i, &buf, &sz, 1536u * 1024u) == 0) {
+                    if (ai_bg_set_gif_data(buf, sz, NULL) == 0) {
+                        ok = 1;
+                    } else {
+                        free(buf);
+                    }
+                }
             }
+            if (!ok) {
+                lv_color_t *fb = photo_fb_ensure();
+                if (fb && sd_media_photo_decode(i, fb, UI_W, UI_H) == 0 &&
+                    ai_bg_set_static_image(fb, NULL) == 0) {
+                    ok = 1;
+                }
+            }
+            break;
         }
     }
     if (!ok) {
@@ -8772,7 +8779,247 @@ static void sd_bg_restore_cb(lv_timer_t * t)
         ai_bg_sd_fail();
     }
     clock_bg_visibility_refresh();
+    if (ok && lv_scr_act() == scr_clock) {
+        ai_bg_resume();
+    }
     lv_timer_del(t);
+}
+
+/* ---------------- 10.1.3 SD 卡文件列表 ----------------
+ * 独立的「SD卡」App：显示 SD 卡根目录/子目录的目录和文件条目，可点进子目录。
+ * 与相册/音乐 App 分开，方便确认卡里到底放了什么文件。 */
+#define SDF_ROW_H       36
+#define SDF_ROW_PITCH   42
+#define SDF_LIST_W      256
+
+static lv_obj_t *scr_sdfiles;
+static lv_obj_t *sdf_scroll;
+static lv_obj_t *sdf_content;
+static lv_obj_t *sdf_title;
+static char      sdf_path[96];      /* 相对 SD 卡根目录的路径，空=根目录 */
+static sd_media_dir_entry_t sdf_entries[SD_MEDIA_BROWSE_MAX];
+
+static int sdf_ext_eq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        char ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+    }
+    return (*a == 0 && *b == 0);
+}
+
+static int sdf_name_has_ext(const char *name, const char *ext)
+{
+    const char *dot = strrchr(name, '.');
+    return dot && sdf_ext_eq(dot + 1, ext);
+}
+
+static void sdf_rebuild(void);
+static lv_timer_t *sdf_nav_tmr;
+
+static void sdf_nav_timer_cb(lv_timer_t * t)
+{
+    if (sdf_nav_tmr == t) sdf_nav_tmr = NULL;
+    lv_timer_del(t);
+    sdf_rebuild();
+}
+
+static void sdf_back_cb(lv_event_t * e)
+{
+    if (lv_event_get_code(e) == LV_EVENT_GESTURE) {
+        lv_indev_t * indev = lv_event_get_indev(e);
+        if (indev == NULL || lv_indev_get_gesture_dir(indev) != LV_DIR_RIGHT) return;
+    }
+    gesture_wait_release(e);
+    if (sdf_path[0]) {
+        char *slash = strrchr(sdf_path, '/');
+        if (slash) *slash = 0;
+        else sdf_path[0] = 0;
+        sdf_rebuild();
+    } else {
+        lv_scr_load_anim(scr_apps, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
+    }
+}
+
+static void sdf_row_cb(lv_event_t * e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (sdf_nav_tmr) return;       /* 防连点：一次导航完成前忽略第二次点击 */
+    if (idx < 0 || idx >= SD_MEDIA_BROWSE_MAX) return;
+    const sd_media_dir_entry_t *en = &sdf_entries[idx];
+    if (!en->is_dir || !en->name[0]) return;
+    int len = (int)strlen(sdf_path);
+    int nl = (int)strlen(en->name);
+    if (len + (len ? 1 : 0) + nl >= (int)sizeof(sdf_path)) return;
+    if (len) sdf_path[len++] = '/';
+    memcpy(sdf_path + len, en->name, (size_t)nl + 1);
+    if (sdf_nav_tmr) lv_timer_del(sdf_nav_tmr);
+    sdf_nav_tmr = lv_timer_create(sdf_nav_timer_cb, 20, NULL);
+}
+
+static void sdf_title_refresh(void)
+{
+    if (!sdf_title) return;
+    if (sdf_path[0]) {
+        lv_label_set_text_fmt(sdf_title, "SD卡/%s", sdf_path);
+    } else {
+        lv_label_set_text(sdf_title, "SD卡");
+    }
+}
+
+static void sdf_rebuild(void)
+{
+    if (!sdf_content) return;
+    lv_obj_clean(sdf_content);
+    sdf_title_refresh();
+
+    int n = 0;
+    const char *hint = NULL;
+    if (!sd_media_ready()) {
+        hint = "SD 卡请稍等";
+    } else {
+        n = sd_media_browse(sdf_path, sdf_entries, SD_MEDIA_BROWSE_MAX);
+        if (n <= 0) hint = "文件夹为空";
+    }
+
+    for (int i = 0; i < n; i++) {
+        sd_media_dir_entry_t *en = &sdf_entries[i];
+        lv_obj_t * row = lv_obj_create(sdf_content);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_size(row, SDF_LIST_W, SDF_ROW_H);
+        lv_obj_set_pos(row, 0, i * SDF_ROW_PITCH);
+        lv_obj_set_style_radius(row, 10, 0);
+        lv_obj_set_style_bg_color(row, C_ROW, 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+
+        const char *sym = LV_SYMBOL_DOWNLOAD;
+        uint32_t icon_hex = 0x8E8E93;
+        if (en->is_dir) {
+            sym = LV_SYMBOL_DIRECTORY;
+            icon_hex = 0xFFC94D;
+        } else if (sdf_name_has_ext(en->name, "jpg") || sdf_name_has_ext(en->name, "jpeg") ||
+                   sdf_name_has_ext(en->name, "png") || sdf_name_has_ext(en->name, "bmp") ||
+                   sdf_name_has_ext(en->name, "gif")) {
+            sym = LV_SYMBOL_IMAGE;
+            icon_hex = 0x7BE87B;
+        } else if (sdf_name_has_ext(en->name, "mp3")) {
+            sym = LV_SYMBOL_AUDIO;
+            icon_hex = 0xFF7A7A;
+        }
+
+        lv_obj_t * ic = lv_label_create(row);
+        lv_obj_set_style_text_font(ic, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_color(ic, lv_color_hex(icon_hex), 0);
+        lv_label_set_text(ic, sym);
+        lv_obj_align(ic, LV_ALIGN_LEFT_MID, 8, 0);
+
+        lv_obj_t * nm = lv_label_create(row);
+        lv_obj_set_style_text_font(nm, &lv_font_music_16, 0);
+        lv_obj_set_style_text_color(nm, C_WHITE, 0);
+        lv_obj_set_width(nm, 170);
+        lv_label_set_long_mode(nm, LV_LABEL_LONG_DOT);
+        lv_label_set_text(nm, en->name);
+        lv_obj_align(nm, LV_ALIGN_LEFT_MID, 38, 0);
+
+        lv_obj_t * rt = lv_label_create(row);
+        lv_obj_set_style_text_font(rt, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(rt, C_SUB, 0);
+        if (en->is_dir) {
+            lv_label_set_text(rt, LV_SYMBOL_RIGHT);
+        } else {
+            char extbuf[8] = {0};
+            const char *dot = strrchr(en->name, '.');
+            if (dot && dot[1]) {
+                int k = 0;
+                for (const char *q = dot + 1; *q && k < 5; q++, k++) {
+                    char c = *q;
+                    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+                    extbuf[k] = c;
+                }
+                extbuf[k] = 0;
+            }
+            lv_label_set_text(rt, extbuf[0] ? extbuf : "FILE");
+        }
+        lv_obj_align(rt, LV_ALIGN_RIGHT_MID, -8, 0);
+
+        if (en->is_dir) {
+            lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_event_cb(row, sdf_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+            press_feedback(row);
+        }
+    }
+
+    if (hint) {
+        lv_obj_t * l = lv_label_create(sdf_content);
+        lv_obj_set_style_text_font(l, &lv_font_music_16, 0);
+        lv_obj_set_style_text_color(l, C_SUB, 0);
+        lv_obj_set_width(l, SDF_LIST_W - 20);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(l, hint);
+        lv_obj_set_pos(l, 10, 84);
+    }
+
+    int h = n * SDF_ROW_PITCH + 8;
+    if (h < 204) h = 204;
+    lv_obj_set_height(sdf_content, h);
+    lv_obj_scroll_to_y(sdf_scroll, 0, LV_ANIM_OFF);
+}
+
+static void sd_files_open(void)
+{
+    if (scr_sdfiles == NULL) return;
+    sdf_path[0] = 0;
+    sdf_rebuild();
+    lv_scr_load_anim(scr_sdfiles, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+}
+
+static void build_sd_files_screen(void)
+{
+    scr_sdfiles = lv_obj_create(NULL);
+    lv_obj_remove_style_all(scr_sdfiles);
+    lv_obj_set_style_bg_color(scr_sdfiles, C_BG, 0);
+    lv_obj_set_style_bg_opa(scr_sdfiles, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(scr_sdfiles, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(scr_sdfiles, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(scr_sdfiles, sdf_back_cb, LV_EVENT_GESTURE, NULL);
+
+    lv_obj_t * back = lv_label_create(scr_sdfiles);
+    lv_obj_set_style_text_font(back, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(back, C_ACCENT, 0);
+    lv_label_set_text(back, LV_SYMBOL_LEFT);
+    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 36, 14);
+    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(back, 16);
+    lv_obj_add_event_cb(back, sdf_back_cb, LV_EVENT_CLICKED, NULL);
+
+    sdf_title = lv_label_create(scr_sdfiles);
+    lv_obj_set_style_text_font(sdf_title, &lv_font_music_16, 0);
+    lv_obj_set_style_text_color(sdf_title, C_SUB, 0);
+    lv_obj_set_width(sdf_title, 190);
+    lv_label_set_long_mode(sdf_title, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(sdf_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(sdf_title, "SD卡");
+    lv_obj_align(sdf_title, LV_ALIGN_TOP_MID, 0, 7);
+
+    sdf_scroll = lv_obj_create(scr_sdfiles);
+    lv_obj_remove_style_all(sdf_scroll);
+    lv_obj_set_pos(sdf_scroll, 20, 32);
+    lv_obj_set_size(sdf_scroll, SDF_LIST_W, 204);
+    lv_obj_set_style_bg_opa(sdf_scroll, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_pad_all(sdf_scroll, 0, 0);
+    lv_obj_set_scroll_dir(sdf_scroll, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(sdf_scroll, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_flag(sdf_scroll, LV_OBJ_FLAG_SCROLLABLE);
+
+    sdf_content = lv_obj_create(sdf_scroll);
+    lv_obj_remove_style_all(sdf_content);
+    lv_obj_set_pos(sdf_content, 0, 0);
+    lv_obj_set_size(sdf_content, SDF_LIST_W, 204);
+    lv_obj_clear_flag(sdf_content, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(sdf_content, LV_OBJ_FLAG_CLICKABLE);
 }
 
 /* ---------------- 10.2 计时（秒表） ---------------- */
@@ -11611,6 +11858,7 @@ void watch_ui_init(lv_ui * ui)
     build_charge_screen();
     build_photos_screen();
     build_photo_view_screen();
+    build_sd_files_screen();
     build_sw_screen();
     build_phone_screen();
     build_call_screen();

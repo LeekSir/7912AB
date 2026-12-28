@@ -19,6 +19,9 @@
 #include "syscfg/syscfg_id.h"
 #include "zliblite/zlib.h"
 #include "ai_bg.h"
+#if LV_USE_GIF
+#include "src/extra/libs/gif/gifdec.h"
+#endif
 
 #define AIBG_W              296
 #define AIBG_H              240
@@ -68,6 +71,12 @@ typedef struct {
     lv_img_dsc_t dsc;
     lv_obj_t *img;
     lv_timer_t *timer;
+#if LV_USE_GIF
+    gd_GIF *gif;            /* SD 卡 GIF 动图背景 */
+    u8 *gif_data;
+    u32 gif_next_ms;
+    u16 gif_w, gif_h;
+#endif
     bool active;
     bool sd_pending;        /* 开机待恢复 SD 照片背景 */
     u8 current;
@@ -389,13 +398,82 @@ static void free_source(ai_bg_ctx_t *b)
         free(b->raw);
         b->raw = NULL;
     }
+#if LV_USE_GIF
+    if (b->gif) {
+        gd_close_gif(b->gif);
+        b->gif = NULL;
+    }
+    if (b->gif_data) {
+        free(b->gif_data);
+        b->gif_data = NULL;
+    }
+    b->gif_w = b->gif_h = 0;
+#endif
 }
+
+#if LV_USE_GIF
+static void gif_scale_to_fb(ai_bg_ctx_t *b, const u8 *canvas, int sw, int sh)
+{
+    int dw = AIBG_W, dh = AIBG_H;
+    int crop_x = 0, crop_y = 0, crop_w = sw, crop_h = sh;
+    if ((long long)sw * dh >= (long long)sh * dw) {
+        crop_h = sh;
+        crop_w = (int)(((long long)sh * dw) / dh);
+        if (crop_w < 1) crop_w = 1;
+        if (crop_w > sw) crop_w = sw;
+        crop_x = (sw - crop_w) / 2;
+    } else {
+        crop_w = sw;
+        crop_h = (int)(((long long)sw * dh) / dw);
+        if (crop_h < 1) crop_h = 1;
+        if (crop_h > sh) crop_h = sh;
+        crop_y = (sh - crop_h) / 2;
+    }
+    for (int dy = 0; dy < dh; dy++) {
+        int sy = crop_y + (int)(((long long)dy * crop_h) / dh);
+        const u8 *srow = canvas + (u32)sy * (u32)sw * 3;
+        lv_color_t *drow = b->fb + (u32)dy * dw;
+        for (int dx = 0; dx < dw; dx++) {
+            int sx = crop_x + (int)(((long long)dx * crop_w) / dw);
+            const u8 *p = srow + (u32)sx * 3;
+            lv_color_t c;
+            c.full = (u16)(p[0] | ((u16)p[1] << 8));
+            drow[dx] = c;
+        }
+    }
+}
+#endif
 
 static void ai_bg_timer_cb(lv_timer_t *t)
 {
     (void)t;
     ai_bg_ctx_t *b = &g_bg;
-    if (!b->active || b->raw == NULL || b->img == NULL) {
+    if (!b->active || b->img == NULL) {
+        return;
+    }
+#if LV_USE_GIF
+    if (b->gif) {
+        u32 now = lv_tick_get();
+        if ((int32_t)(now - b->gif_next_ms) < 0) {
+            return;
+        }
+        int has = gd_get_frame(b->gif);
+        if (has <= 0) {
+            gd_rewind(b->gif);
+            has = gd_get_frame(b->gif);
+        }
+        if (has > 0) {
+            gd_render_frame(b->gif, (u8 *)b->gif->canvas);
+            gif_scale_to_fb(b, (const u8 *)b->gif->canvas, b->gif->width, b->gif->height);
+            lv_obj_invalidate(b->img);
+        }
+        u16 delay = b->gif->gce.delay;
+        if (delay == 0) delay = 10;
+        b->gif_next_ms = now + (u32)delay * 10;
+        return;
+    }
+#endif
+    if (b->raw == NULL) {
         return;
     }
     u32 now = lv_tick_get();
@@ -643,6 +721,87 @@ int ai_bg_set_static_image(const lv_color_t *pixels, const char *sd_key)
     return 0;
 }
 
+#if LV_USE_GIF
+int ai_bg_set_gif_data(uint8_t *data, uint32_t size, const char *sd_key)
+{
+    ai_bg_ctx_t *b = &g_bg;
+    if (!b->inited || data == NULL || size < 13 || b->fb == NULL) {
+        return -1;
+    }
+
+    /* 先校验新 GIF，成功后再替换旧资源，失败不破坏当前背景 */
+    gd_GIF *gif = gd_open_gif_data(data);
+    if (!gif) {
+        printf("AI_BG: gif open fail\n");
+        return -1;
+    }
+    int w = gif->width;
+    int h = gif->height;
+    if (w <= 0 || h <= 0 || (unsigned long long)w * h > 250000ULL) {
+        printf("AI_BG: gif too large %dx%d\n", w, h);
+        gd_close_gif(gif);
+        return -1;
+    }
+    if (gd_get_frame(gif) != 1) {
+        printf("AI_BG: gif first frame fail\n");
+        gd_close_gif(gif);
+        return -1;
+    }
+    gd_render_frame(gif, (u8 *)gif->canvas);
+
+    free_source(b);
+    if (b->timer) {
+        lv_timer_pause(b->timer);
+    }
+
+    b->gif = gif;
+    b->gif_data = data;
+    b->gif_w = (u16)w;
+    b->gif_h = (u16)h;
+    b->raw = NULL;
+    b->frames = 0;
+    b->current = AI_BG_SD;
+    b->sd_pending = false;
+
+    gif_scale_to_fb(b, (const u8 *)gif->canvas, w, h);
+
+    if (b->img) {
+        lv_obj_clear_flag(b->img, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_invalidate(b->img);
+    }
+
+    if (sd_key != NULL && sd_key[0] != 0) {
+        char key[64] = {0};
+        size_t len = strlen(sd_key);
+        if (len > sizeof(key) - 2) {
+            len = sizeof(key) - 2;
+        }
+        memcpy(key, sd_key, len);
+        key[len] = 0;
+        syscfg_write(VM_STORY_BG_SD_INDEX, key, (u16)(len + 1));
+        u8 id = AI_BG_SD;
+        syscfg_write(VM_STORY_BG_INDEX, &id, sizeof(id));
+    }
+
+    u16 delay = gif->gce.delay ? gif->gce.delay : 10;
+    b->gif_next_ms = lv_tick_get() + (u32)delay * 10;
+    if (b->active && b->timer) {
+        lv_timer_resume(b->timer);
+    }
+    printf("AI_BG: set SD gif %dx%d key=%s\n", w, h,
+           (sd_key && sd_key[0]) ? sd_key : "(restore)");
+    return 0;
+}
+#else
+int ai_bg_set_gif_data(uint8_t *data, uint32_t size, const char *sd_key)
+{
+    (void)data;
+    (void)size;
+    (void)sd_key;
+    return -1;
+}
+#endif
+
 int ai_bg_sd_pending(void)
 {
     return (g_bg.inited && g_bg.sd_pending) ? 1 : 0;
@@ -667,14 +826,31 @@ void ai_bg_sd_fail(void)
 void ai_bg_resume(void)
 {
     ai_bg_ctx_t *b = &g_bg;
-    if (!b->inited || b->raw == NULL || b->img == NULL) {
+    if (!b->inited || b->img == NULL) {
         return;
     }
+#if LV_USE_GIF
+    if (b->raw == NULL && b->gif == NULL) {
+        return;
+    }
+#else
+    if (b->raw == NULL) {
+        return;
+    }
+#endif
     if (lv_obj_has_flag(b->img, LV_OBJ_FLAG_HIDDEN)) {
         return;
     }
     b->active = true;
-    b->next_ms = lv_tick_get() + frame_delay(b, b->cur_frame);
+#if LV_USE_GIF
+    if (b->gif) {
+        u16 delay = b->gif->gce.delay ? b->gif->gce.delay : 10;
+        b->gif_next_ms = lv_tick_get() + (u32)delay * 10;
+    } else
+#endif
+    {
+        b->next_ms = lv_tick_get() + frame_delay(b, b->cur_frame);
+    }
     if (b->timer) {
         lv_timer_resume(b->timer);
     }

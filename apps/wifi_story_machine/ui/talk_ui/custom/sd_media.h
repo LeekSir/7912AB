@@ -26,6 +26,9 @@ extern "C" {
 #define SD_MEDIA_MAX_MUSIC      32
 #define SD_MEDIA_NAME_LEN       64
 
+#define SD_MEDIA_BROWSE_MAX     40
+#define SD_MEDIA_BROWSE_NAME_LEN 96
+
 #define SD_MEDIA_KIND_UNKNOWN   0
 #define SD_MEDIA_KIND_JPG       1
 #define SD_MEDIA_KIND_PNG       2
@@ -52,8 +55,19 @@ int  sd_media_music_count(void);
 const sd_media_file_t *sd_media_photo_get(int idx);
 const sd_media_file_t *sd_media_music_get(int idx);
 
+/* SD 卡目录浏览（供“SD卡”文件列表页）：rel_path 为空表示根目录；
+   out 按“目录在前、文件在后”排序返回条目数 */
+typedef struct {
+    char     name[SD_MEDIA_BROWSE_NAME_LEN];
+    uint32_t size;
+    uint8_t  is_dir;
+} sd_media_dir_entry_t;
+int  sd_media_browse(const char *rel_path, sd_media_dir_entry_t *out, int max);
+
 /* 把第 idx 张图片解码到 dst（dst_w x dst_h，居中裁剪铺满） */
 int  sd_media_photo_decode(int idx, lv_color_t *dst, int dst_w, int dst_h);
+/* 读取第 idx 张图片原始文件字节（GIF 动图背景用；尾部额外补 1KB 零防越界） */
+int  sd_media_photo_read_raw(int idx, uint8_t **out_buf, uint32_t *out_size, uint32_t max_size);
 
 /* ---------------- mp3 播放（music/ 目录） ---------------- */
 int  sd_music_play(int index);

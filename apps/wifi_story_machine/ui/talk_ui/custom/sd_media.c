@@ -49,6 +49,7 @@ static int g_photo_cnt;
 static struct vfscan *g_music_fs;
 static sd_media_file_t g_music[SD_MEDIA_MAX_MUSIC];
 static int g_music_cnt;
+static sd_media_dir_entry_t g_browse_tmp[SD_MEDIA_BROWSE_MAX];
 
 /* ---------------- 通用工具 ---------------- */
 
@@ -265,6 +266,8 @@ static int scan_fill_list(struct vfscan *fs, sd_media_file_t *out, int max,
         strip_ext(e->name);
         e->size = attr.fsize;
         e->kind = kind;
+        printf("[SD_MEDIA] file[%d] name=%s kind=%u size=%u\n",
+               cnt, e->name, (unsigned)kind, (unsigned)e->size);
         cnt++;
     }
     return cnt;
@@ -276,11 +279,13 @@ static int scan_candidates(const char *const *dirs, int dir_cnt, const char *sca
 {
     for (int d = 0; d < dir_cnt; d++) {
         struct vfscan *fs = fscan(dirs[d], scan_arg, 1);
+        printf("[SD_MEDIA] scan %s fs=%p\n", dirs[d], fs);
         if (!fs) continue;
+        int total = fs->file_number;
         int n = scan_fill_list(fs, out, max, want_image);
+        printf("[SD_MEDIA] scan %s total=%d matched=%d\n", dirs[d], total, n);
         if (n > 0) {
             *fs_out = fs;
-            printf("[SD_MEDIA] dir=%s count=%d\n", dirs[d], n);
             return n;
         }
         fscan_release(fs);
@@ -756,6 +761,112 @@ const sd_media_file_t *sd_media_music_get(int idx)
 {
     if (idx < 0 || idx >= g_music_cnt) return NULL;
     return &g_music[idx];
+}
+
+static int build_sd_path(const char *rel_path, char *path, int path_sz)
+{
+    const char *root = "storage/sd0/C";
+    int len = (int)strlen(root);
+    if (len >= path_sz) return -1;
+    memcpy(path, root, (size_t)len + 1);
+    if (rel_path && rel_path[0]) {
+        int rl = (int)strlen(rel_path);
+        if (len + 1 + rl >= path_sz) return -1;
+        path[len++] = '/';
+        memcpy(path + len, rel_path, (size_t)rl + 1);
+    }
+    return 0;
+}
+
+int sd_media_browse(const char *rel_path, sd_media_dir_entry_t *out, int max)
+{
+    if (!out || max <= 0) return 0;
+    if (max > SD_MEDIA_BROWSE_MAX) max = SD_MEDIA_BROWSE_MAX;
+    if (!sd_media_ready()) return 0;
+
+    char path[128];
+    if (build_sd_path(rel_path, path, sizeof(path)) != 0) return 0;
+
+    struct vfscan *fs = fscan(path, "-tALL -d -sn", 1);
+    if (!fs) {
+        printf("[SD_MEDIA] browse fail %s\n", path);
+        return 0;
+    }
+    int total = fs->file_number;
+    int tn = 0;
+    for (int i = 1; i <= total && tn < SD_MEDIA_BROWSE_MAX; i++) {
+        FILE *f = fselect(fs, FSEL_BY_NUMBER, i);
+        if (!f) continue;
+        struct vfs_attr attr = {0};
+        fget_attrs(f, &attr);
+        u8 raw[256] = {0};
+        int rawlen = fget_name(f, raw, sizeof(raw) - 1);
+        fclose(f);
+        if (rawlen <= 0) continue;
+        if (rawlen > (int)sizeof(raw) - 1) rawlen = (int)sizeof(raw) - 1;
+        if (attr.attr & F_ATTR_VOL) continue;      /* 卷标不显示 */
+
+        char full[SD_MEDIA_BROWSE_NAME_LEN * 2] = {0};
+        raw_name_to_utf8(raw, rawlen, full, sizeof(full));
+        if (full[0] == 0) continue;
+
+        sd_media_dir_entry_t *e = &g_browse_tmp[tn++];
+        memset(e, 0, sizeof(*e));
+        strncpy(e->name, full, sizeof(e->name) - 1);
+        e->size = attr.fsize;
+        e->is_dir = (attr.attr & F_ATTR_DIR) ? 1 : 0;
+    }
+    fscan_release(fs);
+
+    int cnt = 0;
+    for (int i = 0; i < tn && cnt < max; i++) {
+        if (g_browse_tmp[i].is_dir) out[cnt++] = g_browse_tmp[i];
+    }
+    for (int i = 0; i < tn && cnt < max; i++) {
+        if (!g_browse_tmp[i].is_dir) out[cnt++] = g_browse_tmp[i];
+    }
+    printf("[SD_MEDIA] browse %s entries=%d (total=%d)\n", path, cnt, total);
+    for (int i = 0; i < cnt; i++) {
+        printf("[SD_MEDIA]   %s%s\n", out[i].is_dir ? "[D] " : "    ", out[i].name);
+    }
+    return cnt;
+}
+
+int sd_media_photo_read_raw(int idx, uint8_t **out_buf, uint32_t *out_size, uint32_t max_size)
+{
+    if (!out_buf || !out_size) return -1;
+    *out_buf = NULL;
+    *out_size = 0;
+    if (!g_photo_fs || idx < 0 || idx >= g_photo_cnt) return -1;
+    FILE *fp = fselect(g_photo_fs, FSEL_BY_NUMBER, idx + 1);
+    if (!fp) return -1;
+    u32 fsize = flen(fp);
+    if (fsize == 0 || fsize > max_size) {
+        fclose(fp);
+        return -1;
+    }
+    const u32 pad = 1024;
+    u8 *buf = (u8 *)malloc(fsize + pad);
+    if (!buf) {
+        fclose(fp);
+        return -1;
+    }
+    fseek(fp, 0, SEEK_SET);
+    u32 got = 0;
+    while (got < fsize) {
+        int r = fread(buf + got, 1, fsize - got, fp);
+        if (r <= 0) break;
+        got += (u32)r;
+    }
+    fclose(fp);
+    if (got != fsize) {
+        free(buf);
+        return -1;
+    }
+    memset(buf + fsize, 0, pad);
+    *out_buf = buf;
+    *out_size = fsize;
+    return 0;
 }
 
 int sd_media_photo_decode(int idx, lv_color_t *dst, int dst_w, int dst_h)
