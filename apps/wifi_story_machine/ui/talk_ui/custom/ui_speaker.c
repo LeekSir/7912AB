@@ -273,6 +273,10 @@ static uint8_t     sp_vol_pressing;
 
 extern void bt_music_set_volume(int volume);
 extern void sd_music_set_volume(int vol);
+/* bt_music.c：蓝牙通话音量独立于音乐音量 */
+extern int  bt_call_active(void);
+extern int  bt_call_get_volume(void);
+extern void bt_call_set_volume(int volume);
 /* watch_ui.c：把音量同步到设置页右侧取值 */
 extern void watch_ui_volume_changed(void);
 
@@ -296,6 +300,12 @@ static void sp_vol_restart_hide_timer(void)
 
 static void sp_vol_set(uint8_t v)
 {
+    /* 通话中音量浮层只调通话音量，不改音乐音量 ui_st.vol，挂断后自动回到原音乐音量 */
+    if(bt_call_active()) {
+        if(v > 100) v = 100;
+        bt_call_set_volume((int)v);
+        return;
+    }
     if(v > SPK_VOL_MAX) v = SPK_VOL_MAX;
     ui_st.vol = v;
     bt_music_set_volume(v);     /* 同步 DAC 音量并 AVRCP 通知手机 */
@@ -392,8 +402,15 @@ void speaker_volume_overlay(void)
         lv_obj_add_flag(sp_vol, LV_OBJ_FLAG_HIDDEN);
     }
 
+    int cur_vol = ui_st.vol;
+    int max_vol = SPK_VOL_MAX;
+    if(bt_call_active()) {
+        cur_vol = bt_call_get_volume();
+        max_vol = 100;
+    }
     sp_vol_syncing = 1;
-    lv_slider_set_value(sp_vol_slider, ui_st.vol, LV_ANIM_OFF);
+    lv_slider_set_range(sp_vol_slider, 0, max_vol);
+    lv_slider_set_value(sp_vol_slider, cur_vol, LV_ANIM_OFF);
     sp_vol_syncing = 0;
 
     lv_obj_clear_flag(sp_vol, LV_OBJ_FLAG_HIDDEN);
@@ -406,6 +423,14 @@ void speaker_volume_overlay(void)
 
 void speaker_volume_step(int delta)
 {
+    if(bt_call_active()) {
+        int32_t v = (int32_t)bt_call_get_volume() + delta;
+        if(v < 0)   v = 0;
+        if(v > 100) v = 100;
+        bt_call_set_volume((int)v);
+        speaker_volume_overlay();
+        return;
+    }
     int32_t v = (int32_t)ui_st.vol + delta;
     if(v < 0)   v = 0;
     if(v > SPK_VOL_MAX) v = SPK_VOL_MAX;

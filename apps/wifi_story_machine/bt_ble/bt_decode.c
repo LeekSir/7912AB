@@ -636,7 +636,7 @@ static void *phone_decode_start(int format, u8 volume)
     }
 
     req.dec.cmd             = AUDIO_DEC_OPEN;
-    req.dec.volume          = volume ? volume : get_app_music_volume();
+    req.dec.volume          = volume;   /* 通话音量独立：不回落音乐音量 */
     req.dec.output_buf      = NULL;
     req.dec.output_buf_len  = 1024 * 4;
     req.dec.channel         = 2;

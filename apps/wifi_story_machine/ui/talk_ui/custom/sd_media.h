@@ -76,6 +76,11 @@ int  sd_media_photo_decode_path(const char *rel_path, lv_color_t *dst, int dst_w
 int  sd_media_photo_read_raw_path(const char *rel_path, uint8_t **out_buf,
                                   uint32_t *out_size, uint32_t max_size);
 
+/* 读取文本文件（相对 storage/sd0/C 路径）成 UTF-8 字符串（malloc 分配，调用方 free）。
+   自动识别 UTF-8(BOM)/UTF-16LE/BE(BOM 或启发式)/GBK(CP936)，并规范换行/制表符；
+   最多读取约 32KB，截断时末尾加提示。返回 0 成功；-1 失败。 */
+int  sd_media_read_text(const char *rel_path, char **out_utf8);
+
 /* 热插拔轮询（LVGL 任务周期调用）：返回 1=卡拔出 2=卡插入/重新挂载 0=无变化 */
 int  sd_media_poll(void);
 /* 强制重新探测 SD 卡（卸载+断电重上电+重新挂载，带节流）：0=成功 -1=失败/太频繁 */

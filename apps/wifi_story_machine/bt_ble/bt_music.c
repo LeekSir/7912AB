@@ -21,6 +21,7 @@
 #include "syscfg/syscfg_id.h"
 #include "wifi/wifi_connect.h"
 #include "asm/rf_coexistence_config.h"
+#include "system/spinlock.h"
 
 #if RCSP_MODE
 #include "soundbox.h"
@@ -64,6 +65,7 @@ extern u8 get_bt_connecting_flag(void);
 extern void low_power_hw_unsleep_lock(void);
 extern void low_power_hw_unsleep_unlock(void);
 extern void wl_set_beaconlosttime(int sec);
+extern void set_pbap_phone_history_call_num(u8 num);
 
 struct app_bt_opr {
     //phone
@@ -92,6 +94,12 @@ struct app_bt_opr {
     u8 auto_connection_addr[6];
     u8 income_phone_num[30];
     u8 income_phone_len;
+    u8 calllog_pending: 1;      /* 当前有一次通话等待落盘到本地通话记录 */
+    u8 calllog_hungup: 1;       /* 已挂断但号码可能还没上报 */
+    u8 calllog_answered: 1;     /* 来电已接通（区分来电/未接） */
+    u8 calllog_dir: 2;          /* 0=来电 1=呼出 */
+    u8 calllog_num_len;
+    char calllog_num[24];
     u16 phone_timer_id;
     u16 poweroff_timer_id;
     u16 a2dp_drop_frame_timer;
@@ -113,6 +121,463 @@ char bt_music_album[64];
 char bt_remote_name[64];
 u32  bt_music_total_ms;
 u32  bt_music_pos_ms;
+
+#define BT_MUSIC_DEC_EVENT_VOL_SET	0x01
+#define BT_MUSIC_DEC_EVENT_MUTE_SET	0x02
+#define BT_MUSIC_DEC_EVENT_CHANNEL_SET	0x03	/* 音频通道切换（在 app_core 上下文执行） */
+#define BT_MUSIC_DEC_EVENT_PBAP_SYNC	0x04	/* 电话簿/通话记录同步请求（在 app_core 上下文执行） */
+
+/* ---------------- 蓝牙电话本 / 通话记录 ---------------- */
+#define BT_PB_MAX          60
+#define BT_CALL_MAX        40
+#define BT_PH_NAME_LEN     32
+#define BT_PH_NUM_LEN      24
+#define BT_PH_DATE_LEN     20
+
+typedef struct {
+    char name[BT_PH_NAME_LEN];
+    char number[BT_PH_NUM_LEN];
+} bt_pb_entry_t;
+
+typedef struct {
+    char name[BT_PH_NAME_LEN];
+    char number[BT_PH_NUM_LEN];
+    char date[BT_PH_DATE_LEN];
+    u8   dir;                   /* 0=来电 1=呼出 2=未接 */
+} bt_call_entry_t;
+
+static bt_pb_entry_t   s_pb_entries[BT_PB_MAX];
+static volatile int    s_pb_count;
+static bt_call_entry_t s_pb_calls[BT_CALL_MAX];
+static volatile int    s_pb_call_count;
+static bt_call_entry_t s_local_calls[BT_CALL_MAX];
+static volatile int    s_local_call_count;
+static volatile u32    s_phone_version;
+static DEFINE_SPINLOCK(s_phone_lock);
+
+int bt_phonebook_sync_start(void);
+
+static volatile u8     s_pbap_syncing;
+static volatile u8     s_pbap_read_req;
+static volatile u8     s_pbap_done_seen;
+static volatile u8     s_pbap_retry_connect;
+static volatile u32    s_pbap_start_ms;
+static volatile u32    s_pbap_last_pkt_ms;
+static u16             s_pbap_timer;
+
+static void ph_str_copy(char *dst, int dst_sz, const u8 *src)
+{
+    int i = 0;
+    if (dst == NULL || dst_sz <= 0) return;
+    if (src == NULL) {
+        dst[0] = 0;
+        return;
+    }
+    while (i < dst_sz - 1 && src[i]) {
+        char c = (char)src[i];
+        dst[i++] = (c == '\r' || c == '\n' || c == '\t') ? ' ' : c;
+    }
+    while (i > 0 && dst[i - 1] == ' ') i--;
+    dst[i] = 0;
+}
+
+static void ph_digits_only(const char *src, char *dst, int dst_sz)
+{
+    int i = 0;
+    if (dst == NULL || dst_sz <= 0) return;
+    dst[0] = 0;
+    if (src == NULL) return;
+    for (; *src && i < dst_sz - 1; src++) {
+        if (*src >= '0' && *src <= '9') dst[i++] = *src;
+    }
+    dst[i] = 0;
+}
+
+static int ph_num_same(const char *a, const char *b)
+{
+    if (a == NULL || b == NULL) return 0;
+    if (strcmp(a, b) == 0) return 1;
+    char da[BT_PH_NUM_LEN], db[BT_PH_NUM_LEN];
+    ph_digits_only(a, da, sizeof(da));
+    ph_digits_only(b, db, sizeof(db));
+    int la = (int)strlen(da), lb = (int)strlen(db);
+    if (la == 0 || lb == 0) return 0;
+    if (la == lb) return strcmp(da, db) == 0;
+    /* 忽略 +86 / 0 前缀等差异，比较末尾较短号码 */
+    if (la > lb && la - lb <= 3) return strcmp(da + la - lb, db) == 0;
+    if (lb > la && lb - la <= 3) return strcmp(db + lb - la, da) == 0;
+    return 0;
+}
+
+static const char *ph_lookup_name_locked(const char *number)
+{
+    if (number == NULL || number[0] == 0) return NULL;
+    for (int i = 0; i < s_pb_count; i++) {
+        if (s_pb_entries[i].name[0] && ph_num_same(s_pb_entries[i].number, number)) {
+            return s_pb_entries[i].name;
+        }
+    }
+    return NULL;
+}
+
+static int ph_add_entry_locked(const char *name, const char *number)
+{
+    if (number == NULL || number[0] == 0) return 0;
+    for (int i = 0; i < s_pb_count; i++) {
+        if (ph_num_same(s_pb_entries[i].number, number)) {
+            if (s_pb_entries[i].name[0] == 0 && name && name[0]) {
+                strncpy(s_pb_entries[i].name, name, sizeof(s_pb_entries[i].name) - 1);
+                s_pb_entries[i].name[sizeof(s_pb_entries[i].name) - 1] = 0;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    if (s_pb_count >= BT_PB_MAX) return 0;
+    bt_pb_entry_t *e = &s_pb_entries[s_pb_count++];
+    memset(e, 0, sizeof(*e));
+    if (name && name[0]) {
+        strncpy(e->name, name, sizeof(e->name) - 1);
+    }
+    strncpy(e->number, number, sizeof(e->number) - 1);
+    return 1;
+}
+
+static void ph_local_call_add(const char *number, u8 dir)
+{
+    if (number == NULL || number[0] == 0) return;
+    spin_lock(&s_phone_lock);
+    if (s_local_call_count >= BT_CALL_MAX) {
+        s_local_call_count = BT_CALL_MAX - 1;
+    }
+    if (s_local_call_count > 0) {
+        memmove(&s_local_calls[1], &s_local_calls[0],
+                (size_t)s_local_call_count * sizeof(s_local_calls[0]));
+    }
+    bt_call_entry_t *e = &s_local_calls[0];
+    memset(e, 0, sizeof(*e));
+    const char *n = ph_lookup_name_locked(number);
+    if (n) {
+        strncpy(e->name, n, sizeof(e->name) - 1);
+    }
+    strncpy(e->number, number, sizeof(e->number) - 1);
+    e->dir = dir;
+    s_local_call_count++;
+    s_phone_version++;
+    spin_unlock(&s_phone_lock);
+}
+
+static void ph_pb_call_add(const char *name, const char *number, u8 dir, const char *date)
+{
+    if (number == NULL || number[0] == 0) return;
+    spin_lock(&s_phone_lock);
+    if (s_pb_call_count < BT_CALL_MAX) {
+        bt_call_entry_t *e = &s_pb_calls[s_pb_call_count++];
+        memset(e, 0, sizeof(*e));
+        const char *n = (name && name[0]) ? name : ph_lookup_name_locked(number);
+        if (n) {
+            strncpy(e->name, n, sizeof(e->name) - 1);
+        }
+        strncpy(e->number, number, sizeof(e->number) - 1);
+        if (date && date[0]) {
+            strncpy(e->date, date, sizeof(e->date) - 1);
+        }
+        e->dir = dir;
+        s_phone_version++;
+    }
+    spin_unlock(&s_phone_lock);
+}
+
+static void bt_pbap_sync_stop(void)
+{
+    if (s_pbap_timer) {
+        sys_timer_del(s_pbap_timer);
+        s_pbap_timer = 0;
+    }
+    s_pbap_syncing = 0;
+    s_pbap_read_req = 0;
+}
+
+static void bt_pbap_autosync_timeout(void *p)
+{
+    (void)p;
+    if (get_total_connect_dev() > 0 && !s_pbap_syncing && s_pb_count == 0) {
+        bt_phonebook_sync_start();
+    }
+}
+
+static void bt_pbap_timer_cb(void *p)
+{
+    (void)p;
+    u32 now = sys_timer_get_ms();
+    if (!s_pbap_syncing) {
+        bt_pbap_sync_stop();
+        return;
+    }
+    if (get_total_connect_dev() <= 0) {
+        bt_pbap_sync_stop();
+        return;
+    }
+    if (!s_pbap_read_req) {
+        if (get_curr_channel_state() & PBAP_CH) {
+            user_send_cmd_prepare(USER_CTRL_PBAP_READ_ALL, 0, NULL);
+            s_pbap_read_req = 1;
+            s_pbap_done_seen = 0;
+            s_pbap_last_pkt_ms = now;
+            printf("[PBAP] connected -> READ_ALL\n");
+        } else if (!s_pbap_retry_connect && (now - s_pbap_start_ms) > 1500) {
+            s_pbap_retry_connect = 1;
+            user_send_cmd_prepare(USER_CTRL_PBAP_CONNECT, 0, NULL);
+            printf("[PBAP] retry connect\n");
+        } else if ((now - s_pbap_start_ms) > 8000) {
+            printf("[PBAP] connect timeout\n");
+            bt_pbap_sync_stop();
+        }
+        return;
+    }
+    if ((s_pbap_done_seen && (now - s_pbap_last_pkt_ms) > 2500) ||
+        (now - s_pbap_start_ms) > 20000) {
+        printf("[PBAP] sync done pb=%d calls=%d\n", s_pb_count, s_pb_call_count);
+        bt_pbap_sync_stop();
+    }
+}
+
+int bt_phonebook_sync_start(void)
+{
+    if (get_total_connect_dev() <= 0) return -1;
+    spin_lock(&s_phone_lock);
+    s_pb_count = 0;
+    s_pb_call_count = 0;
+    spin_unlock(&s_phone_lock);
+    s_phone_version++;
+    if (s_pbap_timer) {
+        sys_timer_del(s_pbap_timer);
+        s_pbap_timer = 0;
+    }
+    s_pbap_syncing = 1;
+    s_pbap_read_req = 0;
+    s_pbap_done_seen = 0;
+    s_pbap_retry_connect = 0;
+    s_pbap_start_ms = sys_timer_get_ms();
+    s_pbap_last_pkt_ms = s_pbap_start_ms;
+    user_send_cmd_prepare(USER_CTRL_PBAP_CONNECT, 0, NULL);
+    s_pbap_timer = sys_timer_add(NULL, bt_pbap_timer_cb, 300);
+    printf("[PBAP] sync start\n");
+    return 0;
+}
+
+void bt_phonebook_sync_request(void)
+{
+    if (get_total_connect_dev() <= 0 || s_pbap_syncing) return;
+    struct bt_event evt = {0};
+    evt.event = BT_MUSIC_DEC_EVENT_PBAP_SYNC;
+    evt.value = 1;
+    bt_event_notify(BT_EVENT_FROM_USER, &evt);
+}
+
+int bt_phonebook_is_syncing(void)
+{
+    return s_pbap_syncing ? 1 : 0;
+}
+
+int bt_phonebook_count(void)
+{
+    return s_pb_count;
+}
+
+int bt_phonebook_get(int idx, char *name, int name_sz, char *number, int num_sz)
+{
+    if (name == NULL || number == NULL) return -1;
+    spin_lock(&s_phone_lock);
+    if (idx < 0 || idx >= s_pb_count) {
+        spin_unlock(&s_phone_lock);
+        return -1;
+    }
+    if (name_sz > 0) {
+        strncpy(name, s_pb_entries[idx].name, (size_t)name_sz - 1);
+        name[name_sz - 1] = 0;
+    }
+    if (num_sz > 0) {
+        strncpy(number, s_pb_entries[idx].number, (size_t)num_sz - 1);
+        number[num_sz - 1] = 0;
+    }
+    spin_unlock(&s_phone_lock);
+    return 0;
+}
+
+int bt_phonebook_lookup_name(const char *number, char *name, int name_sz)
+{
+    if (number == NULL || number[0] == 0 || name == NULL || name_sz <= 0) return -1;
+    spin_lock(&s_phone_lock);
+    const char *n = ph_lookup_name_locked(number);
+    if (n == NULL) {
+        spin_unlock(&s_phone_lock);
+        return -1;
+    }
+    strncpy(name, n, (size_t)name_sz - 1);
+    name[name_sz - 1] = 0;
+    spin_unlock(&s_phone_lock);
+    return 0;
+}
+
+int bt_calllog_count(void)
+{
+    return (s_pb_call_count > 0) ? s_pb_call_count : s_local_call_count;
+}
+
+int bt_calllog_get(int idx, char *name, int name_sz, char *number, int num_sz,
+                   u8 *dir, char *date, int date_sz)
+{
+    spin_lock(&s_phone_lock);
+    int use_pb = (s_pb_call_count > 0);
+    int cnt = use_pb ? s_pb_call_count : s_local_call_count;
+    if (idx < 0 || idx >= cnt) {
+        spin_unlock(&s_phone_lock);
+        return -1;
+    }
+    bt_call_entry_t *e = use_pb ? &s_pb_calls[idx] : &s_local_calls[idx];
+    if (name && name_sz > 0) {
+        strncpy(name, e->name, (size_t)name_sz - 1);
+        name[name_sz - 1] = 0;
+    }
+    if (number && num_sz > 0) {
+        strncpy(number, e->number, (size_t)num_sz - 1);
+        number[num_sz - 1] = 0;
+    }
+    if (dir) *dir = e->dir;
+    if (date && date_sz > 0) {
+        strncpy(date, e->date, (size_t)date_sz - 1);
+        date[date_sz - 1] = 0;
+    }
+    spin_unlock(&s_phone_lock);
+    return 0;
+}
+
+void bt_calllog_clear(void)
+{
+    spin_lock(&s_phone_lock);
+    s_pb_call_count = 0;
+    s_local_call_count = 0;
+    spin_unlock(&s_phone_lock);
+    s_phone_version++;
+}
+
+u32 bt_phone_version(void)
+{
+    return s_phone_version;
+}
+
+static void bt_calllog_reset(void)
+{
+    __this->calllog_pending = 0;
+    __this->calllog_hungup = 0;
+    __this->calllog_answered = 0;
+    __this->calllog_dir = 0;
+    __this->calllog_num_len = 0;
+    __this->calllog_num[0] = 0;
+}
+
+static void bt_calllog_commit(void)
+{
+    if (!__this->calllog_pending) return;
+    if (__this->calllog_num_len > 0) {
+        u8 dir = __this->calllog_dir;
+        if (dir == 0 && !__this->calllog_answered) dir = 2;   /* 来电未接 */
+        ph_local_call_add(__this->calllog_num, dir);
+    }
+    bt_calllog_reset();
+}
+
+static void bt_calllog_begin(u8 dir, u8 answered)
+{
+    if (__this->calllog_pending) {
+        if (__this->calllog_num_len > 0) bt_calllog_commit();
+        else bt_calllog_reset();
+    }
+    __this->calllog_pending = 1;
+    __this->calllog_hungup = 0;
+    __this->calllog_answered = answered;
+    __this->calllog_dir = dir;
+    __this->calllog_num_len = 0;
+    __this->calllog_num[0] = 0;
+}
+
+static void bt_calllog_set_number(const char *num)
+{
+    if (num == NULL) return;
+    int len = (int)strlen(num);
+    if (len >= BT_PH_NUM_LEN) len = BT_PH_NUM_LEN - 1;
+    memcpy(__this->calllog_num, num, (size_t)len);
+    __this->calllog_num[len] = 0;
+    __this->calllog_num_len = (u8)len;
+}
+
+int bt_phone_dial(const char *number)
+{
+    if (number == NULL) return -2;
+    /* 电话簿号码可能带空格/横线/括号（+86 138-xxxx），只保留可拨字符 */
+    char dial[BT_PH_NUM_LEN];
+    int len = 0;
+    for (const char *p = number; p && *p && len < (int)sizeof(dial) - 1; p++) {
+        char c = *p;
+        if ((c >= '0' && c <= '9') || c == '+' || c == '*' || c == '#') {
+            dial[len++] = c;
+        }
+    }
+    dial[len] = 0;
+    if (len < 3) return -2;
+    if (get_total_connect_dev() <= 0) return -1;
+    if (get_call_status() != BT_CALL_HANGUP) return -4;
+    bt_calllog_begin(1, 1);
+    bt_calllog_set_number(dial);
+    /* 预填当前拨出号码：通话页在手机回连号码之前直接显示正确号码，而不是“未知号码” */
+    {
+        int nlen = len;
+        if (nlen > (int)sizeof(__this->income_phone_num) - 1)
+            nlen = (int)sizeof(__this->income_phone_num) - 1;
+        memcpy(__this->income_phone_num, dial, (size_t)nlen);
+        __this->income_phone_num[nlen] = 0;
+        __this->income_phone_len = (u8)nlen;
+        __this->phone_num_flag = 0;
+    }
+    u32 ret = user_send_cmd_prepare(USER_CTRL_DIAL_NUMBER, (u16)len, (u8 *)dial);
+    printf("[BT_PHONE] dial %s len=%d ret=%u\n", dial, len, (unsigned)ret);
+    if (ret) {
+        bt_calllog_reset();
+        return -3;
+    }
+    return 0;
+}
+
+int bt_call_active(void)
+{
+    u8 st = get_call_status();
+    if (__this->call_flag || __this->phone_ring_flag) return 1;
+    return (st == BT_CALL_INCOMING || st == BT_CALL_OUTGOING ||
+            st == BT_CALL_ACTIVE || st == BT_CALL_ALERT) ? 1 : 0;
+}
+
+int bt_call_get_volume(void)
+{
+    return __this->call_volume;
+}
+
+void bt_call_set_volume(int volume)
+{
+    if (volume < 0) volume = 0;
+    if (volume > 100) volume = 100;
+    __this->call_volume = (u8)volume;
+    if (__this->call_flag && __this->dec_server) {
+        union audio_req req = {0};
+        req.dec.cmd = AUDIO_DEC_SET_VOLUME;
+        req.dec.volume = (u8)volume;
+        server_request(__this->dec_server, AUDIO_REQ_DEC, &req);
+    }
+    if (get_total_connect_dev() > 0) {
+        u8 v15 = (u8)((u16)volume * 15 / 100);
+        user_send_cmd_prepare(USER_CTRL_HFP_CALL_SET_VOLUME, 1, &v15);
+    }
+}
 
 /* UI 调音量：本地 A2DP 解码器立即生效，同时同步给手机（AVRCP absolute volume） */
 #define BT_MUSIC_VOL_MAX 80   /* 最大音量下调到 80%：满音量会破音 */
@@ -243,9 +708,6 @@ static int bt_wait_connect_and_phone_connect_switch(void *p)
 }
 
 #define SYS_BT_EVENT_TYPE_DECODE_STATUS (('D' << 24) | ('E' << 16) | ('C' << 8) | '\0')
-#define BT_MUSIC_DEC_EVENT_VOL_SET	0x01
-#define BT_MUSIC_DEC_EVENT_MUTE_SET	0x02
-#define BT_MUSIC_DEC_EVENT_CHANNEL_SET	0x03	/* 音频通道切换（在 app_core 上下文执行） */
 
 static void bt_set_music_device_volume(int volume)
 {
@@ -287,23 +749,49 @@ int check_a2dp_media_if_mute(void)
 /*----------------------------------------------------------------------------*/
 void phonebook_packet_handler(u8 type, const u8 *name, const u8 *number, const u8 *date)
 {
-    static u16 number_cnt = 0;
-    log_debug("NO.%d:", number_cnt);
-    number_cnt++;
-    log_debug("type:%d ", type);
     if (type == 0xff) {
-        number_cnt = 0;
+        s_pbap_done_seen = 1;
+        s_pbap_last_pkt_ms = sys_timer_get_ms();
+        printf("[PBAP] transfer end pb=%d calls=%d\n", s_pb_count, s_pb_call_count);
+        return;
     }
+
+    char nbuf[BT_PH_NAME_LEN] = {0};
+    char numbuf[BT_PH_NUM_LEN] = {0};
+    char dbuf[BT_PH_DATE_LEN] = {0};
     if (name) {
-        log_debug(" NAME:%s  ", name);
+        int nl = 0;
+        while (nl < 256 && name[nl]) nl++;
+        bt_text_to_utf8(nbuf, sizeof(nbuf), name, nl);
+        /* 去掉控制字符，避免名称里混入换行/制表符 */
+        for (int i = 0; nbuf[i]; i++) {
+            if (nbuf[i] == '\r' || nbuf[i] == '\n' || nbuf[i] == '\t') nbuf[i] = ' ';
+        }
     }
-    if (number) {
-        log_debug("number:%s  ", number);
+    ph_str_copy(numbuf, sizeof(numbuf), number);
+    ph_str_copy(dbuf, sizeof(dbuf), date);
+    if (numbuf[0] == 0) return;
+
+    s_pbap_last_pkt_ms = sys_timer_get_ms();
+    switch (type) {
+    case 0:     /* phonebook */
+        spin_lock(&s_phone_lock);
+        if (ph_add_entry_locked(nbuf, numbuf)) s_phone_version++;
+        spin_unlock(&s_phone_lock);
+        break;
+    case 1:     /* och 呼出 */
+        ph_pb_call_add(nbuf, numbuf, 1, dbuf);
+        break;
+    case 2:     /* ich 来电 */
+        ph_pb_call_add(nbuf, numbuf, 0, dbuf);
+        break;
+    case 3:     /* mch 未接 */
+        ph_pb_call_add(nbuf, numbuf, 2, dbuf);
+        break;
+    default:
+        break;
     }
-    if (date) {
-        log_debug("date:%s ", date);
-    }
-    /* putchar('\n'); */
+    printf("[PBAP] type=%u name=%s num=%s date=%s\n", type, nbuf, numbuf, dbuf);
 }
 
 static u8 music_info_poll_cnt;
@@ -349,6 +837,13 @@ static void bt_music_channel_apply(u8 on)
                 __this->a2dp_drop_frame_timer = 0;
             }
             a2dp_audio_codec_open();
+        }
+        /* 切到蓝牙通道时补发一次 PLAY，覆盖之前未选蓝牙时自动回的 PAUSE，
+           避免手机刚被暂停/仍在暂停导致切过来没声音（概率性暂停） */
+        if (get_total_connect_dev() > 0 && get_call_status() == BT_CALL_HANGUP &&
+            !__this->phone_ring_flag && !__this->call_flag) {
+            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PLAY, 0, NULL);
+            printf("[BT_MUSIC] channel on -> PLAY\n");
         }
     }
 }
@@ -463,8 +958,10 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
 
     switch (type) {
     case 0:
-        bt_music_pos_ms = time;
-        if (time) {
+        /* AVRCP 规范里 0xFFFFFFFF 表示位置未知，部分手机暂停/切歌瞬间会回这个值；
+           直接赋值会让进度条跳满再恢复，这里忽略异常值 */
+        if (time != 0xFFFFFFFFu && time <= 24u * 3600u * 1000u) {
+            bt_music_pos_ms = time;
             u32 player_time_min = time / 1000 / 60;
             u32 player_time_sec = time / 1000 - (player_time_min * 60);
             log_debug("muisc time %d:%d->", player_time_min, player_time_sec);
@@ -542,8 +1039,10 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
             memcpy(tbuf, info, len);
             total = (u32)atoi(tbuf);
         }
-        bt_music_total_ms = total;
-        log_debug("bt music total time : %u ms", total);
+        if (total != 0xFFFFFFFFu && total <= 24u * 3600u * 1000u) {
+            bt_music_total_ms = total;
+            log_debug("bt music total time : %u ms", total);
+        }
         deal_type |= BIT(type);
         deal_type = 0;
         break;
@@ -626,8 +1125,10 @@ static void bt_function_select_init(void)
     /* __set_disable_hfp_ag_flag(1); */
 
 #if (USER_SUPPORT_PROFILE_PBAP==1)
-    ////设置蓝牙设备类型
+    ////设置蓝牙设备类型（车机/电话本共享权限）
     __change_hci_class_type(BD_CLASS_CAR_AUDIO);
+    /* 通话记录每次最多读取的条数 */
+    set_pbap_phone_history_call_num(20);
 #endif
 
 #if (TCFG_BT_SNIFF_ENABLE == 0)
@@ -857,7 +1358,8 @@ static void phone_ring_play_start(void)
 
 static void sync_call_volume_timer(void *p)
 {
-    u8 call_volume = get_app_music_volume() * 15 / 100;
+    /* 通话音量独立于音乐音量：同步手机当前通话音量而不是音乐音量 */
+    u8 call_volume = (u8)((u16)__this->call_volume * 15 / 100);
     user_send_cmd_prepare(USER_CTRL_HFP_CALL_SET_VOLUME, 1, &call_volume);
 }
 
@@ -1163,6 +1665,8 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         sys_power_auto_shutdown_pause();
         /* 连接一建立就开 AVRCP 元数据轮询，不依赖后续 A2DP_MEDIA_START 事件 */
         bt_music_player_time_timer_deal(1);
+        /* 连接稳定后自动同步一次电话簿/通话记录（PBAP） */
+        sys_timeout_add(NULL, bt_pbap_autosync_timeout, 2000);
 #if (TCFG_BD_NUM == 2)
         if (get_current_poweron_memory_search_index(NULL) == 0) {
 #if USER_SUPPORT_DUAL_A2DP_SOURCE
@@ -1202,6 +1706,17 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
             bt_music_total_ms = 0;
             bt_music_pos_ms = 0;
             bt_music_player_time_timer_deal(0);
+            /* 断开后清空从手机同步的电话簿/通话记录，避免换手机后残留 */
+            bt_pbap_sync_stop();
+            spin_lock(&s_phone_lock);
+            s_pb_count = 0;
+            s_pb_call_count = 0;
+            spin_unlock(&s_phone_lock);
+            s_phone_version++;
+            if (__this->calllog_pending) {
+                __this->calllog_hungup = 1;
+                bt_calllog_commit();
+            }
         }
         /* __this->call_flag = 0; */
         /* __this->media_play_flag = 0; */
@@ -1250,6 +1765,7 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
             /* 新一轮来电：清掉上一次号码，号码事件回来后由 UI 刷新 */
             __this->income_phone_len = 0;
             memset(__this->income_phone_num, 0, sizeof(__this->income_phone_num));
+            bt_calllog_begin(0, 0);
 #if BT_PHONE_NUMBER
             phone_num_play_start();
 #elif !CONFIG_STORY_UI_LVGL_DEMO
@@ -1264,9 +1780,15 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         log_info("BT_STATUS_PHONE_OUT");
         lmp_private_esco_suspend_resume(4);
         esco_dump_packet = ESCO_DUMP_PACKET_CALL;
+        /* App 内拨号已预填号码，保留该底稿；否则新建一条呼出记录 */
+        if (!(__this->calllog_pending && __this->calllog_dir == 1 && __this->calllog_num_len > 0)) {
+            bt_calllog_begin(1, 1);
+        }
         __this->phone_income_flag = 0;
-        __this->income_phone_len = 0;
-        memset(__this->income_phone_num, 0, sizeof(__this->income_phone_num));
+        if (!(__this->calllog_pending && __this->calllog_dir == 1 && __this->calllog_num_len > 0)) {
+            __this->income_phone_len = 0;
+            memset(__this->income_phone_num, 0, sizeof(__this->income_phone_num));
+        }
         user_send_cmd_prepare(USER_CTRL_HFP_CALL_CURRENT, 0, NULL); //发命令获取电话号码
         break;
     case BT_STATUS_PHONE_ACTIVE:
@@ -1287,11 +1809,18 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         __this->phone_num_flag = 0;
         __this->phone_con_sync_num_ring = 0;
         __this->phone_con_sync_ring = 0;
+        if (__this->calllog_pending) {
+            __this->calllog_answered = 1;
+        }
         log_info("phone_active:%d", __this->call_volume);
         break;
     case BT_STATUS_PHONE_HANGUP:
         esco_dump_packet = ESCO_DUMP_PACKET_CALL;
         log_info("phone_hangup");
+        if (__this->calllog_pending) {
+            __this->calllog_hungup = 1;
+            if (__this->calllog_num_len > 0) bt_calllog_commit();
+        }
         if (__this->phone_ring_flag) {
             __this->phone_ring_flag = 0;
             if (__this->phone_timer_id) {
@@ -1325,6 +1854,14 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
             __this->phone_num_flag = 1;
         } else {
             log_error("PHONE_NUMBER len err");
+        }
+        if (__this->calllog_pending) {
+            if (__this->calllog_num_len == 0) {
+                bt_calllog_set_number((const char *)__this->income_phone_num);
+            }
+            if (__this->calllog_hungup && __this->calllog_num_len > 0) {
+                bt_calllog_commit();
+            }
         }
         break;
     case BT_STATUS_INBAND_RINGTONE:
@@ -1424,22 +1961,22 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
             __this->call_flag = 0;
         }
         break;
-    case BT_STATUS_CALL_VOL_CHANGE:
+    case BT_STATUS_CALL_VOL_CHANGE: {
         log_info(" BT_STATUS_CALL_VOL_CHANGE %d", bt->value);
-        u8 volume = 100 * bt->value / 15;
+        u8 volume = (u8)(100 * bt->value / 15);
         u8 call_status = get_call_status();
         __this->call_volume = volume;
-        if ((call_status == BT_CALL_ACTIVE) || (call_status == BT_CALL_OUTGOING) || __this->siri_stu) {
-            struct bt_event evt = {0};
-            evt.event = BT_MUSIC_DEC_EVENT_VOL_SET;
-            evt.value = volume;
-            set_app_music_volume(volume, BT_MUSIC_MODE);
-            bt_event_notify(BT_EVENT_FROM_USER, &evt);
-        } else if (call_status != BT_CALL_HANGUP) {
-            /*只保存，不设置到dac*/
-            __this->call_volume = volume;
+        /* 通话音量只作用于通话解码器，不能覆盖音乐音量（get_app_music_volume） */
+        if (__this->call_flag && __this->dec_server &&
+            (call_status == BT_CALL_ACTIVE || call_status == BT_CALL_OUTGOING ||
+             call_status == BT_CALL_INCOMING || call_status == BT_CALL_ALERT || __this->siri_stu)) {
+            union audio_req req = {0};
+            req.dec.cmd = AUDIO_DEC_SET_VOLUME;
+            req.dec.volume = volume;
+            server_request(__this->dec_server, AUDIO_REQ_DEC, &req);
         }
         break;
+    }
     case BT_STATUS_SNIFF_STATE_UPDATE:
         log_info(" BT_STATUS_SNIFF_STATE_UPDATE %d", bt->value);    //0退出SNIFF
         if (bt->value == 0) {
@@ -1955,6 +2492,9 @@ static int bt_music_decode_event_handler(struct bt_event *bt)
     case BT_MUSIC_DEC_EVENT_CHANNEL_SET:
         bt_music_channel_apply(bt->value ? 1 : 0);
         break;
+    case BT_MUSIC_DEC_EVENT_PBAP_SYNC:
+        bt_phonebook_sync_start();
+        break;
     default:
         break;
     }
@@ -2057,6 +2597,25 @@ static int bt_music_dec_volume(int step)
 {
     union audio_req req = {0};
 
+    /* 通话中步进只调通话音量，不能串到音乐音量 */
+    if (__this->call_flag || bt_call_active()) {
+        int v = (int)__this->call_volume + ((step > 0) ? 5 : -5);
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
+        __this->call_volume = (u8)v;
+        if (step > 0) {
+            user_send_cmd_prepare(USER_CTRL_HFP_CALL_VOLUME_UP, 0, NULL);
+        } else {
+            user_send_cmd_prepare(USER_CTRL_HFP_CALL_VOLUME_DOWN, 0, NULL);
+        }
+        if (__this->dec_server) {
+            req.dec.cmd     = AUDIO_DEC_SET_VOLUME;
+            req.dec.volume  = __this->call_volume;
+            return server_request(__this->dec_server, AUDIO_REQ_DEC, &req);
+        }
+        return 0;
+    }
+
     if (__this->media_play_flag) {
         if (step > 0) {
             user_send_cmd_prepare(USER_CTRL_CMD_SYNC_VOL_INC, 0, NULL);
@@ -2066,17 +2625,6 @@ static int bt_music_dec_volume(int step)
         if (__this->dec_server) {
             req.dec.cmd     = AUDIO_DEC_SET_VOLUME;
             req.dec.volume  = get_app_music_volume();
-            return server_request(__this->dec_server, AUDIO_REQ_DEC, &req);
-        }
-    } else if (__this->call_flag) {
-        if (step > 0) {
-            user_send_cmd_prepare(USER_CTRL_HFP_CALL_VOLUME_UP, 0, NULL);
-        } else {
-            user_send_cmd_prepare(USER_CTRL_HFP_CALL_VOLUME_DOWN, 0, NULL);
-        }
-        if (__this->dec_server) {
-            req.dec.cmd     = AUDIO_DEC_SET_VOLUME;
-            req.dec.volume  = __this->call_volume;
             return server_request(__this->dec_server, AUDIO_REQ_DEC, &req);
         }
     }

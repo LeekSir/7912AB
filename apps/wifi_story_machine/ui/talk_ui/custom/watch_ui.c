@@ -88,6 +88,21 @@ extern u8 power_key_take_short_click(void);
 /* 蓝牙 HFP 通话状态 / 来电信息（bt_music.c） */
 extern const char *bt_music_get_income_phone_num(void);
 extern u8 bt_music_is_inband_ringtone(void);
+/* 蓝牙电话 App：拨号 / PBAP 电话簿 / 通话记录 / 独立通话音量 */
+extern int  bt_phone_dial(const char *number);
+extern void bt_phonebook_sync_request(void);
+extern int  bt_phonebook_is_syncing(void);
+extern int  bt_phonebook_count(void);
+extern int  bt_phonebook_get(int idx, char *name, int name_sz, char *number, int num_sz);
+extern int  bt_phonebook_lookup_name(const char *number, char *name, int name_sz);
+extern int  bt_calllog_count(void);
+extern int  bt_calllog_get(int idx, char *name, int name_sz, char *number, int num_sz,
+                           u8 *dir, char *date, int date_sz);
+extern void bt_calllog_clear(void);
+extern u32  bt_phone_version(void);
+extern int  bt_call_active(void);
+extern int  bt_call_get_volume(void);
+extern void bt_call_set_volume(int volume);
 
 /*********************
  *      字体 / 图片
@@ -368,6 +383,7 @@ static lv_obj_t *  mus_time;
 static lv_obj_t *  mus_play_sym;
 static lv_obj_t *  mus_src_tag;                      /* 右上角音源选择：蓝牙 / SD卡 / 在线 */
 static u8          mus_pref_bt;                      /* 用户上次选择的音源：0=SD卡 1=蓝牙 */
+static int         sd_last_music_idx = -1;           /* 切走 SD 音源时记住的曲目，切回来继续放 */
 static lv_obj_t *  mus_ttl;                          /* 顶部标题 */
 static lv_obj_t *  mus_song_lbl;                     /* 歌曲名 */
 static lv_obj_t *  mus_artist;                       /* 播放来源行 */
@@ -719,6 +735,7 @@ static void build_ota_screen(void);
 static void build_photos_screen(void);
 static void build_photo_view_screen(void);
 static void build_sd_files_screen(void);
+static void build_txt_view_screen(void);
 static void sd_files_open(void);
 static void build_sw_screen(void);
 static void build_phone_screen(void);
@@ -4824,14 +4841,19 @@ static void music_enter(ui_src_t src)
                 return;
             }
         }
-        /* 先尝试打开/启动 SD 播放，成功后才暂停蓝牙并切音源，避免切换失败把蓝牙停在暂停态 */
+        /* 先尝试打开/启动 SD 播放，成功后才暂停蓝牙并切音源，避免切换失败把蓝牙停在暂停态；
+           切走时记住的曲目号优先，不再每次都从第一首开始 */
         if(!sd_music_active()) {
-            if(sd_music_play(0) != 0) {
+            int idx = (sd_last_music_idx >= 0) ? sd_last_music_idx : 0;
+            if(sd_music_play(idx) != 0) {
                 speaker_toast("播放失败");
                 return;
             }
         } else if(old != UI_SRC_SD && !sd_music_is_playing()) {
             sd_music_set_playing(1);
+        }
+        if(sd_music_current_index() >= 0) {
+            sd_last_music_idx = sd_music_current_index();
         }
         if(old != UI_SRC_SD) {
             bt_music_set_channel(0);      /* 选 SD 音源：关闭蓝牙音频通道，避免 A2DP 抢占 */
@@ -4854,6 +4876,8 @@ static void music_enter(ui_src_t src)
     }
 
     if(old == UI_SRC_SD && sd_music_active()) {
+        int idx = sd_music_current_index();
+        if(idx >= 0) sd_last_music_idx = idx;
         sd_music_stop();
         mus_playing = false;
     }
@@ -4879,10 +4903,10 @@ static void music_enter(ui_src_t src)
         mus_refresh();
         user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_MUSIC_INFO, 0, NULL);
         user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_PLAY_TIME, 0, NULL);
-        /* 用户主动选蓝牙音源（刚从其它通道切过来）且手机未播放时，发 PLAY 拉起手机音乐 */
-        if(!bt_ch_was_on && get_total_connect_dev() > 0 &&
-           get_bt_connect_status() != BT_STATUS_PLAYING_MUSIC) {
-            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PLAY, 0, NULL);
+        /* 刚从其它通道切到蓝牙：同步置乐观播放态；
+           真正的 AVRCP PLAY 由 bt_music_channel_apply() 在 app_core 里补发，
+           保证晚于未选蓝牙时可能残留的 PAUSE，避免切过来概率性没声音 */
+        if(!bt_ch_was_on && get_total_connect_dev() > 0) {
             mus_cmd_pending = 1;
             mus_cmd_target  = 1;
             mus_cmd_tick    = lv_tick_get();
@@ -4935,6 +4959,7 @@ void watch_ui_play_online(void)
 void watch_ui_music_duck(bool on)
 {
     if(on) {
+        if(bt_call_active()) return;    /* 通话中不压低/改动音乐音量 */
         if(!mus_ducking) {
             mus_vol_save = ui_st.vol ? ui_st.vol : 62;
             mus_ducking = true;
@@ -7402,7 +7427,12 @@ static void mus_bt_sync(void)
 
     /* AVRCP 上报的位置 + 两次上报间隔本地外推，进度条/时间每秒平滑推进，
        不再等 800ms 轮询 + 500ms UI 轮询叠加造成的 1~2 秒跳变 */
-    if(!mus_bt_pos_valid || bt_music_pos_ms != mus_bt_pos_raw) {
+    bool accept_pos = true;
+    if(mus_total > 0 && bt_music_pos_ms > (uint32_t)mus_total * 1000U + 2000U) {
+        /* 手机偶尔回 0xFFFFFFFF/旧曲目位置等异常值：不要把它钳到满格，直接忽略本次上报 */
+        accept_pos = false;
+    }
+    if(accept_pos && (!mus_bt_pos_valid || bt_music_pos_ms != mus_bt_pos_raw)) {
         mus_bt_pos_raw = bt_music_pos_ms;
         mus_bt_pos_tick = now;
         mus_bt_pos_valid = 1;
@@ -7412,7 +7442,17 @@ static void mus_bt_sync(void)
         pos_ms += (uint32_t)(now - mus_bt_pos_tick);
     }
     if(mus_total > 0 && pos_ms > (uint32_t)mus_total * 1000U) {
-        pos_ms = (uint32_t)mus_total * 1000U;
+        if(!accept_pos) {
+            /* 位置上报仍停留在旧曲目/异常值：先归零等手机回报新曲目位置，
+               不要钳到满格，避免切歌/暂停瞬间进度条闪满 */
+            mus_bt_pos_raw = 0;
+            mus_bt_pos_tick = now;
+            mus_bt_pos_valid = 0;
+            pos_ms = 0;
+        } else {
+            /* 正常播放到曲尾：停在末尾 */
+            pos_ms = (uint32_t)mus_total * 1000U;
+        }
     }
     int32_t pos_s = (int32_t)(pos_ms / 1000);
     if(pos_s != mus_bt_disp_pos) {
@@ -7421,9 +7461,9 @@ static void mus_bt_sync(void)
         mus_refresh();
     }
 
-    /* 手机侧调音量同步回 UI */
+    /* 手机侧调音量同步回 UI（通话中不动音乐音量 ui_st.vol） */
     int v = get_app_music_volume();
-    if(v >= 0 && v <= 100 && v != ui_st.vol) {
+    if(!bt_call_active() && v >= 0 && v <= 100 && v != ui_st.vol) {
         ui_st.vol = (uint8_t)v;
         speaker_volume_overlay();
         settings_value_refresh();
@@ -8377,6 +8417,8 @@ static lv_obj_t * simple_pill_btn(lv_obj_t * parent, const char * txt,
 #define PHOTO_CARD_W   122
 #define PHOTO_CARD_H   92
 #define PHOTO_ROW_PITCH 100
+#define PHOTO_LIST_TOP  46                          /* 顶部栏（返回键/标题）下沿，列表不要盖住 */
+#define PHOTO_LIST_H    (UI_H - PHOTO_LIST_TOP - 2) /* 列表可视高度 192 */
 
 static lv_obj_t *photo_scroll;
 static lv_obj_t *photo_content;
@@ -8699,7 +8741,7 @@ static void photos_sd_rebuild(void)
 
     int rows = (photo_dyn_cnt + 1) / 2;
     int h = rows * PHOTO_ROW_PITCH + 10;
-    if (h < 210) h = 210;
+    if (h < PHOTO_LIST_H) h = PHOTO_LIST_H;
     lv_obj_set_height(photo_content, h);
     photos_refresh();
 }
@@ -8728,8 +8770,8 @@ static void build_photos_screen(void)
 
     photo_scroll = lv_obj_create(scr_photos);
     lv_obj_remove_style_all(photo_scroll);
-    lv_obj_set_pos(photo_scroll, 0, 30);
-    lv_obj_set_size(photo_scroll, UI_W, 210);
+    lv_obj_set_pos(photo_scroll, 0, PHOTO_LIST_TOP);
+    lv_obj_set_size(photo_scroll, UI_W, PHOTO_LIST_H);
     lv_obj_set_style_bg_opa(photo_scroll, LV_OPA_TRANSP, 0);
     lv_obj_set_style_pad_all(photo_scroll, 0, 0);
     lv_obj_set_scroll_dir(photo_scroll, LV_DIR_VER);
@@ -8739,7 +8781,7 @@ static void build_photos_screen(void)
     photo_content = lv_obj_create(photo_scroll);
     lv_obj_remove_style_all(photo_content);
     lv_obj_set_pos(photo_content, 0, 0);
-    lv_obj_set_size(photo_content, UI_W, 210);
+    lv_obj_set_size(photo_content, UI_W, PHOTO_LIST_H);
     lv_obj_clear_flag(photo_content, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(photo_content, LV_OBJ_FLAG_CLICKABLE);
 }
@@ -8993,6 +9035,8 @@ static void sdf_back_cb(lv_event_t * e)
     }
 }
 
+static void sdf_txt_open(const char *rel_path);
+
 static void sdf_row_cb(lv_event_t * e)
 {
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
@@ -9025,6 +9069,10 @@ static void sdf_row_cb(lv_event_t * e)
             return;
         }
         music_enter(UI_SRC_SD);
+        return;
+    }
+    if (sdf_name_has_ext(en->name, "txt")) {
+        sdf_txt_open(rel);
         return;
     }
     toast_show("不支持的文件");
@@ -9071,6 +9119,9 @@ static void sdf_render(int n, const char *hint)
         } else if (sdf_name_has_ext(en->name, "mp3")) {
             sym = LV_SYMBOL_AUDIO;
             icon_hex = 0xFF7A7A;
+        } else if (sdf_name_has_ext(en->name, "txt")) {
+            sym = LV_SYMBOL_LIST;
+            icon_hex = 0x9AD0FF;
         }
 
         lv_obj_t * ic = lv_label_create(row);
@@ -9110,7 +9161,8 @@ static void sdf_render(int n, const char *hint)
 
         bool clickable = en->is_dir ||
                          (sd_media_path_image_kind(en->name) != SD_MEDIA_KIND_UNKNOWN) ||
-                         sdf_name_has_ext(en->name, "mp3");
+                         sdf_name_has_ext(en->name, "mp3") ||
+                         sdf_name_has_ext(en->name, "txt");
         if (clickable) {
             lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_add_event_cb(row, sdf_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
@@ -9129,7 +9181,7 @@ static void sdf_render(int n, const char *hint)
     }
 
     int h = sdf_entries_n * SDF_ROW_PITCH + 8;
-    if (h < 204) h = 204;
+    if (h < PHOTO_LIST_H) h = PHOTO_LIST_H;
     lv_obj_set_height(sdf_content, h);
     lv_obj_scroll_to_y(sdf_scroll, 0, LV_ANIM_OFF);
 }
@@ -9207,8 +9259,8 @@ static void build_sd_files_screen(void)
 
     sdf_scroll = lv_obj_create(scr_sdfiles);
     lv_obj_remove_style_all(sdf_scroll);
-    lv_obj_set_pos(sdf_scroll, 20, 32);
-    lv_obj_set_size(sdf_scroll, SDF_LIST_W, 204);
+    lv_obj_set_pos(sdf_scroll, 20, PHOTO_LIST_TOP);
+    lv_obj_set_size(sdf_scroll, SDF_LIST_W, PHOTO_LIST_H);
     lv_obj_set_style_bg_opa(sdf_scroll, LV_OPA_TRANSP, 0);
     lv_obj_set_style_pad_all(sdf_scroll, 0, 0);
     lv_obj_set_scroll_dir(sdf_scroll, LV_DIR_VER);
@@ -9218,11 +9270,102 @@ static void build_sd_files_screen(void)
     sdf_content = lv_obj_create(sdf_scroll);
     lv_obj_remove_style_all(sdf_content);
     lv_obj_set_pos(sdf_content, 0, 0);
-    lv_obj_set_size(sdf_content, SDF_LIST_W, 204);
+    lv_obj_set_size(sdf_content, SDF_LIST_W, PHOTO_LIST_H);
     lv_obj_clear_flag(sdf_content, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(sdf_content, LV_OBJ_FLAG_CLICKABLE);
 
     sdf_poll_tmr = lv_timer_create(sdf_poll_cb, 40, NULL);
+    build_txt_view_screen();
+}
+
+/* ---- 10.1.3.1 TXT 文本查看器：SD卡文件列表点击 .txt 进入 ---- */
+static lv_obj_t * scr_txtview;
+static lv_obj_t * txtview_scroll;
+static lv_obj_t * txtview_label;
+static lv_obj_t * txtview_title;
+
+static void txtview_back_cb(lv_event_t * e)
+{
+    if (lv_event_get_code(e) == LV_EVENT_GESTURE) {
+        lv_indev_t * indev = lv_event_get_indev(e);
+        if (indev == NULL || lv_indev_get_gesture_dir(indev) != LV_DIR_RIGHT) return;
+    }
+    gesture_wait_release(e);
+    if (scr_sdfiles) lv_scr_load_anim(scr_sdfiles, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
+}
+
+static void build_txt_view_screen(void)
+{
+    scr_txtview = lv_obj_create(NULL);
+    lv_obj_remove_style_all(scr_txtview);
+    lv_obj_set_style_bg_color(scr_txtview, C_BG, 0);
+    lv_obj_set_style_bg_opa(scr_txtview, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(scr_txtview, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(scr_txtview, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(scr_txtview, txtview_back_cb, LV_EVENT_GESTURE, NULL);
+
+    lv_obj_t * top = lv_obj_create(scr_txtview);
+    lv_obj_remove_style_all(top);
+    lv_obj_set_size(top, UI_W, 34);
+    lv_obj_set_pos(top, 0, 0);
+    lv_obj_set_style_bg_color(top, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(top, 150, 0);
+    lv_obj_clear_flag(top, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(top, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t * back = lv_label_create(top);
+    lv_obj_set_style_text_font(back, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(back, C_ACCENT, 0);
+    lv_label_set_text(back, LV_SYMBOL_LEFT);
+    lv_obj_set_pos(back, 36, 4);
+    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(back, 16);
+    lv_obj_add_event_cb(back, txtview_back_cb, LV_EVENT_CLICKED, NULL);
+
+    txtview_title = lv_label_create(top);
+    lv_obj_set_style_text_font(txtview_title, &lv_font_music_16, 0);
+    lv_obj_set_style_text_color(txtview_title, C_WHITE, 0);
+    lv_obj_set_width(txtview_title, UI_W - 2 * 68);
+    lv_label_set_long_mode(txtview_title, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(txtview_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(txtview_title, "文本");
+    lv_obj_align(txtview_title, LV_ALIGN_TOP_MID, 0, 7);
+
+    txtview_scroll = lv_obj_create(scr_txtview);
+    lv_obj_remove_style_all(txtview_scroll);
+    lv_obj_set_pos(txtview_scroll, 0, 34);
+    lv_obj_set_size(txtview_scroll, UI_W, UI_H - 34);
+    lv_obj_set_style_bg_opa(txtview_scroll, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_pad_all(txtview_scroll, 0, 0);
+    lv_obj_set_scroll_dir(txtview_scroll, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(txtview_scroll, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_flag(txtview_scroll, LV_OBJ_FLAG_SCROLLABLE);
+
+    txtview_label = lv_label_create(txtview_scroll);
+    lv_obj_set_style_text_font(txtview_label, &lv_font_music_16, 0);
+    lv_obj_set_style_text_color(txtview_label, C_WHITE, 0);
+    lv_obj_set_style_text_line_space(txtview_label, 3, 0);
+    lv_obj_set_width(txtview_label, UI_W - 24);
+    lv_obj_set_pos(txtview_label, 12, 6);
+    lv_label_set_long_mode(txtview_label, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(txtview_label, "");
+}
+
+static void sdf_txt_open(const char *rel_path)
+{
+    if (scr_txtview == NULL || rel_path == NULL) return;
+    char *text = NULL;
+    if (sd_media_read_text(rel_path, &text) != 0 || text == NULL) {
+        toast_show("打开失败");
+        return;
+    }
+    const char *base = strrchr(rel_path, '/');
+    base = base ? (base + 1) : rel_path;
+    if (txtview_title) lv_label_set_text(txtview_title, base);
+    if (txtview_label) lv_label_set_text(txtview_label, text[0] ? text : "（空文件）");
+    free(text);
+    if (txtview_scroll) lv_obj_scroll_to_y(txtview_scroll, 0, LV_ANIM_OFF);
+    lv_scr_load_anim(scr_txtview, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
 }
 
 /* SD 卡插拔轮询：卡拔出/插入后自动刷新当前 SD 相关页面（列表/相册） */
@@ -9350,83 +9493,605 @@ static void build_sw_screen(void)
 
 /* ---------------- 10.3 电话（蓝牙 HFP） ---------------- */
 static lv_obj_t * phone_status_lbl;
-static lv_obj_t * phone_call_btn;
-static lv_obj_t * phone_call_txt;
+static lv_obj_t * scr_phone_dial;
+static lv_obj_t * scr_phone_log;
+static lv_obj_t * scr_phone_book;
+
+/* --- 拨号键盘 --- */
+static char       phone_dial_num[24];
+static lv_obj_t * phone_dial_num_lbl;
+
+/* --- 通话记录 --- */
+static lv_obj_t * phone_log_scroll;
+static lv_obj_t * phone_log_content;
+static lv_obj_t * phone_log_hint;
+static u32        phone_log_ver = 0xFFFFFFFFu;
+
+/* --- 电话簿 --- */
+static lv_obj_t * phone_book_scroll;
+static lv_obj_t * phone_book_content;
+static lv_obj_t * phone_book_hint;
+static lv_obj_t * phone_book_sync_lbl;
+static u32        phone_book_ver = 0xFFFFFFFFu;
+static u8         phone_book_was_syncing;
+
+#define PHONE_ROW_H       40
+#define PHONE_ROW_PITCH   46
+#define PHONE_LIST_W      256
+#define PHONE_LIST_TOP    PHOTO_LIST_TOP
+#define PHONE_LIST_H      PHOTO_LIST_H
+#define PHONE_ROW_W       (PHONE_LIST_W - 4)
 
 static void phone_refresh(void)
 {
-    if(scr_phone == NULL) return;
+    if(scr_phone == NULL || phone_status_lbl == NULL) return;
 
     const bool conn = (get_total_connect_dev() > 0);
     const u8 st = conn ? get_call_status() : BT_CALL_HANGUP;
-    const char * act = "最近通话";
-    bool red = false;
-    char status[48];
+    char status[64];
 
     if(!conn) {
         snprintf(status, sizeof(status), "未连接蓝牙");
     } else if(st == BT_CALL_INCOMING) {
         snprintf(status, sizeof(status), "来电");
-        act = "接听";
     } else if(st == BT_CALL_ACTIVE || st == BT_CALL_OUTGOING || st == BT_CALL_ALERT) {
         snprintf(status, sizeof(status), "通话中");
-        act = "断开";
-        red = true;
     } else if(bt_remote_name[0]) {
         snprintf(status, sizeof(status), "蓝牙已连接：%s", bt_remote_name);
     } else {
         snprintf(status, sizeof(status), "蓝牙已连接");
     }
-
-    if(phone_status_lbl && strcmp(lv_label_get_text(phone_status_lbl), status) != 0)
+    if(strcmp(lv_label_get_text(phone_status_lbl), status) != 0)
         lv_label_set_text(phone_status_lbl, status);
-    if(phone_call_txt && strcmp(lv_label_get_text(phone_call_txt), act) != 0)
-        lv_label_set_text(phone_call_txt, act);
+}
 
-    static int8_t red_prev = -1;
-    if(phone_call_btn && red_prev != (int8_t)red) {
-        red_prev = (int8_t)red;
-        lv_obj_set_style_bg_color(phone_call_btn, lv_color_hex(red ? 0xFF453A : 0x30D158), 0);
-        lv_obj_set_style_bg_grad_color(phone_call_btn, lv_color_hex(red ? 0xC22A20 : 0x1E9E36), 0);
+static void phone_do_dial(const char * num)
+{
+    if(get_total_connect_dev() == 0) {
+        toast_show("未连接蓝牙");
+        return;
+    }
+    if(get_call_status() != BT_CALL_HANGUP) {
+        toast_show("通话中");
+        return;
+    }
+    int ret = bt_phone_dial(num);
+    if(ret == 0) {
+        toast_show("正在拨打");
+    } else if(ret == -2) {
+        toast_show("号码错误");
+    } else if(ret == -4) {
+        toast_show("通话中");
+    } else if(ret == -1) {
+        toast_show("未连接蓝牙");
+    } else {
+        toast_show("拨号失败");
+    }
+}
+
+static void phone_sub_back_cb(lv_event_t * e)
+{
+    if(lv_event_get_code(e) == LV_EVENT_GESTURE) {
+        lv_indev_t * indev = lv_event_get_indev(e);
+        if(indev == NULL || lv_indev_get_gesture_dir(indev) != LV_DIR_RIGHT) return;
+    }
+    gesture_wait_release(e);
+    phone_refresh();
+    lv_scr_load_anim(scr_phone, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
+}
+
+static lv_obj_t * phone_sub_create(const char * title)
+{
+    lv_obj_t * scr = lv_obj_create(NULL);
+    lv_obj_remove_style_all(scr);
+    lv_obj_set_style_bg_color(scr, C_BG, 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(scr, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(scr, phone_sub_back_cb, LV_EVENT_GESTURE, NULL);
+
+    lv_obj_t * back = lv_label_create(scr);
+    lv_obj_set_style_text_font(back, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(back, C_ACCENT, 0);
+    lv_label_set_text(back, LV_SYMBOL_LEFT);
+    lv_obj_align(back, LV_ALIGN_TOP_LEFT, UI_SAFE_LR, 8);
+    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(back, 18);
+    lv_obj_add_event_cb(back, phone_sub_back_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t * ttl = lv_label_create(scr);
+    lv_obj_set_style_text_font(ttl, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(ttl, C_SUB, 0);
+    lv_obj_set_width(ttl, UI_W - 2 * 68);
+    lv_label_set_long_mode(ttl, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(ttl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(ttl, title);
+    lv_obj_align(ttl, LV_ALIGN_TOP_MID, 0, 7);
+    return scr;
+}
+
+static lv_obj_t * phone_key_btn(lv_obj_t * parent, lv_coord_t x, lv_coord_t y,
+                                lv_coord_t w, lv_coord_t h, const char * txt,
+                                const lv_font_t * font, lv_event_cb_t cb, void * ud,
+                                uint32_t bg)
+{
+    lv_obj_t * b = lv_obj_create(parent);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_pos(b, x, y);
+    lv_obj_set_size(b, w, h);
+    lv_obj_set_style_radius(b, (h / 2 > 10) ? 10 : h / 2, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(bg), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(b, 2);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
+    press_feedback(b);
+
+    lv_obj_t * l = lv_label_create(b);
+    lv_obj_set_style_text_font(l, font, 0);
+    lv_obj_set_style_text_color(l, C_WHITE, 0);
+    lv_label_set_text(l, txt);
+    lv_obj_center(l);
+    return b;
+}
+
+/* ---- 拨号键盘 ---- */
+static void phone_dial_lbl_refresh(void)
+{
+    if(phone_dial_num_lbl == NULL) return;
+    if(phone_dial_num[0]) {
+        lv_label_set_text(phone_dial_num_lbl, phone_dial_num);
+        lv_obj_set_style_text_color(phone_dial_num_lbl, C_WHITE, 0);
+    } else {
+        lv_label_set_text(phone_dial_num_lbl, "输入号码");
+        lv_obj_set_style_text_color(phone_dial_num_lbl, C_SUB, 0);
+    }
+}
+
+static void phone_key_cb(lv_event_t * e)
+{
+    char c = (char)(intptr_t)lv_event_get_user_data(e);
+    int len = (int)strlen(phone_dial_num);
+    if(len >= (int)sizeof(phone_dial_num) - 1) return;
+    phone_dial_num[len] = c;
+    phone_dial_num[len + 1] = 0;
+    phone_dial_lbl_refresh();
+}
+
+static void phone_dial_back_cb(lv_event_t * e)
+{
+    (void)e;
+    int len = (int)strlen(phone_dial_num);
+    if(len <= 0) return;
+    phone_dial_num[len - 1] = 0;
+    phone_dial_lbl_refresh();
+}
+
+static void phone_dial_call_cb(lv_event_t * e)
+{
+    (void)e;
+    int len = (int)strlen(phone_dial_num);
+    if(len == 0) {
+        toast_show("请输入号码");
+        return;
+    }
+    if(len < 3) {
+        toast_show("号码太短");
+        return;
+    }
+    phone_do_dial(phone_dial_num);
+}
+
+static void build_phone_dial_screen(void)
+{
+    /* 296x240 布局（参照 WiFi 密码大键键盘）：
+     *   y=8..35    返回箭头 + 标题
+     *   y=38..68   号码条(x=10..172) + 退格(178..222) + 拨打(228..288)
+     *   y=74 起    3 列 × 4 行大键，键宽 88 / 键高 34 / 行距 38，铺满整屏 */
+    scr_phone_dial = phone_sub_create("拨号");
+
+    lv_obj_t * fld = lv_obj_create(scr_phone_dial);
+    lv_obj_remove_style_all(fld);
+    lv_obj_set_pos(fld, 10, 38);
+    lv_obj_set_size(fld, 162, 30);
+    lv_obj_set_style_radius(fld, 10, 0);
+    lv_obj_set_style_bg_color(fld, C_ROW, 0);
+    lv_obj_set_style_bg_opa(fld, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(fld, 1, 0);
+    lv_obj_set_style_border_color(fld, C_ACCENT, 0);
+    lv_obj_set_style_border_opa(fld, 90, 0);
+    lv_obj_clear_flag(fld, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+    phone_dial_num_lbl = lv_label_create(fld);
+    lv_obj_set_style_text_font(phone_dial_num_lbl, &lv_font_watch_20, 0);
+    lv_obj_set_style_text_color(phone_dial_num_lbl, C_SUB, 0);
+    lv_obj_set_width(phone_dial_num_lbl, 142);
+    lv_label_set_long_mode(phone_dial_num_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(phone_dial_num_lbl, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_align(phone_dial_num_lbl, LV_ALIGN_LEFT_MID, 10, 0);
+    lv_label_set_text(phone_dial_num_lbl, "输入号码");
+
+    phone_key_btn(scr_phone_dial, 178, 38, 44, 30, LV_SYMBOL_BACKSPACE,
+                  &lv_font_montserrat_20, phone_dial_back_cb, NULL, 0x1C1C1E);
+
+    phone_key_btn(scr_phone_dial, 228, 38, 60, 30, "拨打",
+                  &lv_font_watch_20, phone_dial_call_cb, NULL, 0x30D158);
+
+    static const char * keys[4][3] = {
+        { "1", "2", "3" },
+        { "4", "5", "6" },
+        { "7", "8", "9" },
+        { "*", "0", "#" },
+    };
+    static const lv_coord_t kx[3] = { 10, 104, 198 };
+    static const lv_coord_t ky[4] = { 74, 112, 150, 188 };
+    for(int r = 0; r < 4; r++) {
+        for(int c = 0; c < 3; c++) {
+            phone_key_btn(scr_phone_dial, kx[c], ky[r], 88, 34, keys[r][c],
+                          &lv_font_montserrat_24, phone_key_cb,
+                          (void *)(intptr_t)keys[r][c][0], 0x1C1C1E);
+        }
+    }
+}
+
+/* ---- 通话记录 ---- */
+static void phone_log_maybe_refresh(void);
+
+static void phone_log_row_cb(lv_event_t * e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    char name[32] = {0}, num[24] = {0}, date[20] = {0};
+    u8 dir = 0;
+    if(bt_calllog_get(idx, name, sizeof(name), num, sizeof(num), &dir, date, sizeof(date)) == 0)
+        phone_do_dial(num);
+}
+
+static void phone_log_clear_cb(lv_event_t * e)
+{
+    (void)e;
+    bt_calllog_clear();
+    phone_log_ver = 0xFFFFFFFFu;
+    phone_log_maybe_refresh();
+}
+
+static void phone_log_rebuild(void)
+{
+    if(phone_log_content == NULL) return;
+    lv_obj_clean(phone_log_content);
+    phone_log_hint = NULL;
+    phone_log_ver = bt_phone_version();
+
+    int n = bt_calllog_count();
+    if(n <= 0) {
+        phone_log_hint = lv_label_create(phone_log_content);
+        lv_obj_set_style_text_font(phone_log_hint, &lv_font_watch_14, 0);
+        lv_obj_set_style_text_color(phone_log_hint, C_SUB, 0);
+        lv_label_set_text(phone_log_hint, "暂无通话记录");
+        lv_obj_align(phone_log_hint, LV_ALIGN_TOP_MID, 0, 70);
+    }
+
+    int shown = 0;
+    for(int i = 0; i < n && shown < 40; i++) {
+        char name[32] = {0}, num[24] = {0}, date[20] = {0};
+        u8 dir = 0;
+        if(bt_calllog_get(i, name, sizeof(name), num, sizeof(num), &dir, date, sizeof(date)) != 0)
+            continue;
+        if(num[0] == 0) continue;
+
+        lv_obj_t * row = lv_obj_create(phone_log_content);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_size(row, PHONE_ROW_W, PHONE_ROW_H);
+        lv_obj_set_pos(row, 2, shown * PHONE_ROW_PITCH);
+        lv_obj_set_style_radius(row, 10, 0);
+        lv_obj_set_style_bg_color(row, C_ROW, 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, phone_log_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        press_feedback(row);
+
+        const char * tag = (dir == 1) ? "呼出" : ((dir == 2) ? "未接" : "来电");
+        uint32_t tcol = (dir == 1) ? 0x30D158 : ((dir == 2) ? 0xFF453A : 0x8E8E93);
+        lv_obj_t * tg = lv_label_create(row);
+        lv_obj_set_style_text_font(tg, &lv_font_watch_14, 0);
+        lv_obj_set_style_text_color(tg, lv_color_hex(tcol), 0);
+        lv_label_set_text(tg, tag);
+        lv_obj_align(tg, LV_ALIGN_LEFT_MID, 8, 0);
+
+        lv_obj_t * l1 = lv_label_create(row);
+        lv_obj_set_style_text_font(l1, &lv_font_music_16, 0);
+        lv_obj_set_style_text_color(l1, C_WHITE, 0);
+        lv_obj_set_width(l1, 154);
+        lv_label_set_long_mode(l1, LV_LABEL_LONG_DOT);
+        lv_label_set_text(l1, name[0] ? name : num);
+        lv_obj_align(l1, LV_ALIGN_LEFT_MID, 44, -8);
+
+        const char * l2;
+        if(name[0]) l2 = num;
+        else if(date[0]) l2 = date;
+        else l2 = (dir == 2) ? "未接来电" : ((dir == 1) ? "呼出电话" : "来电");
+        lv_obj_t * lb2 = lv_label_create(row);
+        lv_obj_set_style_text_font(lb2, &lv_font_watch_14, 0);
+        lv_obj_set_style_text_color(lb2, C_SUB, 0);
+        lv_obj_set_width(lb2, 154);
+        lv_label_set_long_mode(lb2, LV_LABEL_LONG_DOT);
+        lv_label_set_text(lb2, l2);
+        lv_obj_align(lb2, LV_ALIGN_LEFT_MID, 44, 10);
+
+        lv_obj_t * ic = lv_label_create(row);
+        lv_obj_set_style_text_font(ic, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(ic, lv_color_hex(0x30D158), 0);
+        lv_label_set_text(ic, LV_SYMBOL_CALL);
+        lv_obj_align(ic, LV_ALIGN_RIGHT_MID, -8, 0);
+        shown++;
+    }
+
+    int h = (shown > 0) ? (shown * PHONE_ROW_PITCH + 8) : PHONE_LIST_H;
+    if(h < PHONE_LIST_H) h = PHONE_LIST_H;
+    lv_obj_set_height(phone_log_content, h);
+}
+
+static void phone_log_maybe_refresh(void)
+{
+    if(phone_log_content == NULL) return;
+    if(bt_phonebook_is_syncing()) return;   /* 同步中先不反复重建 */
+    if(phone_log_ver != bt_phone_version()) phone_log_rebuild();
+}
+
+static void build_phone_log_screen(void)
+{
+    scr_phone_log = phone_sub_create("通话记录");
+
+    lv_obj_t * clr = lv_label_create(scr_phone_log);
+    lv_obj_set_style_text_font(clr, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(clr, C_ORANGE, 0);
+    lv_label_set_text(clr, "清空");
+    lv_obj_align(clr, LV_ALIGN_TOP_RIGHT, -UI_SAFE_LR, 7);
+    lv_obj_add_flag(clr, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(clr, 12);
+    lv_obj_add_event_cb(clr, phone_log_clear_cb, LV_EVENT_CLICKED, NULL);
+
+    phone_log_scroll = lv_obj_create(scr_phone_log);
+    lv_obj_remove_style_all(phone_log_scroll);
+    lv_obj_set_pos(phone_log_scroll, 20, PHONE_LIST_TOP);
+    lv_obj_set_size(phone_log_scroll, PHONE_LIST_W, PHONE_LIST_H);
+    lv_obj_set_style_bg_opa(phone_log_scroll, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_pad_all(phone_log_scroll, 0, 0);
+    lv_obj_set_scroll_dir(phone_log_scroll, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(phone_log_scroll, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_flag(phone_log_scroll, LV_OBJ_FLAG_SCROLLABLE);
+
+    phone_log_content = lv_obj_create(phone_log_scroll);
+    lv_obj_remove_style_all(phone_log_content);
+    lv_obj_set_pos(phone_log_content, 0, 0);
+    lv_obj_set_size(phone_log_content, PHONE_LIST_W, PHONE_LIST_H);
+    lv_obj_clear_flag(phone_log_content, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(phone_log_content, LV_OBJ_FLAG_CLICKABLE);
+
+    phone_log_rebuild();
+}
+
+/* ---- 电话簿 ---- */
+static void phone_book_row_cb(lv_event_t * e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    char name[32] = {0}, num[24] = {0};
+    if(bt_phonebook_get(idx, name, sizeof(name), num, sizeof(num)) == 0)
+        phone_do_dial(num);
+}
+
+static void phone_book_status_refresh(void)
+{
+    if(phone_book_sync_lbl == NULL) return;
+    int syncing = bt_phonebook_is_syncing();
+    const char * txt = syncing ? "同步中" : "同步";
+    if(strcmp(lv_label_get_text(phone_book_sync_lbl), txt) != 0)
+        lv_label_set_text(phone_book_sync_lbl, txt);
+    lv_obj_set_style_text_color(phone_book_sync_lbl, syncing ? C_SUB : C_ACCENT, 0);
+}
+
+static void phone_book_sync_cb(lv_event_t * e)
+{
+    (void)e;
+    if(bt_phonebook_is_syncing()) return;
+    if(get_total_connect_dev() <= 0) {
+        toast_show("未连接蓝牙");
+        return;
+    }
+    bt_phonebook_sync_request();
+    phone_book_ver = 0xFFFFFFFFu;
+    phone_book_status_refresh();
+}
+
+static void phone_book_rebuild(void)
+{
+    if(phone_book_content == NULL) return;
+    lv_obj_clean(phone_book_content);
+    phone_book_hint = NULL;
+    phone_book_ver = bt_phone_version();
+
+    int n = bt_phonebook_count();
+    if(n <= 0) {
+        phone_book_hint = lv_label_create(phone_book_content);
+        lv_obj_set_style_text_font(phone_book_hint, &lv_font_watch_14, 0);
+        lv_obj_set_style_text_color(phone_book_hint, C_SUB, 0);
+        lv_obj_set_width(phone_book_hint, PHONE_ROW_W - 16);
+        lv_obj_set_style_text_align(phone_book_hint, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(phone_book_hint, LV_LABEL_LONG_WRAP);
+        lv_label_set_text(phone_book_hint,
+                          bt_phonebook_is_syncing() ? "正在同步电话簿..." : "暂无联系人\n点右上角同步");
+        lv_obj_align(phone_book_hint, LV_ALIGN_TOP_MID, 0, 58);
+    }
+
+    int shown = 0;
+    for(int i = 0; i < n && shown < 60; i++) {
+        char name[32] = {0}, num[24] = {0};
+        if(bt_phonebook_get(i, name, sizeof(name), num, sizeof(num)) != 0) continue;
+        if(num[0] == 0) continue;
+
+        lv_obj_t * row = lv_obj_create(phone_book_content);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_size(row, PHONE_ROW_W, PHONE_ROW_H);
+        lv_obj_set_pos(row, 2, shown * PHONE_ROW_PITCH);
+        lv_obj_set_style_radius(row, 10, 0);
+        lv_obj_set_style_bg_color(row, C_ROW, 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, phone_book_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        press_feedback(row);
+
+        lv_obj_t * l1 = lv_label_create(row);
+        lv_obj_set_style_text_font(l1, &lv_font_music_16, 0);
+        lv_obj_set_style_text_color(l1, C_WHITE, 0);
+        lv_obj_set_width(l1, 190);
+        lv_label_set_long_mode(l1, LV_LABEL_LONG_DOT);
+        lv_label_set_text(l1, name[0] ? name : num);
+        lv_obj_align(l1, LV_ALIGN_LEFT_MID, 10, -8);
+
+        lv_obj_t * l2 = lv_label_create(row);
+        lv_obj_set_style_text_font(l2, &lv_font_watch_14, 0);
+        lv_obj_set_style_text_color(l2, C_SUB, 0);
+        lv_obj_set_width(l2, 190);
+        lv_label_set_long_mode(l2, LV_LABEL_LONG_DOT);
+        lv_label_set_text(l2, name[0] ? num : "");
+        lv_obj_align(l2, LV_ALIGN_LEFT_MID, 10, 10);
+
+        lv_obj_t * ic = lv_label_create(row);
+        lv_obj_set_style_text_font(ic, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(ic, lv_color_hex(0x30D158), 0);
+        lv_label_set_text(ic, LV_SYMBOL_CALL);
+        lv_obj_align(ic, LV_ALIGN_RIGHT_MID, -8, 0);
+        shown++;
+    }
+
+    int h = (shown > 0) ? (shown * PHONE_ROW_PITCH + 8) : PHONE_LIST_H;
+    if(h < PHONE_LIST_H) h = PHONE_LIST_H;
+    lv_obj_set_height(phone_book_content, h);
+}
+
+static void phone_book_maybe_refresh(void)
+{
+    phone_book_status_refresh();
+    if(phone_book_content == NULL) return;
+    int syncing = bt_phonebook_is_syncing();
+    if(syncing) {
+        phone_book_was_syncing = 1;
+        /* 同步中仅更新空态提示 */
+        if(phone_book_hint && bt_phonebook_count() == 0 &&
+           strcmp(lv_label_get_text(phone_book_hint), "正在同步电话簿...") != 0) {
+            lv_label_set_text(phone_book_hint, "正在同步电话簿...");
+        }
+        return;
+    }
+    if(phone_book_was_syncing || phone_book_ver != bt_phone_version()) {
+        phone_book_was_syncing = 0;
+        phone_book_rebuild();
+    }
+}
+
+static void build_phone_book_screen(void)
+{
+    scr_phone_book = phone_sub_create("电话簿");
+
+    phone_book_sync_lbl = lv_label_create(scr_phone_book);
+    lv_obj_set_style_text_font(phone_book_sync_lbl, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(phone_book_sync_lbl, C_ACCENT, 0);
+    lv_label_set_text(phone_book_sync_lbl, "同步");
+    lv_obj_align(phone_book_sync_lbl, LV_ALIGN_TOP_RIGHT, -UI_SAFE_LR, 7);
+    lv_obj_add_flag(phone_book_sync_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(phone_book_sync_lbl, 12);
+    lv_obj_add_event_cb(phone_book_sync_lbl, phone_book_sync_cb, LV_EVENT_CLICKED, NULL);
+
+    phone_book_scroll = lv_obj_create(scr_phone_book);
+    lv_obj_remove_style_all(phone_book_scroll);
+    lv_obj_set_pos(phone_book_scroll, 20, PHONE_LIST_TOP);
+    lv_obj_set_size(phone_book_scroll, PHONE_LIST_W, PHONE_LIST_H);
+    lv_obj_set_style_bg_opa(phone_book_scroll, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_pad_all(phone_book_scroll, 0, 0);
+    lv_obj_set_scroll_dir(phone_book_scroll, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(phone_book_scroll, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_flag(phone_book_scroll, LV_OBJ_FLAG_SCROLLABLE);
+
+    phone_book_content = lv_obj_create(phone_book_scroll);
+    lv_obj_remove_style_all(phone_book_content);
+    lv_obj_set_pos(phone_book_content, 0, 0);
+    lv_obj_set_size(phone_book_content, PHONE_LIST_W, PHONE_LIST_H);
+    lv_obj_clear_flag(phone_book_content, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(phone_book_content, LV_OBJ_FLAG_CLICKABLE);
+
+    phone_book_rebuild();
+}
+
+static void phone_screens_refresh(lv_obj_t * scr)
+{
+    phone_refresh();
+    if(scr == scr_phone_dial) {
+        phone_dial_lbl_refresh();
+    } else if(scr == scr_phone_log) {
+        phone_log_ver = 0xFFFFFFFFu;
+        phone_log_maybe_refresh();
+    } else if(scr == scr_phone_book) {
+        phone_book_ver = 0xFFFFFFFFu;
+        phone_book_was_syncing = 1;
+        phone_book_maybe_refresh();
     }
 }
 
 static void phone_poll_cb(lv_timer_t * t)
 {
-    if(lv_scr_act() != scr_phone) {
+    lv_obj_t * act = lv_scr_act();
+    if(act != scr_phone && act != scr_phone_dial && act != scr_phone_log &&
+       act != scr_phone_book && act != scr_call) {
         phone_poll_tmr = NULL;
         lv_timer_del(t);
         return;
     }
-    phone_refresh();
-}
-
-static void phone_call_cb(lv_event_t * e)
-{
-    (void)e;
-    if(get_total_connect_dev() == 0) {
-        toast_show("未连接蓝牙");
-        return;
+    if(act == scr_phone) {
+        phone_refresh();
+    } else if(act == scr_phone_log) {
+        phone_log_maybe_refresh();
+    } else if(act == scr_phone_book) {
+        phone_book_maybe_refresh();
     }
-
-    const u8 st = get_call_status();
-    if(st == BT_CALL_INCOMING) {
-        user_send_cmd_prepare(USER_CTRL_HFP_CALL_ANSWER, 0, NULL);
-    } else if(st == BT_CALL_ACTIVE || st == BT_CALL_OUTGOING || st == BT_CALL_ALERT) {
-        user_send_cmd_prepare(USER_CTRL_HFP_CALL_HANGUP, 0, NULL);
-    } else {
-        user_send_cmd_prepare(USER_CTRL_HFP_CALL_LAST_NO, 0, NULL);
-    }
-    phone_refresh();
 }
 
 static void phone_open(void)
 {
     if(scr_phone == NULL) return;
     phone_refresh();
+    phone_log_ver = 0xFFFFFFFFu;
+    phone_book_ver = 0xFFFFFFFFu;
     if(phone_poll_tmr == NULL)
         phone_poll_tmr = lv_timer_create(phone_poll_cb, 500, NULL);
+    if(get_total_connect_dev() > 0 && bt_phonebook_count() == 0 && !bt_phonebook_is_syncing()) {
+        bt_phonebook_sync_request();
+    }
     lv_scr_load_anim(scr_phone, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+}
+
+static void phone_nav_dial_cb(lv_event_t * e)
+{
+    (void)e;
+    phone_dial_lbl_refresh();
+    if(scr_phone_dial) lv_scr_load_anim(scr_phone_dial, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+}
+
+static void phone_nav_log_cb(lv_event_t * e)
+{
+    (void)e;
+    phone_log_ver = 0xFFFFFFFFu;
+    phone_log_maybe_refresh();
+    if(scr_phone_log) lv_scr_load_anim(scr_phone_log, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+}
+
+static void phone_nav_book_cb(lv_event_t * e)
+{
+    (void)e;
+    phone_book_ver = 0xFFFFFFFFu;
+    phone_book_maybe_refresh();
+    if(scr_phone_book) lv_scr_load_anim(scr_phone_book, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
 }
 
 static void build_phone_screen(void)
@@ -9438,42 +10103,21 @@ static void build_phone_screen(void)
     lv_obj_set_style_text_font(phone_status_lbl, &lv_font_watch_14, 0);
     lv_obj_set_style_text_color(phone_status_lbl, C_SUB, 0);
     lv_label_set_text(phone_status_lbl, "未连接蓝牙");
-    lv_obj_align(phone_status_lbl, LV_ALIGN_TOP_MID, 0, 42);
+    lv_obj_align(phone_status_lbl, LV_ALIGN_TOP_MID, 0, 44);
 
-    phone_call_btn = lv_obj_create(scr_phone);
-    lv_obj_remove_style_all(phone_call_btn);
-    lv_obj_set_size(phone_call_btn, 76, 76);
-    lv_obj_align(phone_call_btn, LV_ALIGN_TOP_MID, 0, 72);
-    lv_obj_set_style_radius(phone_call_btn, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(phone_call_btn, lv_color_hex(0x30D158), 0);
-    lv_obj_set_style_bg_grad_color(phone_call_btn, lv_color_hex(0x1E9E36), 0);
-    lv_obj_set_style_bg_grad_dir(phone_call_btn, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_opa(phone_call_btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_shadow_width(phone_call_btn, 16, 0);
-    lv_obj_set_style_shadow_color(phone_call_btn, lv_color_hex(0x30D158), 0);
-    lv_obj_set_style_shadow_opa(phone_call_btn, 90, 0);
-    lv_obj_clear_flag(phone_call_btn, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(phone_call_btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(phone_call_btn, phone_call_cb, LV_EVENT_CLICKED, NULL);
-    press_feedback(phone_call_btn);
-
-    lv_obj_t * ic = lv_label_create(phone_call_btn);
-    lv_obj_set_style_text_font(ic, &lv_font_montserrat_32, 0);
-    lv_obj_set_style_text_color(ic, C_WHITE, 0);
-    lv_label_set_text(ic, LV_SYMBOL_CALL);
-    lv_obj_center(ic);
-
-    phone_call_txt = lv_label_create(scr_phone);
-    lv_obj_set_style_text_font(phone_call_txt, &lv_font_watch_14, 0);
-    lv_obj_set_style_text_color(phone_call_txt, C_WHITE, 0);
-    lv_label_set_text(phone_call_txt, "最近通话");
-    lv_obj_align(phone_call_txt, LV_ALIGN_TOP_MID, 0, 164);
+    simple_pill_btn(scr_phone, "拨号键盘", 68, 76, 160, 34, phone_nav_dial_cb, NULL);
+    simple_pill_btn(scr_phone, "通话记录", 68, 118, 160, 34, phone_nav_log_cb, NULL);
+    simple_pill_btn(scr_phone, "电话簿", 68, 160, 160, 34, phone_nav_book_cb, NULL);
 
     lv_obj_t * hint = lv_label_create(scr_phone);
     lv_obj_set_style_text_font(hint, &lv_font_watch_14, 0);
     lv_obj_set_style_text_color(hint, C_SUB, 0);
     lv_label_set_text(hint, "连接蓝牙可通话");
     lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -12);
+
+    build_phone_dial_screen();
+    build_phone_log_screen();
+    build_phone_book_screen();
 
     phone_refresh();
 }
@@ -9510,7 +10154,17 @@ static void call_ui_refresh(void)
 
     const char *num = bt_music_get_income_phone_num();
     if(num == NULL || num[0] == '\0') num = "未知号码";
-    if(call_num_lbl) label_set_text_if_changed(call_num_lbl, num);
+    if(call_num_lbl) {
+        char disp[64];
+        char cname[32] = {0};
+        if(num[0] != '\0' &&
+           bt_phonebook_lookup_name(num, cname, sizeof(cname)) == 0 && cname[0]) {
+            snprintf(disp, sizeof(disp), "%s", cname);
+        } else {
+            snprintf(disp, sizeof(disp), "%s", num);
+        }
+        label_set_text_if_changed(call_num_lbl, disp);
+    }
 
     if(call_answer_btn) {
         if(incoming) lv_obj_clear_flag(call_answer_btn, LV_OBJ_FLAG_HIDDEN);
@@ -9542,7 +10196,8 @@ static void call_screen_hide(uint8_t animated)
     lv_obj_t * dst = scr_clock;
     if(call_prev_scr && lv_obj_is_valid(call_prev_scr)) dst = call_prev_scr;
     call_prev_scr = NULL;
-    if(dst == scr_phone) phone_refresh();
+    if(dst == scr_phone || dst == scr_phone_dial || dst == scr_phone_log || dst == scr_phone_book)
+        phone_screens_refresh(dst);
     if(animated) lv_scr_load_anim(dst, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
     else         lv_scr_load(dst);
 }
@@ -9572,8 +10227,12 @@ static void build_call_screen(void)
     lv_obj_align(call_state_lbl, LV_ALIGN_TOP_MID, 0, 48);
 
     call_num_lbl = lv_label_create(scr_call);
-    lv_obj_set_style_text_font(call_num_lbl, &lv_font_montserrat_20, 0);
+    /* 中文字体（含 ASCII 数字），避免“未知号码”用 montserrat 字库显示成乱码方框 */
+    lv_obj_set_style_text_font(call_num_lbl, &lv_font_watch_20, 0);
     lv_obj_set_style_text_color(call_num_lbl, C_SUB, 0);
+    lv_obj_set_width(call_num_lbl, UI_W - 60);
+    lv_label_set_long_mode(call_num_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(call_num_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(call_num_lbl, "未知号码");
     lv_obj_align(call_num_lbl, LV_ALIGN_TOP_MID, 0, 92);
 

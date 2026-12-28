@@ -25,12 +25,10 @@
 #include "syscfg/syscfg_id.h"
 #include "sd_media.h"
 #include "../../../bt_ble/bt_text_enc.h"
+#include "zliblite/zlib.h"
 
 #if LV_USE_SJPG
 #include "src/extra/libs/sjpg/tjpgd.h"
-#endif
-#if LV_USE_PNG
-#include "src/extra/libs/png/lodepng.h"
 #endif
 #if LV_USE_GIF
 #include "src/extra/libs/gif/gifdec.h"
@@ -372,9 +370,23 @@ static int scan_candidates(const char *const *dirs, int dir_cnt, const char *sca
 
 /* ---------------- 图片解码 ---------------- */
 
+static void img_skip_bytes(FILE *fp, u32 n)
+{
+    u8 tmp[128];
+    while (n > 0) {
+        u32 chunk = n > sizeof(tmp) ? (u32)sizeof(tmp) : n;
+        int r = fread(tmp, 1, chunk, fp);
+        if (r <= 0) break;
+        n -= (u32)r;
+    }
+}
+
 #if LV_USE_SJPG
 typedef struct {
     FILE *fp;
+    const u8 *pre;
+    int pre_len;
+    int pre_pos;
     cover_map_t map;
     lv_color_t *dst;
 } jpeg_dec_ctx_t;
@@ -382,12 +394,32 @@ typedef struct {
 static size_t jpeg_in_cb(JDEC *jd, uint8_t *buf, size_t len)
 {
     jpeg_dec_ctx_t *c = (jpeg_dec_ctx_t *)jd->device;
-    if (buf) {
-        int r = fread(buf, 1, (u32)len, c->fp);
-        return (r > 0) ? (size_t)r : 0;
+    size_t done = 0;
+
+    if (c->pre_pos < c->pre_len) {
+        size_t n = (size_t)(c->pre_len - c->pre_pos);
+        if (n > len) n = len;
+        if (buf) memcpy(buf, c->pre + c->pre_pos, n);
+        c->pre_pos += (int)n;
+        done = n;
     }
-    u32 pos = ftell(c->fp);
-    fseek(c->fp, pos + (u32)len, SEEK_SET);
+    if (done >= len) return len;
+
+    if (buf) {
+        int r = fread(buf + done, 1, (u32)(len - done), c->fp);
+        if (r > 0) done += (size_t)r;
+        return done;
+    }
+    /* 跳过剩余字节：不用 fseek，改用连续读取丢弃，兼容任意 FAT 文件流 */
+    size_t left = len - done;
+    u8 tmp[64];
+    while (left > 0) {
+        size_t chunk = left > sizeof(tmp) ? sizeof(tmp) : left;
+        int r = fread(tmp, 1, (u32)chunk, c->fp);
+        if (r <= 0) return done;
+        done += (size_t)r;
+        left -= (size_t)r;
+    }
     return len;
 }
 
@@ -457,11 +489,15 @@ static u8 jpeg_pick_scale(int w, int h, int dw, int dh)
     return 0;
 }
 
-static int decode_jpeg_fp(FILE *fp, lv_color_t *dst, int dw, int dh)
+static int decode_jpeg_fp(FILE *fp, const u8 *pre, int pre_len,
+                          lv_color_t *dst, int dw, int dh)
 {
     jpeg_dec_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.fp = fp;
+    ctx.pre = pre;
+    ctx.pre_len = pre_len;
+    ctx.pre_pos = 0;
     ctx.dst = dst;
 
     void *work = malloc(4096);
@@ -496,98 +532,359 @@ static int decode_jpeg_fp(FILE *fp, lv_color_t *dst, int dw, int dh)
         printf("[SD_IMG] jpg decomp err=%d (w=%d h=%d scale=%u)\n", (int)rc, w, h, scale);
         return -4;
     }
+    printf("[SD_IMG] jpg ok %dx%d scale=%u\n", w, h, scale);
     return 0;
 }
 #endif /* LV_USE_SJPG */
 
-#if LV_USE_PNG
-static int decode_png_fp(FILE *fp, lv_color_t *dst, int dw, int dh)
+#if 1 /* 流式 PNG 解码（zliblite，独立于 LVGL 的 LV_USE_PNG） */
+/* 流式 PNG 解码：只保留当前/上一行，解压由 zliblite 流式完成，
+   大图（4000x3000 等手机照片）也不占整图内存，且不依赖 fseek 回绕。 */
+typedef struct {
+    u32  width, height;
+    u8   bit_depth, color_type, interlace;
+    u8   channels;
+    int  stride;
+    int  filter_bpp;
+    int  bpp_bits;
+    u8   plte[256 * 3];
+    int  plte_cnt;
+    u8   trns[256];
+    int  trns_len;
+} png_dec_t;
+
+typedef struct {
+    FILE *fp;
+    u32  rem;
+    u8   buf[4096];
+    u8   eof;
+    u8   err;
+} png_zin_t;
+
+static void *png_zalloc(void *opaque, unsigned items, unsigned size)
 {
-    u32 fsize = flen(fp);
-    if (fsize < 33 || fsize > 1536 * 1024) {
-        printf("[SD_IMG] png size bad %u\n", (unsigned)fsize);
-        return -1;
+    (void)opaque;
+    return malloc((size_t)items * (size_t)size);
+}
+
+static void png_zfree(void *opaque, void *ptr)
+{
+    (void)opaque;
+    free(ptr);
+}
+
+static void png_zin_refill(z_stream *strm, png_zin_t *z)
+{
+    while (strm->avail_in == 0 && !z->eof && !z->err) {
+        if (z->rem == 0) {
+            u8 crc[4];
+            if (fread(crc, 1, 4, z->fp) != 4) { z->eof = 1; break; }
+            u8 hdr[8];
+            if (fread(hdr, 1, 8, z->fp) != 8) { z->eof = 1; break; }
+            u32 len = ((u32)hdr[0] << 24) | ((u32)hdr[1] << 16) |
+                      ((u32)hdr[2] << 8) | (u32)hdr[3];
+            if (memcmp(hdr + 4, "IDAT", 4) != 0) { z->eof = 1; break; }
+            z->rem = len;
+            if (len == 0) continue;
+        }
+        u32 n = z->rem > sizeof(z->buf) ? (u32)sizeof(z->buf) : z->rem;
+        int r = fread(z->buf, 1, n, z->fp);
+        if (r <= 0) { z->err = 1; break; }
+        z->rem -= (u32)r;
+        strm->next_in = z->buf;
+        strm->avail_in = (uInt)r;
+        return;
+    }
+}
+
+static int png_paeth(int a, int b, int c)
+{
+    int p = a + b - c;
+    int pa = p > a ? p - a : a - p;
+    int pb = p > b ? p - b : b - p;
+    int pc = p > c ? p - c : c - p;
+    if (pa <= pb && pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+}
+
+static inline u32 png_get_bits(const u8 *row, int x, int bit_depth)
+{
+    int bit = x * bit_depth;
+    u8 b = row[bit >> 3];
+    int shift = 8 - bit_depth - (bit & 7);
+    return (u32)((b >> shift) & ((1u << bit_depth) - 1u));
+}
+
+static void png_emit_pixel(const png_dec_t *p, const u8 *row, int sx, lv_color_t *out)
+{
+    u8 r = 0, g = 0, b = 0, a = 255;
+
+    switch (p->color_type) {
+    case 0: {
+        u32 v;
+        int bd = p->bit_depth;
+        if (bd == 16) {
+            v = row[sx * 2];
+        } else if (bd == 8) {
+            v = row[sx];
+        } else {
+            u32 raw = png_get_bits(row, sx, bd);
+            v = raw * 255u / ((1u << bd) - 1u);
+        }
+        r = g = b = (u8)v;
+        if (p->trns_len >= 2) {
+            u32 key = ((u32)p->trns[0] << 8) | p->trns[1];
+            u32 cur = (bd == 16) ? (((u32)row[sx * 2] << 8) | row[sx * 2 + 1]) :
+                      (bd == 8) ? row[sx] : png_get_bits(row, sx, bd);
+            if (cur == key) a = 0;
+        }
+        break;
+    }
+    case 2: {
+        if (p->bit_depth == 16) {
+            r = row[sx * 6 + 0]; g = row[sx * 6 + 2]; b = row[sx * 6 + 4];
+        } else {
+            r = row[sx * 3 + 0]; g = row[sx * 3 + 1]; b = row[sx * 3 + 2];
+        }
+        break;
+    }
+    case 3: {
+        u32 idx = (p->bit_depth == 8) ? row[sx] : png_get_bits(row, sx, p->bit_depth);
+        if ((int)idx < p->plte_cnt) {
+            r = p->plte[idx * 3 + 0];
+            g = p->plte[idx * 3 + 1];
+            b = p->plte[idx * 3 + 2];
+        }
+        if ((int)idx < p->trns_len) a = p->trns[idx];
+        break;
+    }
+    case 4: {
+        if (p->bit_depth == 16) {
+            g = r = b = row[sx * 4 + 0];
+            a = row[sx * 4 + 2];
+        } else {
+            g = r = b = row[sx * 2 + 0];
+            a = row[sx * 2 + 1];
+        }
+        break;
+    }
+    case 6: {
+        if (p->bit_depth == 16) {
+            r = row[sx * 8 + 0]; g = row[sx * 8 + 2];
+            b = row[sx * 8 + 4]; a = row[sx * 8 + 6];
+        } else {
+            r = row[sx * 4 + 0]; g = row[sx * 4 + 1];
+            b = row[sx * 4 + 2]; a = row[sx * 4 + 3];
+        }
+        break;
+    }
+    default:
+        break;
     }
 
-    /* 先只读 33 字节头校验 IHDR，避免为超大/非法 PNG 分配整文件缓冲 */
-    u8 hdr[33];
-    fseek(fp, 0, SEEK_SET);
-    if (fread(hdr, 1, sizeof(hdr), fp) != (int)sizeof(hdr)) return -1;
-
-    static const u8 sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
-    if (memcmp(hdr, sig, 8) != 0) return -2;
-
-    u32 w = rd32be(hdr + 16);
-    u32 h = rd32be(hdr + 20);
-    u8 ctype = hdr[25];
-    if (w == 0 || h == 0 || w > 16384 || h > 16384) return -3;
-    int has_alpha = (ctype == 4 || ctype == 6);
-    unsigned long long pixels = (unsigned long long)w * h;
-    /* 全图解码到内存：输入缓冲 + RGB(A) 缓冲峰值控制在几 MB 内 */
-    if (pixels > (has_alpha ? 350000ULL : 800000ULL)) {
-        printf("[SD_IMG] png too large %ux%u\n", (unsigned)w, (unsigned)h);
-        return -4;
+    if (a != 255) {
+        r = (u8)(((u32)r * a) / 255u);
+        g = (u8)(((u32)g * a) / 255u);
+        b = (u8)(((u32)b * a) / 255u);
     }
+    *out = lv_color_make(r, g, b);
+}
 
-    u8 *in = (u8 *)malloc(fsize);
-    if (!in) {
-        printf("[SD_IMG] png no mem %u\n", (unsigned)fsize);
-        return -1;
-    }
-    memcpy(in, hdr, sizeof(hdr));
-    u32 got = sizeof(hdr);
-    while (got < fsize) {
-        int r = fread(in + got, 1, fsize - got, fp);
-        if (r <= 0) break;
-        got += (u32)r;
-    }
-    if (got != fsize) {
-        free(in);
-        return -1;
-    }
+static int decode_png_fp(FILE *fp, const u8 *sig, lv_color_t *dst, int dw, int dh)
+{
+    static const u8 png_sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    if (sig == NULL || memcmp(sig, png_sig, 8) != 0) return -2;
 
-    unsigned char *dec = NULL;
-    unsigned out_w = 0, out_h = 0;
-    unsigned err = lodepng_decode_memory(&dec, &out_w, &out_h, in, fsize,
-                                         has_alpha ? LCT_RGBA : LCT_RGB, 8);
-    free(in);
-    if (err || !dec) {
-        printf("[SD_IMG] png decode err=%u\n", err);
-        if (dec) lv_mem_free(dec);
-        return -5;
-    }
+    png_dec_t p;
+    memset(&p, 0, sizeof(p));
+    u8 ihdr[13];
+    int ihdr_ok = 0, idat_found = 0;
+    u32 idat_len = 0;
 
-    cover_map_t map;
-    cover_map_init(&map, (int)out_w, (int)out_h, dw, dh);
-    int bpp = has_alpha ? 4 : 3;
-    for (int dy = 0; dy < dh; dy++) {
-        int sy = map_dst_to_src(dy, map.crop_y, map.crop_h, dh);
-        const u8 *srow = dec + (u32)sy * out_w * bpp;
-        lv_color_t *drow = dst + (u32)dy * dw;
-        for (int dx = 0; dx < dw; dx++) {
-            int sx = map_dst_to_src(dx, map.crop_x, map.crop_w, dw);
-            const u8 *p = srow + (u32)sx * bpp;
-            if (has_alpha) {
-                u32 a = p[3];
-                u8 r = (u8)(((u32)p[0] * a) / 255);
-                u8 g = (u8)(((u32)p[1] * a) / 255);
-                u8 b = (u8)(((u32)p[2] * a) / 255);
-                drow[dx] = lv_color_make(r, g, b);
-            } else {
-                drow[dx] = lv_color_make(p[0], p[1], p[2]);
+    /* fp 已位于 8 字节 PNG 签名之后；顺序解析块，不回绕 */
+    for (;;) {
+        u8 ch[8];
+        if (fread(ch, 1, 8, fp) != 8) break;
+        u32 len = ((u32)ch[0] << 24) | ((u32)ch[1] << 16) |
+                  ((u32)ch[2] << 8) | (u32)ch[3];
+        if (memcmp(ch + 4, "IHDR", 4) == 0) {
+            if (len != 13 || fread(ihdr, 1, 13, fp) != 13) return -3;
+            img_skip_bytes(fp, 4);
+            p.width  = ((u32)ihdr[0] << 24) | ((u32)ihdr[1] << 16) |
+                       ((u32)ihdr[2] << 8) | ihdr[3];
+            p.height = ((u32)ihdr[4] << 24) | ((u32)ihdr[5] << 16) |
+                       ((u32)ihdr[6] << 8) | ihdr[7];
+            p.bit_depth = ihdr[8];
+            p.color_type = ihdr[9];
+            u8 comp = ihdr[10], flt = ihdr[11];
+            p.interlace = ihdr[12];
+            if (comp != 0 || flt != 0) return -3;
+            if (p.width == 0 || p.height == 0 || p.width > 16384 || p.height > 16384) return -3;
+            if (p.interlace != 0) {
+                printf("[SD_IMG] png interlace=%u unsupported\n", p.interlace);
+                return -6;
             }
+            switch (p.color_type) {
+            case 0:
+                p.channels = 1;
+                if (!(p.bit_depth == 1 || p.bit_depth == 2 || p.bit_depth == 4 ||
+                      p.bit_depth == 8 || p.bit_depth == 16)) return -3;
+                break;
+            case 2:
+                p.channels = 3;
+                if (!(p.bit_depth == 8 || p.bit_depth == 16)) return -3;
+                break;
+            case 3:
+                p.channels = 1;
+                if (!(p.bit_depth == 1 || p.bit_depth == 2 || p.bit_depth == 4 ||
+                      p.bit_depth == 8)) return -3;
+                break;
+            case 4:
+                p.channels = 2;
+                if (!(p.bit_depth == 8 || p.bit_depth == 16)) return -3;
+                break;
+            case 6:
+                p.channels = 4;
+                if (!(p.bit_depth == 8 || p.bit_depth == 16)) return -3;
+                break;
+            default:
+                return -3;
+            }
+            p.bpp_bits = (int)p.channels * (int)p.bit_depth;
+            unsigned long long st = ((unsigned long long)p.width * (unsigned)p.bpp_bits + 7) / 8;
+            if (st > 512 * 1024) return -3;
+            p.stride = (int)st;
+            p.filter_bpp = (p.bpp_bits + 7) / 8;
+            if (p.filter_bpp < 1) p.filter_bpp = 1;
+            ihdr_ok = 1;
+        } else if (memcmp(ch + 4, "PLTE", 4) == 0) {
+            if (len > sizeof(p.plte)) return -3;
+            if (len > 0 && fread(p.plte, 1, len, fp) != (int)len) return -3;
+            p.plte_cnt = (int)(len / 3);
+            img_skip_bytes(fp, 4);
+        } else if (memcmp(ch + 4, "tRNS", 4) == 0) {
+            if (len > sizeof(p.trns)) return -3;
+            if (len > 0 && fread(p.trns, 1, len, fp) != (int)len) return -3;
+            p.trns_len = (int)len;
+            img_skip_bytes(fp, 4);
+        } else if (memcmp(ch + 4, "IDAT", 4) == 0) {
+            if (!ihdr_ok) return -3;
+            idat_found = 1;
+            idat_len = len;
+            break;      /* fp 停在第一个 IDAT 数据起始处 */
+        } else if (memcmp(ch + 4, "IEND", 4) == 0) {
+            break;
+        } else {
+            img_skip_bytes(fp, len);
+            img_skip_bytes(fp, 4);
         }
     }
-    lv_mem_free(dec);
-    return 0;
-}
-#endif /* LV_USE_PNG */
+    if (!ihdr_ok || !idat_found) {
+        printf("[SD_IMG] png no idat\n");
+        return -3;
+    }
+    if (p.color_type == 3 && p.plte_cnt <= 0) return -3;
 
-static int decode_bmp_fp(FILE *fp, lv_color_t *dst, int dw, int dh)
+    z_stream strm;
+    memset(&strm, 0, sizeof(strm));
+    strm.zalloc = png_zalloc;
+    strm.zfree = png_zfree;
+    if (inflateInit(&strm) != Z_OK) return -2;
+
+    png_zin_t zin;
+    memset(&zin, 0, sizeof(zin));
+    zin.fp = fp;
+    zin.rem = idat_len;
+
+    int rb = p.stride;
+    u8 *prev = (u8 *)malloc((size_t)rb + 1);
+    u8 *cur  = (u8 *)malloc((size_t)rb + 1);
+    u8 *raw  = (u8 *)malloc((size_t)rb + 2);
+    if (!prev || !cur || !raw) {
+        free(prev); free(cur); free(raw);
+        inflateEnd(&strm);
+        return -1;
+    }
+    memset(prev, 0, (size_t)rb + 1);
+
+    cover_map_t map;
+    cover_map_init(&map, (int)p.width, (int)p.height, dw, dh);
+
+    int ret = 0;
+    u32 need = (u32)rb + 1;
+    for (u32 y = 0; y < p.height && ret == 0; y++) {
+        u32 got = 0;
+        while (got < need) {
+            png_zin_refill(&strm, &zin);
+            if (strm.avail_in == 0 && (zin.eof || zin.err)) { ret = -5; break; }
+            strm.next_out = raw + got;
+            strm.avail_out = need - got;
+            int zr = inflate(&strm, Z_NO_FLUSH);
+            u32 produced = (need - got) - strm.avail_out;
+            got += produced;
+            if (zr == Z_STREAM_END) {
+                if (got < need) ret = -5;
+                break;
+            }
+            if (zr != Z_OK && zr != Z_BUF_ERROR) { ret = -5; break; }
+            if (produced == 0 && zr == Z_BUF_ERROR && strm.avail_in > 0) { ret = -5; break; }
+        }
+        if (ret) break;
+
+        u8 ftype = raw[0];
+        if (ftype > 4) { ret = -5; break; }
+        int fb = p.filter_bpp;
+        for (int i = 0; i < rb; i++) {
+            u8 x = raw[1 + i];
+            u8 a = (i >= fb) ? cur[i - fb] : 0;
+            u8 b = prev[i];
+            u8 c = (i >= fb) ? prev[i - fb] : 0;
+            switch (ftype) {
+            case 0: break;
+            case 1: x = (u8)(x + a); break;
+            case 2: x = (u8)(x + b); break;
+            case 3: x = (u8)(x + (u8)(((int)a + (int)b) >> 1)); break;
+            case 4: x = (u8)(x + (u8)png_paeth(a, b, c)); break;
+            default: break;
+            }
+            cur[i] = x;
+        }
+
+        if (y >= (u32)map.crop_y && y < (u32)(map.crop_y + map.crop_h)) {
+            for (int dy = 0; dy < dh; dy++) {
+                int sy = map_dst_to_src(dy, map.crop_y, map.crop_h, dh);
+                if ((u32)sy != y) continue;
+                lv_color_t *drow = dst + (u32)dy * dw;
+                for (int dx = 0; dx < dw; dx++) {
+                    int sx = map_dst_to_src(dx, map.crop_x, map.crop_w, dw);
+                    png_emit_pixel(&p, cur, sx, &drow[dx]);
+                }
+            }
+        }
+        u8 *t = prev; prev = cur; cur = t;
+    }
+
+    free(prev); free(cur); free(raw);
+    inflateEnd(&strm);
+    if (ret == 0) {
+        printf("[SD_IMG] png ok %ux%u ct=%u bd=%u\n", (unsigned)p.width, (unsigned)p.height,
+               p.color_type, p.bit_depth);
+    } else {
+        printf("[SD_IMG] png fail ret=%d %ux%u ct=%u bd=%u\n", ret,
+               (unsigned)p.width, (unsigned)p.height, p.color_type, p.bit_depth);
+    }
+    return ret;
+}
+#endif /* SD 流式 PNG 解码 */
+
+static int decode_bmp_fp(FILE *fp, const u8 *pre, int pre_len, lv_color_t *dst, int dw, int dh)
 {
     u8 hdr[54];
-    fseek(fp, 0, SEEK_SET);
-    if (fread(hdr, 1, sizeof(hdr), fp) != (int)sizeof(hdr)) return -1;
+    memset(hdr, 0, sizeof(hdr));
+    int have = pre_len < 54 ? pre_len : 54;
+    memcpy(hdr, pre, (size_t)have);
+    if (fread(hdr + have, 1, (u32)(54 - have), fp) != (int)(54 - have)) return -1;
     if (hdr[0] != 'B' || hdr[1] != 'M') return -2;
 
     u32 off = rd32le(hdr + 10);
@@ -612,12 +909,18 @@ static int decode_bmp_fp(FILE *fp, lv_color_t *dst, int dw, int dh)
 
     u8 pal[256 * 3];
     memset(pal, 0, sizeof(pal));
+    u32 cur_off = 54;
     if (bpp == 8) {
         u32 clr_used = rd32le(hdr + 46);
         if (clr_used == 0 || clr_used > 256) clr_used = 256;
+        u32 pal_off = 14 + bi_size;
+        if (pal_off < cur_off) return -6;
+        img_skip_bytes(fp, pal_off - cur_off);
+        cur_off = pal_off;
         u8 pb[1024];
-        fseek(fp, 14 + bi_size, SEEK_SET);
-        if (fread(pb, 1, clr_used * 4, fp) != (int)(clr_used * 4)) return -6;
+        u32 pal_bytes = clr_used * 4;
+        if (fread(pb, 1, pal_bytes, fp) != (int)pal_bytes) return -6;
+        cur_off += pal_bytes;
         for (u32 i = 0; i < clr_used; i++) {
             pal[i * 3 + 0] = pb[i * 4 + 2];
             pal[i * 3 + 1] = pb[i * 4 + 1];
@@ -625,38 +928,47 @@ static int decode_bmp_fp(FILE *fp, lv_color_t *dst, int dw, int dh)
         }
     }
 
+    if (off < cur_off) return -6;
+    img_skip_bytes(fp, off - cur_off);
+
     u32 stride = (((u32)w * bpp + 31) / 32) * 4;
     int row_bytes = w * bpp / 8;
-    u8 *row = (u8 *)malloc((u32)row_bytes);
+    if (row_bytes <= 0 || stride < (u32)row_bytes) return -7;
+    u8 *row = (u8 *)malloc(stride);
     if (!row) return -1;
 
     cover_map_t map;
     cover_map_init(&map, w, h, dw, dh);
-    int last_sy = -1;
 
-    for (int dy = 0; dy < dh; dy++) {
-        int sy = map_dst_to_src(dy, map.crop_y, map.crop_h, dh);
-        if (sy != last_sy) {
-            u32 row_off = off + (topdown ? (u32)sy : (u32)(h - 1 - sy)) * stride;
-            fseek(fp, row_off, SEEK_SET);
-            if (fread(row, 1, (u32)row_bytes, fp) != row_bytes) {
-                free(row);
-                return -7;
-            }
-            last_sy = sy;
+    for (int r = 0; r < h; r++) {
+        int sy = topdown ? r : (h - 1 - r);
+        int need_row = 0;
+        for (int dy = 0; dy < dh; dy++) {
+            if (map_dst_to_src(dy, map.crop_y, map.crop_h, dh) == sy) { need_row = 1; break; }
         }
-        lv_color_t *drow = dst + (u32)dy * dw;
-        for (int dx = 0; dx < dw; dx++) {
-            int sx = map_dst_to_src(dx, map.crop_x, map.crop_w, dw);
-            if (bpp == 24) {
-                const u8 *p = row + (u32)sx * 3;
-                drow[dx] = lv_color_make(p[2], p[1], p[0]);
-            } else if (bpp == 32) {
-                const u8 *p = row + (u32)sx * 4;
-                drow[dx] = lv_color_make(p[2], p[1], p[0]);
-            } else {
-                u8 idx = row[sx];
-                drow[dx] = lv_color_make(pal[idx * 3 + 0], pal[idx * 3 + 1], pal[idx * 3 + 2]);
+        if (!need_row) {
+            img_skip_bytes(fp, stride);
+            continue;
+        }
+        if (fread(row, 1, stride, fp) != (int)stride) {
+            free(row);
+            return -7;
+        }
+        for (int dy = 0; dy < dh; dy++) {
+            if (map_dst_to_src(dy, map.crop_y, map.crop_h, dh) != sy) continue;
+            lv_color_t *drow = dst + (u32)dy * dw;
+            for (int dx = 0; dx < dw; dx++) {
+                int sx = map_dst_to_src(dx, map.crop_x, map.crop_w, dw);
+                if (bpp == 24) {
+                    const u8 *p = row + (u32)sx * 3;
+                    drow[dx] = lv_color_make(p[2], p[1], p[0]);
+                } else if (bpp == 32) {
+                    const u8 *p = row + (u32)sx * 4;
+                    drow[dx] = lv_color_make(p[2], p[1], p[0]);
+                } else {
+                    u8 idx = row[sx];
+                    drow[dx] = lv_color_make(pal[idx * 3 + 0], pal[idx * 3 + 1], pal[idx * 3 + 2]);
+                }
             }
         }
     }
@@ -665,26 +977,40 @@ static int decode_bmp_fp(FILE *fp, lv_color_t *dst, int dw, int dh)
 }
 
 #if LV_USE_GIF
-static int decode_gif_fp(FILE *fp, lv_color_t *dst, int dw, int dh)
+static int decode_gif_fp(FILE *fp, const u8 *pre, int pre_len, lv_color_t *dst, int dw, int dh)
 {
-    u32 fsize = flen(fp);
-    if (fsize < 13 || fsize > 1536 * 1024) {
-        printf("[SD_IMG] gif size bad %u\n", (unsigned)fsize);
-        return -1;
-    }
-
-    /* gifdec 的 data 模式读取没有边界检查，先校验头/尺寸/GCT，再在尾部补零缓冲兜底 */
     const u32 pad = 1024;
-    u8 *in = (u8 *)malloc(fsize + pad);
+    const u32 max_size = 1536 * 1024;
+    u32 cap = 16 * 1024;
+    u8 *in = (u8 *)malloc(cap + pad);
     if (!in) return -1;
-    fseek(fp, 0, SEEK_SET);
     u32 got = 0;
-    while (got < fsize) {
-        int r = fread(in + got, 1, fsize - got, fp);
+    if (pre && pre_len > 0) {
+        if ((u32)pre_len > cap) pre_len = (int)cap;
+        memcpy(in, pre, (size_t)pre_len);
+        got = (u32)pre_len;
+    }
+    while (got < max_size) {
+        if (got + 4096 > cap) {
+            u32 ncap = cap * 2;
+            if (ncap > max_size + 4096) ncap = max_size + 4096;
+            if (ncap <= cap) break;
+            u8 *nb = (u8 *)realloc(in, ncap + pad);
+            if (!nb) { free(in); return -1; }
+            in = nb;
+            cap = ncap;
+        }
+        u32 want = cap - got;
+        if (want > 4096) want = 4096;
+        if (want > max_size - got) want = max_size - got;
+        if (want == 0) break;
+        int r = fread(in + got, 1, want, fp);
         if (r <= 0) break;
         got += (u32)r;
     }
-    if (got != fsize) {
+    u32 fsize = got;
+    if (fsize < 13) {
+        printf("[SD_IMG] gif size bad %u\n", (unsigned)fsize);
         free(in);
         return -1;
     }
@@ -1097,27 +1423,27 @@ int sd_media_photo_read_raw_path(const char *rel_path, uint8_t **out_buf, uint32
 
 static int decode_fp_auto(FILE *fp, lv_color_t *dst, int dst_w, int dst_h)
 {
+    /* 预读 8 字节后保持顺序读取（不回绕/不依赖 fseek），各解码器接着已读位置继续 */
     u8 hdr[8] = {0};
     int n = fread(hdr, 1, sizeof(hdr), fp);
-    fseek(fp, 0, SEEK_SET);
 
     if (n >= 2 && hdr[0] == 0xFF && hdr[1] == 0xD8) {
 #if LV_USE_SJPG
-        return decode_jpeg_fp(fp, dst, dst_w, dst_h);
+        return decode_jpeg_fp(fp, hdr, n, dst, dst_w, dst_h);
 #else
         return -2;
 #endif
     } else if (n >= 8 && hdr[0] == 0x89 && hdr[1] == 'P' && hdr[2] == 'N' && hdr[3] == 'G') {
-#if LV_USE_PNG
-        return decode_png_fp(fp, dst, dst_w, dst_h);
+#if 1
+        return decode_png_fp(fp, hdr, dst, dst_w, dst_h);
 #else
         return -2;
 #endif
     } else if (n >= 2 && hdr[0] == 'B' && hdr[1] == 'M') {
-        return decode_bmp_fp(fp, dst, dst_w, dst_h);
+        return decode_bmp_fp(fp, hdr, n, dst, dst_w, dst_h);
     } else if (n >= 6 && (memcmp(hdr, "GIF87a", 6) == 0 || memcmp(hdr, "GIF89a", 6) == 0)) {
 #if LV_USE_GIF
-        return decode_gif_fp(fp, dst, dst_w, dst_h);
+        return decode_gif_fp(fp, hdr, n, dst, dst_w, dst_h);
 #else
         return -2;
 #endif
@@ -1171,6 +1497,209 @@ uint8_t sd_media_path_image_kind(const char *rel_path)
     return classify_image_ext(rel_path);
 }
 
+/* ---------------- 文本文件读取（TXT 查看器） ---------------- */
+#define SD_TXT_IN_MAX    (32 * 1024)
+#define SD_TXT_CONV_MAX  (48 * 1024)
+#define SD_TXT_OUT_MAX   (12 * 1024)
+
+static int txt_utf8_valid(const u8 *s, int len)
+{
+    int i = 0;
+    while (i < len) {
+        u8 c = s[i];
+        if (c == 0) break;
+        if (c < 0x80) { i++; continue; }
+        int n;
+        u32 cp;
+        if ((c & 0xE0) == 0xC0) {
+            n = 1; cp = c & 0x1Fu;
+            if (cp < 2) return 0;
+        } else if ((c & 0xF0) == 0xE0) {
+            n = 2; cp = c & 0x0Fu;
+        } else if ((c & 0xF8) == 0xF0) {
+            n = 3; cp = c & 0x07u;
+        } else {
+            return 0;
+        }
+        if (i + n >= len) return 0;
+        for (int k = 1; k <= n; k++) {
+            if ((s[i + k] & 0xC0) != 0x80) return 0;
+            cp = (cp << 6) | (u32)(s[i + k] & 0x3F);
+        }
+        if (n == 1 && cp < 0x80) return 0;
+        if (n == 2 && cp < 0x800) return 0;
+        if (n == 2 && cp >= 0xD800 && cp <= 0xDFFF) return 0;
+        if (n == 3 && (cp < 0x10000 || cp > 0x10FFFF)) return 0;
+        i += n + 1;
+    }
+    return 1;
+}
+
+static int txt_utf16_to_utf8(const u8 *src, int len, int be, char *out, int out_sz)
+{
+    int oi = 0;
+    if (out == NULL || out_sz <= 0) return 0;
+    for (int i = 0; i + 1 < len; i += 2) {
+        u32 cp = be ? (((u32)src[i] << 8) | src[i + 1])
+                    : (((u32)src[i + 1] << 8) | src[i]);
+        if (cp == 0) break;
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 3 < len) {
+            u16 lo = be ? (u16)(((u16)src[i + 2] << 8) | src[i + 3])
+                        : (u16)(((u16)src[i + 3] << 8) | src[i + 2]);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (u32)(lo - 0xDC00u));
+                i += 2;
+            }
+        }
+        if (cp >= 0xD800 && cp <= 0xDFFF) cp = '?';
+        int ni = utf8_emit(out, oi, out_sz, cp);
+        if (ni == oi) break;
+        oi = ni;
+    }
+    out[oi] = 0;
+    return oi;
+}
+
+static int txt_trim_utf8_tail(char *s, int n)
+{
+    int k = n - 1;
+    while (k >= 0 && ((u8)s[k] & 0xC0) == 0x80) k--;
+    if (k < 0) return 0;
+    u8 lead = (u8)s[k];
+    int seq = ((lead & 0xE0) == 0xC0) ? 2 :
+              ((lead & 0xF0) == 0xE0) ? 3 :
+              ((lead & 0xF8) == 0xF0) ? 4 : 1;
+    if (n - k < seq) n = k;
+    return n;
+}
+
+static int txt_normalize(const char *src, int src_len, char *dst, int dst_sz, int *truncated)
+{
+    int si = 0, di = 0;
+    *truncated = 0;
+    while (si < src_len) {
+        u8 c = (u8)src[si];
+        if (c == 0) break;
+        if (di >= dst_sz - 1) { *truncated = 1; break; }
+        if (c == '\r') {
+            if (si + 1 < src_len && src[si + 1] == '\n') si++;
+            dst[di++] = '\n';
+            si++;
+        } else if (c == '\t') {
+            for (int k = 0; k < 2; k++) {
+                if (di >= dst_sz - 1) { *truncated = 1; break; }
+                dst[di++] = ' ';
+            }
+            si++;
+        } else if (c < 0x20 || c == 0x7F) {
+            dst[di++] = ' ';
+            si++;
+        } else if (c < 0x80) {
+            dst[di++] = (char)c;
+            si++;
+        } else {
+            int n = ((c & 0xE0) == 0xC0) ? 2 :
+                    ((c & 0xF0) == 0xE0) ? 3 :
+                    ((c & 0xF8) == 0xF0) ? 4 : 0;
+            if (n == 0 || si + n > src_len) { si++; continue; }
+            int ok = 1;
+            for (int k = 1; k < n; k++) {
+                if (((u8)src[si + k] & 0xC0) != 0x80) { ok = 0; break; }
+            }
+            if (!ok) { si++; continue; }
+            if (di + n > dst_sz - 1) { *truncated = 1; break; }
+            memcpy(dst + di, src + si, (size_t)n);
+            di += n;
+            si += n;
+        }
+    }
+    dst[di] = 0;
+    return di;
+}
+
+int sd_media_read_text(const char *rel_path, char **out_utf8)
+{
+    if (out_utf8 == NULL || rel_path == NULL) return -1;
+    *out_utf8 = NULL;
+
+    struct vfscan *fs = NULL;
+    FILE *fp = open_rel_file_ex(rel_path, &fs);
+    if (!fp) return -1;
+
+    u8 *raw = (u8 *)malloc(SD_TXT_IN_MAX + 1);
+    if (!raw) {
+        fclose(fp);
+        if (fs) fscan_release(fs);
+        return -1;
+    }
+    int total = 0;
+    while (total < SD_TXT_IN_MAX) {
+        int r = fread(raw + total, 1, (u32)(SD_TXT_IN_MAX - total), fp);
+        if (r <= 0) break;
+        total += r;
+    }
+    int input_truncated = 0;
+    if (total >= SD_TXT_IN_MAX) {
+        u8 extra[4];
+        if (fread(extra, 1, 1, fp) > 0) input_truncated = 1;
+    }
+    fclose(fp);
+    if (fs) fscan_release(fs);
+    raw[total] = 0;
+
+    char *conv = (char *)malloc(SD_TXT_CONV_MAX);
+    if (!conv) {
+        free(raw);
+        return -1;
+    }
+    conv[0] = 0;
+
+    if (total >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        int n = total - 3;
+        if (n > SD_TXT_CONV_MAX - 1) n = SD_TXT_CONV_MAX - 1;
+        memcpy(conv, raw + 3, (size_t)n);
+        n = txt_trim_utf8_tail(conv, n);
+        conv[n] = 0;
+    } else if (total >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        txt_utf16_to_utf8(raw + 2, total - 2, 0, conv, SD_TXT_CONV_MAX - 1);
+    } else if (total >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) {
+        txt_utf16_to_utf8(raw + 2, total - 2, 1, conv, SD_TXT_CONV_MAX - 1);
+    } else if (txt_utf8_valid(raw, total)) {
+        int n = total;
+        if (n > SD_TXT_CONV_MAX - 1) n = SD_TXT_CONV_MAX - 1;
+        memcpy(conv, raw, (size_t)n);
+        n = txt_trim_utf8_tail(conv, n);
+        conv[n] = 0;
+    } else if (utf16le_plausible(raw, total & ~1)) {
+        txt_utf16_to_utf8(raw, total & ~1, 0, conv, SD_TXT_CONV_MAX - 1);
+    } else {
+        bt_gbk_to_utf8(conv, SD_TXT_CONV_MAX, raw, total);
+    }
+    free(raw);
+
+    char *out = (char *)malloc(SD_TXT_OUT_MAX + 64);
+    if (!out) {
+        free(conv);
+        return -1;
+    }
+    int out_truncated = 0;
+    int oi = txt_normalize(conv, (int)strlen(conv), out, SD_TXT_OUT_MAX, &out_truncated);
+    free(conv);
+    if (input_truncated || out_truncated) {
+        static const char note[] = "\n...(内容过长，已截断)";
+        int nl = (int)sizeof(note) - 1;
+        if (oi + nl < SD_TXT_OUT_MAX) {
+            memcpy(out + oi, note, (size_t)nl);
+            oi += nl;
+        }
+    }
+    out[oi] = 0;
+    *out_utf8 = out;
+    printf("[SD_TXT] read %s -> %d bytes%s\n", rel_path, oi,
+           (input_truncated || out_truncated) ? " (truncated)" : "");
+    return 0;
+}
+
 /* ---------------- mp3 播放 ---------------- */
 
 static void *g_dec_server;
@@ -1181,6 +1710,7 @@ static volatile int g_music_paused;
 static volatile int g_music_pos_sec;
 static volatile u8  g_music_progressed;   /* 当前曲目收到过 >0 的播放时间 */
 static int g_music_total_sec;
+static volatile u32 g_music_start_ms;
 static int g_music_cur_idx = -1;
 static struct vfscan *g_music_extra_fs;   /* 按路径播放时的父目录 vfscan，stop 时释放 */
 static u8  g_music_standalone;            /* 1=按路径直接播放（不在 music/ 列表里） */
@@ -1195,10 +1725,18 @@ static void sd_music_dec_event(void *priv, int argc, int *argv)
     if (!argv) return;
 
     switch (argv[0]) {
-    case AUDIO_SERVER_EVENT_CURR_TIME:
-        g_music_pos_sec = argv[1];
-        if (argv[1] > 0) g_music_progressed = 1;
+    case AUDIO_SERVER_EVENT_CURR_TIME: {
+        int t = argv[1];
+        if (t < 0) break;
+        /* 切歌瞬间旧曲目残留的 CURR_TIME 可能大于新曲目总时长，
+           直接采用会让进度条短暂跳到满格，这里过滤掉 */
+        if (g_music_total_sec > 0 && t > g_music_total_sec + 2) break;
+        /* 新曲目刚打开的前 1.2s 内，旧曲目排队中的 CURR_TIME 可能偏大，丢弃 */
+        if ((u32)(timer_get_ms() - g_music_start_ms) < 1200 && t > 5) break;
+        g_music_pos_sec = t;
+        if (t > 0) g_music_progressed = 1;
         break;
+    }
     case AUDIO_SERVER_EVENT_END:
     case AUDIO_SERVER_EVENT_ERR:
         if (g_music_file && (FILE *)argv[1] == g_music_file) {
@@ -1290,6 +1828,7 @@ static int sd_music_start_file(FILE *f, int idx, const char *disp_name)
 
     g_music_file = f;           /* START 之前挂上，避免漏掉早期事件 */
     g_music_total_sec = total;
+    g_music_start_ms = timer_get_ms();
     g_music_pos_sec = 0;
     g_music_paused = 0;
     g_music_end = 0;

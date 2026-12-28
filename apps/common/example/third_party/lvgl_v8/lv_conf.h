@@ -608,7 +608,7 @@
  *--------------------*/
 
 /*PNG decoder library*/
-#define LV_USE_PNG 1
+#define LV_USE_PNG 0 /* SD 卡相册改用 sd_media.c 内置流式 PNG 解码，不再需要 lodepng */
 
 /*BMP decoder library*/
 #define LV_USE_BMP 0
