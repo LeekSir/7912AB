@@ -675,16 +675,16 @@ c_SRC_FILES := \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_12.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_12_subpx.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_14.c \
-	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_16.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_montserrat_16_sub.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_18.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_20.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_22.c \
-	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_24.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_montserrat_24_sub.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_26.c \
-	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_28.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_montserrat_28_sub.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_28_compressed.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_30.c \
-	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_32.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_montserrat_32_sub.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_34.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_36.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_38.c \
@@ -692,7 +692,7 @@ c_SRC_FILES := \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_42.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_44.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_46.c \
-	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_48.c \
+	../../../../apps/wifi_story_machine/ui/talk_ui/custom/lv_font_montserrat_48_sub.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_montserrat_8.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_simsun_16_cjk.c \
 	../../../../apps/common/example/third_party/lvgl_v8/src/font/lv_font_unscii_16.c \

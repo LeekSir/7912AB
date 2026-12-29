@@ -50,6 +50,26 @@ static sd_media_file_t g_music[SD_MEDIA_MAX_MUSIC];
 static int g_music_cnt;
 static sd_media_dir_entry_t g_browse_tmp[SD_MEDIA_BROWSE_MAX];
 
+/* 相册文件列表/句柄保护：UI 任务可能重扫释放 vfscan，后台缩略图/预览线程
+   可能同时按 idx 打开文件，统一用这把锁串行化 g_photo_fs / g_photos 访问 */
+static OS_MUTEX g_photo_fs_lock;
+static u8 g_photo_fs_lock_ready;
+
+static void photo_fs_lock(void)
+{
+    if (!g_photo_fs_lock_ready) {
+        os_mutex_create(&g_photo_fs_lock);
+        __asm_csync();
+        g_photo_fs_lock_ready = 1;
+    }
+    os_mutex_pend(&g_photo_fs_lock, 0);
+}
+
+static void photo_fs_unlock(void)
+{
+    os_mutex_post(&g_photo_fs_lock);
+}
+
 /* ---------------- 通用工具 ---------------- */
 
 static inline u16 rd16le(const u8 *p)
@@ -281,9 +301,28 @@ static const char *const k_music_dirs[] = {
     "storage/sd0/C/Music",
 };
 
+static void make_rel_path(char *out, int out_sz, const char *prefix, const char *key)
+{
+    if (out_sz <= 0) return;
+    out[0] = 0;
+    int oi = 0;
+    if (prefix && prefix[0]) {
+        int pl = (int)strlen(prefix);
+        if (pl > out_sz - 2) pl = out_sz - 2;
+        memcpy(out, prefix, (size_t)pl);
+        oi = pl;
+        out[oi++] = '/';
+    }
+    int kl = (int)strlen(key);
+    if (oi + kl >= out_sz) kl = out_sz - 1 - oi;
+    if (kl > 0) memcpy(out + oi, key, (size_t)kl);
+    oi += kl;
+    out[oi] = 0;
+}
+
 /* 从已打开的 vfscan 填充文件列表 */
 static int scan_fill_list(struct vfscan *fs, sd_media_file_t *out, int max,
-                          int want_image)
+                          int want_image, const char *rel_prefix)
 {
     int cnt = 0;
     int total = fs->file_number;
@@ -321,6 +360,7 @@ static int scan_fill_list(struct vfscan *fs, sd_media_file_t *out, int max,
         /* name 去掉扩展名用于显示 */
         utf8_copy(e->name, sizeof(e->name), full);
         strip_ext(e->name);
+        make_rel_path(e->rel, sizeof(e->rel), rel_prefix, e->key);
         e->size = attr.fsize;
         e->scan_idx = (uint16_t)i;   /* fselect 要用原始序号（可能过滤过非图片） */
         e->kind = kind;
@@ -337,7 +377,12 @@ static int scan_try_dir(const char *dir, const char *arg, u8 depth,
     struct vfscan *fs = fscan(dir, arg, depth);
     if (!fs) return -1;
     int total = fs->file_number;
-    int n = scan_fill_list(fs, out, max, want_image);
+    const char *rel_prefix = NULL;
+    static const char k_root[] = "storage/sd0/C/";
+    if (strncmp(dir, k_root, sizeof(k_root) - 1) == 0) {
+        rel_prefix = dir + sizeof(k_root) - 1;
+    }
+    int n = scan_fill_list(fs, out, max, want_image, rel_prefix);
     printf("[SD_MEDIA] scan %s total=%d matched=%d\n", dir, total, n);
     if (n > 0) {
         *fs_out = fs;
@@ -387,14 +432,31 @@ typedef struct {
     const u8 *pre;
     int pre_len;
     int pre_pos;
+    u8 *fbuf;               /* 4KB 顺序读缓冲：减少 VFS fread 次数 */
+    u32 fbuf_len;
+    u32 fbuf_pos;
+    u8 fbuf_eof;
+    const u8 *mem;          /* 内存 JPEG 源（EXIF 缩略图） */
+    u32 mem_len;
+    u32 mem_pos;
     cover_map_t map;
     lv_color_t *dst;
 } jpeg_dec_ctx_t;
+
+#define JPEG_FBUF_SIZE 4096
 
 static size_t jpeg_in_cb(JDEC *jd, uint8_t *buf, size_t len)
 {
     jpeg_dec_ctx_t *c = (jpeg_dec_ctx_t *)jd->device;
     size_t done = 0;
+
+    if (c->mem) {
+        size_t avail = c->mem_len > c->mem_pos ? (size_t)(c->mem_len - c->mem_pos) : 0;
+        size_t n = len < avail ? len : avail;
+        if (buf && n > 0) memcpy(buf, c->mem + c->mem_pos, n);
+        c->mem_pos += (u32)n;
+        return n;
+    }
 
     if (c->pre_pos < c->pre_len) {
         size_t n = (size_t)(c->pre_len - c->pre_pos);
@@ -404,23 +466,50 @@ static size_t jpeg_in_cb(JDEC *jd, uint8_t *buf, size_t len)
         done = n;
     }
     if (done >= len) return len;
+    if (!c->fbuf) return done;
 
     if (buf) {
-        int r = fread(buf + done, 1, (u32)(len - done), c->fp);
-        if (r > 0) done += (size_t)r;
+        while (done < len) {
+            if (c->fbuf_pos >= c->fbuf_len) {
+                if (c->fbuf_eof) break;
+                int r = fread(c->fbuf, 1, JPEG_FBUF_SIZE, c->fp);
+                if (r <= 0) {
+                    c->fbuf_eof = 1;
+                    break;
+                }
+                c->fbuf_len = (u32)r;
+                c->fbuf_pos = 0;
+            }
+            size_t n = len - done;
+            size_t avail = (size_t)(c->fbuf_len - c->fbuf_pos);
+            if (n > avail) n = avail;
+            memcpy(buf + done, c->fbuf + c->fbuf_pos, n);
+            c->fbuf_pos += (u32)n;
+            done += n;
+        }
         return done;
     }
-    /* 跳过剩余字节：不用 fseek，改用连续读取丢弃，兼容任意 FAT 文件流 */
+
+    /* 跳过字节：从顺序读缓冲里丢弃，不用 fseek，兼容 FAT 文件流 */
     size_t left = len - done;
-    u8 tmp[64];
     while (left > 0) {
-        size_t chunk = left > sizeof(tmp) ? sizeof(tmp) : left;
-        int r = fread(tmp, 1, (u32)chunk, c->fp);
-        if (r <= 0) return done;
-        done += (size_t)r;
-        left -= (size_t)r;
+        if (c->fbuf_pos >= c->fbuf_len) {
+            if (c->fbuf_eof) break;
+            int r = fread(c->fbuf, 1, JPEG_FBUF_SIZE, c->fp);
+            if (r <= 0) {
+                c->fbuf_eof = 1;
+                break;
+            }
+            c->fbuf_len = (u32)r;
+            c->fbuf_pos = 0;
+        }
+        size_t avail = (size_t)(c->fbuf_len - c->fbuf_pos);
+        size_t n = left < avail ? left : avail;
+        c->fbuf_pos += (u32)n;
+        done += n;
+        left -= n;
     }
-    return len;
+    return done;
 }
 
 static int jpeg_out_cb(JDEC *jd, void *bitmap, JRECT *rect)
@@ -489,6 +578,63 @@ static u8 jpeg_pick_scale(int w, int h, int dw, int dh)
     return 0;
 }
 
+static int jpeg_decode_core(jpeg_dec_ctx_t *ctx, lv_color_t *dst, int dw, int dh)
+{
+    int ret = -1;
+    ctx->dst = dst;
+    if (!ctx->mem) {
+        ctx->fbuf = (u8 *)malloc(JPEG_FBUF_SIZE);
+        if (!ctx->fbuf) return -1;
+    }
+
+    void *work = malloc(4096);
+    if (!work) goto __exit;
+
+    JDEC jd;
+    memset(&jd, 0, sizeof(jd));
+    JRESULT rc = jd_prepare(&jd, jpeg_in_cb, work, 4096, ctx);
+    if (rc != JDR_OK) {
+        if (rc == JDR_FMT3) {
+            printf("[SD_IMG] jpg unsupported format (progressive/arithmetic/CMYK) err=%d\n", (int)rc);
+        } else {
+            printf("[SD_IMG] jpg prepare err=%d\n", (int)rc);
+        }
+        ret = -2;
+        goto __exit;
+    }
+
+    int w = jd.width;
+    int h = jd.height;
+    if (w <= 0 || h <= 0 || (long long)w * h > 64000000LL) {
+        printf("[SD_IMG] jpg too large %dx%d\n", w, h);
+        ret = -3;
+        goto __exit;
+    }
+
+    u8 scale = jpeg_pick_scale(w, h, dw, dh);
+    int sw = w >> scale;
+    int sh = h >> scale;
+    if (sw < 1) sw = 1;
+    if (sh < 1) sh = 1;
+    cover_map_init(&ctx->map, sw, sh, dw, dh);
+
+    rc = jd_decomp(&jd, jpeg_out_cb, scale);
+    if (rc != JDR_OK) {
+        printf("[SD_IMG] jpg decomp err=%d (w=%d h=%d scale=%u)\n", (int)rc, w, h, scale);
+        ret = -4;
+        goto __exit;
+    }
+    ret = 0;
+
+__exit:
+    if (work) free(work);
+    if (ctx->fbuf) {
+        free(ctx->fbuf);
+        ctx->fbuf = NULL;
+    }
+    return ret;
+}
+
 static int decode_jpeg_fp(FILE *fp, const u8 *pre, int pre_len,
                           lv_color_t *dst, int dw, int dh)
 {
@@ -499,41 +645,105 @@ static int decode_jpeg_fp(FILE *fp, const u8 *pre, int pre_len,
     ctx.pre_len = pre_len;
     ctx.pre_pos = 0;
     ctx.dst = dst;
+    return jpeg_decode_core(&ctx, dst, dw, dh);
+}
 
-    void *work = malloc(4096);
-    if (!work) return -1;
+static int decode_jpeg_mem(const u8 *data, u32 len, lv_color_t *dst, int dw, int dh)
+{
+    jpeg_dec_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.mem = data;
+    ctx.mem_len = len;
+    ctx.mem_pos = 0;
+    ctx.dst = dst;
+    return jpeg_decode_core(&ctx, dst, dw, dh);
+}
 
-    JDEC jd;
-    memset(&jd, 0, sizeof(jd));
-    JRESULT rc = jd_prepare(&jd, jpeg_in_cb, work, 4096, &ctx);
-    if (rc != JDR_OK) {
-        printf("[SD_IMG] jpg prepare err=%d\n", (int)rc);
-        free(work);
-        return -2;
+/* 从 JPEG 文件头部 APP1 Exif 段里提取内嵌缩略图 JPEG（不读整张大图）。
+   成功返回 malloc 的缩略图字节（尾部补 1KB 0 防越界）。 */
+static int jpeg_extract_exif_thumb(FILE *fp, u8 **out_buf, u32 *out_size)
+{
+    if (!out_buf || !out_size) return -1;
+    *out_buf = NULL;
+    *out_size = 0;
+
+    u8 b0, b1;
+    if (fread(&b0, 1, 1, fp) != 1 || fread(&b1, 1, 1, fp) != 1) return -1;
+    if (b0 != 0xFF || b1 != 0xD8) return -1;
+
+    u32 scanned = 2;
+    while (scanned < 256u * 1024u) {
+        u8 m = 0;
+        for (;;) {
+            u8 c;
+            if (fread(&c, 1, 1, fp) != 1) return -1;
+            scanned++;
+            if (c != 0xFF) return -1;
+            if (fread(&m, 1, 1, fp) != 1) return -1;
+            scanned++;
+            if (m == 0xFF) continue;      /* 填充 FF */
+            break;
+        }
+        if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) continue;
+        if (m == 0xD9 || m == 0xDA) return -1;
+
+        u8 lb[2];
+        if (fread(lb, 1, 2, fp) != 2) return -1;
+        scanned += 2;
+        u32 seg_len = ((u32)lb[0] << 8) | lb[1];
+        if (seg_len < 2) return -1;
+        u32 payload = seg_len - 2;
+
+        if (m == 0xE1 && payload >= 6 && payload <= 65533u) {
+            u8 *buf = (u8 *)malloc(payload);
+            if (!buf) return -1;
+            if (fread(buf, 1, payload, fp) != (int)payload) {
+                free(buf);
+                return -1;
+            }
+            scanned += payload;
+            if (memcmp(buf, "Exif\0\0", 6) == 0) {
+                for (u32 i = 6; i + 3 < payload; i++) {
+                    if (buf[i] == 0xFF && buf[i + 1] == 0xD8 && buf[i + 2] == 0xFF) {
+                        for (u32 j = i + 2; j + 1 < payload; j++) {
+                            if (buf[j] == 0xFF && buf[j + 1] == 0xD9) {
+                                u32 tsz = j + 2 - i;
+                                if (tsz >= 128) {
+                                    u8 *t = (u8 *)malloc(tsz + 1024);
+                                    if (!t) {
+                                        free(buf);
+                                        return -1;
+                                    }
+                                    memcpy(t, buf + i, tsz);
+                                    memset(t + tsz, 0, 1024);
+                                    free(buf);
+                                    *out_buf = t;
+                                    *out_size = tsz;
+                                    return 0;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            free(buf);
+        } else {
+            img_skip_bytes(fp, payload);
+            scanned += payload;
+        }
     }
+    return -1;
+}
 
-    int w = jd.width;
-    int h = jd.height;
-    if (w <= 0 || h <= 0 || (long long)w * h > 30000000LL) {
-        free(work);
-        return -3;
-    }
-
-    u8 scale = jpeg_pick_scale(w, h, dw, dh);
-    int sw = w >> scale;
-    int sh = h >> scale;
-    if (sw < 1) sw = 1;
-    if (sh < 1) sh = 1;
-    cover_map_init(&ctx.map, sw, sh, dw, dh);
-
-    rc = jd_decomp(&jd, jpeg_out_cb, scale);
-    free(work);
-    if (rc != JDR_OK) {
-        printf("[SD_IMG] jpg decomp err=%d (w=%d h=%d scale=%u)\n", (int)rc, w, h, scale);
-        return -4;
-    }
-    printf("[SD_IMG] jpg ok %dx%d scale=%u\n", w, h, scale);
-    return 0;
+static int decode_exif_thumb_fp(FILE *fp, lv_color_t *dst, int dw, int dh)
+{
+    u8 *thumb = NULL;
+    u32 tsz = 0;
+    if (jpeg_extract_exif_thumb(fp, &thumb, &tsz) != 0) return -1;
+    int ret = decode_jpeg_mem(thumb, tsz, dst, dw, dh);
+    free(thumb);
+    return ret;
 }
 #endif /* LV_USE_SJPG */
 
@@ -597,7 +807,7 @@ static void png_zin_refill(z_stream *strm, png_zin_t *z)
     }
 }
 
-static int png_paeth(int a, int b, int c)
+static inline int png_paeth(int a, int b, int c)
 {
     int p = a + b - c;
     int pa = p > a ? p - a : a - p;
@@ -616,7 +826,7 @@ static inline u32 png_get_bits(const u8 *row, int x, int bit_depth)
     return (u32)((b >> shift) & ((1u << bit_depth) - 1u));
 }
 
-static void png_emit_pixel(const png_dec_t *p, const u8 *row, int sx, lv_color_t *out)
+static inline void png_emit_pixel(const png_dec_t *p, const u8 *row, int sx, lv_color_t *out)
 {
     u8 r = 0, g = 0, b = 0, a = 255;
 
@@ -811,9 +1021,24 @@ static int decode_png_fp(FILE *fp, const u8 *sig, lv_color_t *dst, int dw, int d
     cover_map_t map;
     cover_map_init(&map, (int)p.width, (int)p.height, dw, dh);
 
+    /* 预计算目标行列到源行列的映射，避免每行/每像素做 64 位除法 */
+    int *xmap = (int *)malloc((size_t)dw * sizeof(int));
+    int *ymap = (int *)malloc((size_t)dh * sizeof(int));
+    if (!xmap || !ymap) {
+        free(xmap); free(ymap);
+        free(prev); free(cur); free(raw);
+        inflateEnd(&strm);
+        return -1;
+    }
+    for (int dx = 0; dx < dw; dx++) xmap[dx] = map_dst_to_src(dx, map.crop_x, map.crop_w, dw);
+    for (int dy = 0; dy < dh; dy++) ymap[dy] = map_dst_to_src(dy, map.crop_y, map.crop_h, dh);
+    int y_stop = map.crop_y + map.crop_h;
+    int dy_cursor = 0;
+
     int ret = 0;
     u32 need = (u32)rb + 1;
     for (u32 y = 0; y < p.height && ret == 0; y++) {
+        if ((int)y >= y_stop) break;      /* 裁剪区以下的行不再需要，省解压/过滤时间 */
         u32 got = 0;
         while (got < need) {
             png_zin_refill(&strm, &zin);
@@ -835,36 +1060,55 @@ static int decode_png_fp(FILE *fp, const u8 *sig, lv_color_t *dst, int dw, int d
         u8 ftype = raw[0];
         if (ftype > 4) { ret = -5; break; }
         int fb = p.filter_bpp;
-        for (int i = 0; i < rb; i++) {
-            u8 x = raw[1 + i];
-            u8 a = (i >= fb) ? cur[i - fb] : 0;
-            u8 b = prev[i];
-            u8 c = (i >= fb) ? prev[i - fb] : 0;
-            switch (ftype) {
-            case 0: break;
-            case 1: x = (u8)(x + a); break;
-            case 2: x = (u8)(x + b); break;
-            case 3: x = (u8)(x + (u8)(((int)a + (int)b) >> 1)); break;
-            case 4: x = (u8)(x + (u8)png_paeth(a, b, c)); break;
-            default: break;
+        const u8 *src = raw + 1;
+        /* 把 filter 类型提到循环外：PNG 逐字节过滤改成分类型紧凑循环，明显提速 */
+        switch (ftype) {
+        case 0:
+            memcpy(cur, src, (size_t)rb);
+            break;
+        case 1:
+            for (int i = 0; i < fb && i < rb; i++) cur[i] = src[i];
+            for (int i = fb; i < rb; i++) cur[i] = (u8)(src[i] + cur[i - fb]);
+            break;
+        case 2:
+            for (int i = 0; i < rb; i++) cur[i] = (u8)(src[i] + prev[i]);
+            break;
+        case 3:
+            for (int i = 0; i < fb && i < rb; i++) cur[i] = (u8)(src[i] + (prev[i] >> 1));
+            for (int i = fb; i < rb; i++) {
+                cur[i] = (u8)(src[i] + (((int)cur[i - fb] + (int)prev[i]) >> 1));
             }
-            cur[i] = x;
+            break;
+        case 4:
+            for (int i = 0; i < fb && i < rb; i++) {
+                /* a=0, c=0 时 Paeth 恒为 b=prev[i] */
+                cur[i] = (u8)(src[i] + prev[i]);
+            }
+            for (int i = fb; i < rb; i++) {
+                int a = cur[i - fb];
+                int b = prev[i];
+                int c = prev[i - fb];
+                cur[i] = (u8)(src[i] + (u8)png_paeth(a, b, c));
+            }
+            break;
+        default:
+            ret = -5;
+            break;
         }
+        if (ret) break;
 
-        if (y >= (u32)map.crop_y && y < (u32)(map.crop_y + map.crop_h)) {
-            for (int dy = 0; dy < dh; dy++) {
-                int sy = map_dst_to_src(dy, map.crop_y, map.crop_h, dh);
-                if ((u32)sy != y) continue;
-                lv_color_t *drow = dst + (u32)dy * dw;
-                for (int dx = 0; dx < dw; dx++) {
-                    int sx = map_dst_to_src(dx, map.crop_x, map.crop_w, dw);
-                    png_emit_pixel(&p, cur, sx, &drow[dx]);
-                }
+        while (dy_cursor < dh && ymap[dy_cursor] < (int)y) dy_cursor++;
+        while (dy_cursor < dh && ymap[dy_cursor] == (int)y) {
+            lv_color_t *drow = dst + (u32)dy_cursor * dw;
+            for (int dx = 0; dx < dw; dx++) {
+                png_emit_pixel(&p, cur, xmap[dx], &drow[dx]);
             }
+            dy_cursor++;
         }
         u8 *t = prev; prev = cur; cur = t;
     }
 
+    free(xmap); free(ymap);
     free(prev); free(cur); free(raw);
     inflateEnd(&strm);
     if (ret == 0) {
@@ -1091,6 +1335,10 @@ static int decode_gif_fp(FILE *fp, const u8 *pre, int pre_len, lv_color_t *dst, 
 void sd_media_boot_init(void)
 {
     if (g_boot_inited) return;
+    if (!g_photo_fs_lock_ready) {
+        os_mutex_create(&g_photo_fs_lock);
+        g_photo_fs_lock_ready = 1;
+    }
 
     /* PA4 低有效：系统启动稳定后再给 TF 卡供电 */
     gpio_direction_output(SD_POWER_GPIO, SD_POWER_ON_LEVEL);
@@ -1140,30 +1388,44 @@ int sd_media_reprobe(void)
 
 int sd_media_scan_photos(void)
 {
-    if (g_photo_fs) {
-        fscan_release(g_photo_fs);
-        g_photo_fs = NULL;
-    }
-    g_photo_cnt = 0;
     if (!sd_media_ready()) {
         if (sd_media_reprobe() != 0) return 0;
     }
 
+    sd_media_file_t *tmp = (sd_media_file_t *)malloc(sizeof(*tmp) * SD_MEDIA_MAX_PHOTOS);
+    if (!tmp) return 0;
+
+    struct vfscan *new_fs = NULL;
     int n = scan_candidates(k_photo_dirs, ARRAY_SIZE(k_photo_dirs),
                             "-tJPGPNGBMPGIF -sn", 1,
-                            g_photos, SD_MEDIA_MAX_PHOTOS,
-                            "-r -tJPGPNGBMPGIF -sn", &g_photo_fs);
+                            tmp, SD_MEDIA_MAX_PHOTOS,
+                            "-r -tJPGPNGBMPGIF -sn", &new_fs);
     if (n < 0) {
         /* 挂载状态还在但卡读不出（拔插过卡）：重新探测后重试一次 */
         if (sd_media_reprobe() == 0) {
             n = scan_candidates(k_photo_dirs, ARRAY_SIZE(k_photo_dirs),
                                 "-tJPGPNGBMPGIF -sn", 1,
-                                g_photos, SD_MEDIA_MAX_PHOTOS,
-                                "-r -tJPGPNGBMPGIF -sn", &g_photo_fs);
+                                tmp, SD_MEDIA_MAX_PHOTOS,
+                                "-r -tJPGPNGBMPGIF -sn", &new_fs);
         }
     }
     if (n < 0) n = 0;
-    g_photo_cnt = n;
+
+    photo_fs_lock();
+    if (g_photo_fs) {
+        fscan_release(g_photo_fs);
+        g_photo_fs = NULL;
+    }
+    g_photo_cnt = 0;
+    if (n > 0) {
+        memcpy(g_photos, tmp, (size_t)n * sizeof(*tmp));
+        g_photo_cnt = n;
+        g_photo_fs = new_fs;
+    } else if (new_fs) {
+        fscan_release(new_fs);
+    }
+    photo_fs_unlock();
+    free(tmp);
     return n;
 }
 
@@ -1320,7 +1582,10 @@ static FILE *open_rel_file_ex(const char *rel_path, struct vfscan **fs_out)
     if (build_sd_path(rel_path, path, sizeof(path)) != 0) return NULL;
     FILE *fp = fopen_by_utf8(path, "r");
     if (!fp) fp = fopen(path, "r");
-    if (fp) return fp;
+    if (fp) {
+        printf("[SD_IMG] open_rel direct ok %s\n", rel_path);
+        return fp;
+    }
 
     const char *slash = strrchr(rel_path, '/');
     const char *base = slash ? (slash + 1) : rel_path;
@@ -1397,9 +1662,14 @@ int sd_media_photo_read_raw(int idx, uint8_t **out_buf, uint32_t *out_size, uint
     if (!out_buf || !out_size) return -1;
     *out_buf = NULL;
     *out_size = 0;
-    if (!g_photo_fs || idx < 0 || idx >= g_photo_cnt) return -1;
+    photo_fs_lock();
+    if (!g_photo_fs || idx < 0 || idx >= g_photo_cnt) {
+        photo_fs_unlock();
+        return -1;
+    }
     int sidx = g_photos[idx].scan_idx ? g_photos[idx].scan_idx : (idx + 1);
     FILE *fp = fselect(g_photo_fs, FSEL_BY_NUMBER, sidx);
+    photo_fs_unlock();
     if (!fp) return -1;
     int ret = read_fp_all_padded(fp, out_buf, out_size, max_size);
     fclose(fp);
@@ -1448,17 +1718,24 @@ static int decode_fp_auto(FILE *fp, lv_color_t *dst, int dst_w, int dst_h)
         return -2;
 #endif
     }
-    printf("[SD_IMG] unknown format\n");
+    printf("[SD_IMG] unknown format n=%d hdr=%02X %02X %02X %02X %02X %02X %02X %02X\n",
+           n, hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7]);
     return -2;
 }
 
 int sd_media_photo_decode(int idx, lv_color_t *dst, int dst_w, int dst_h)
 {
     if (!dst || dst_w <= 0 || dst_h <= 0) return -1;
-    if (!g_photo_fs || idx < 0 || idx >= g_photo_cnt) return -1;
-
+    char name_log[SD_MEDIA_NAME_LEN] = {0};
+    photo_fs_lock();
+    if (!g_photo_fs || idx < 0 || idx >= g_photo_cnt) {
+        photo_fs_unlock();
+        return -1;
+    }
     int sidx = g_photos[idx].scan_idx ? g_photos[idx].scan_idx : (idx + 1);
+    memcpy(name_log, g_photos[idx].name, sizeof(name_log) - 1);
     FILE *fp = fselect(g_photo_fs, FSEL_BY_NUMBER, sidx);
+    photo_fs_unlock();
     if (!fp) {
         printf("[SD_IMG] select %d fail\n", idx);
         return -1;
@@ -1466,9 +1743,9 @@ int sd_media_photo_decode(int idx, lv_color_t *dst, int dst_w, int dst_h)
     int ret = decode_fp_auto(fp, dst, dst_w, dst_h);
     fclose(fp);
     if (ret == 0) {
-        printf("[SD_IMG] decoded %s (%ux%u)\n", g_photos[idx].name, dst_w, dst_h);
+        printf("[SD_IMG] decoded %s (%ux%u)\n", name_log, dst_w, dst_h);
     } else {
-        printf("[SD_IMG] decode fail idx=%d name=%s ret=%d\n", idx, g_photos[idx].name, ret);
+        printf("[SD_IMG] decode fail idx=%d name=%s ret=%d\n", idx, name_log, ret);
     }
     return ret;
 }
@@ -1489,6 +1766,115 @@ int sd_media_photo_decode_path(const char *rel_path, lv_color_t *dst, int dst_w,
         printf("[SD_IMG] decode fail %s ret=%d\n", rel_path ? rel_path : "", ret);
     }
     return ret;
+}
+
+/* ---------------- 后台异步解码句柄 / EXIF 快速缩略图 ---------------- */
+typedef struct {
+    FILE *fp;
+    struct vfscan *fs;
+    char name[SD_MEDIA_NAME_LEN];
+} sd_photo_fh_t;
+
+void *sd_media_photo_open_idx(int idx)
+{
+    photo_fs_lock();
+    if (!g_photo_fs || idx < 0 || idx >= g_photo_cnt) {
+        photo_fs_unlock();
+        return NULL;
+    }
+    int sidx = g_photos[idx].scan_idx ? g_photos[idx].scan_idx : (idx + 1);
+    FILE *fp = fselect(g_photo_fs, FSEL_BY_NUMBER, sidx);
+    char name[SD_MEDIA_NAME_LEN] = {0};
+    memcpy(name, g_photos[idx].key, sizeof(name) - 1);
+    photo_fs_unlock();
+    if (!fp) return NULL;
+    sd_photo_fh_t *h = (sd_photo_fh_t *)malloc(sizeof(*h));
+    if (!h) {
+        fclose(fp);
+        return NULL;
+    }
+    h->fp = fp;
+    h->fs = NULL;
+    memcpy(h->name, name, sizeof(h->name));
+    return h;
+}
+
+void *sd_media_photo_open_path(const char *rel_path)
+{
+    if (!rel_path || !rel_path[0] || !sd_media_ready()) return NULL;
+    struct vfscan *fs = NULL;
+    FILE *fp = open_rel_file_ex(rel_path, &fs);
+    if (!fp) return NULL;
+    sd_photo_fh_t *h = (sd_photo_fh_t *)malloc(sizeof(*h));
+    if (!h) {
+        fclose(fp);
+        if (fs) fscan_release(fs);
+        return NULL;
+    }
+    h->fp = fp;
+    h->fs = fs;
+    strncpy(h->name, rel_path, sizeof(h->name) - 1);
+    h->name[sizeof(h->name) - 1] = 0;
+    return h;
+}
+
+int sd_media_photo_decode_fh(void *fh, lv_color_t *dst, int dst_w, int dst_h)
+{
+    sd_photo_fh_t *h = (sd_photo_fh_t *)fh;
+    if (!h || !h->fp || !dst || dst_w <= 0 || dst_h <= 0) return -1;
+    u32 t0 = lv_tick_get();
+    int ret = decode_fp_auto(h->fp, dst, dst_w, dst_h);
+    printf("[SD_IMG] decode_fh %s %ux%u ret=%d cost=%ums\n",
+           h->name, dst_w, dst_h, ret, (unsigned)(lv_tick_get() - t0));
+    return ret;
+}
+
+void sd_media_photo_close_fh(void *fh)
+{
+    sd_photo_fh_t *h = (sd_photo_fh_t *)fh;
+    if (!h) return;
+    if (h->fp) fclose(h->fp);
+    if (h->fs) fscan_release(h->fs);
+    free(h);
+}
+
+int sd_media_photo_decode_exif_thumb_idx(int idx, lv_color_t *dst, int dst_w, int dst_h)
+{
+#if LV_USE_SJPG
+    if (!dst || dst_w <= 0 || dst_h <= 0) return -1;
+    photo_fs_lock();
+    if (!g_photo_fs || idx < 0 || idx >= g_photo_cnt) {
+        photo_fs_unlock();
+        return -1;
+    }
+    int sidx = g_photos[idx].scan_idx ? g_photos[idx].scan_idx : (idx + 1);
+    FILE *fp = fselect(g_photo_fs, FSEL_BY_NUMBER, sidx);
+    photo_fs_unlock();
+    if (!fp) return -1;
+    int ret = decode_exif_thumb_fp(fp, dst, dst_w, dst_h);
+    fclose(fp);
+    return ret;
+#else
+    (void)idx; (void)dst; (void)dst_w; (void)dst_h;
+    return -1;
+#endif
+}
+
+int sd_media_photo_decode_exif_thumb_path(const char *rel_path, lv_color_t *dst, int dst_w, int dst_h)
+{
+#if LV_USE_SJPG
+    if (!rel_path || !rel_path[0] || !dst || dst_w <= 0 || dst_h <= 0) return -1;
+    struct vfscan *fs = NULL;
+    FILE *fp = open_rel_file_ex(rel_path, &fs);
+    if (!fp) return -1;
+    int ret = decode_exif_thumb_fp(fp, dst, dst_w, dst_h);
+    fclose(fp);
+    if (fs) fscan_release(fs);
+    return ret;
+#else
+    (void)rel_path; (void)dst; (void)dst_w; (void)dst_h;
+    return -1;
+#endif
 }
 
 uint8_t sd_media_path_image_kind(const char *rel_path)
@@ -2045,11 +2431,13 @@ void sd_music_set_volume(int vol)
 
 static void sd_media_drop_scans(void)
 {
+    photo_fs_lock();
     if (g_photo_fs) {
         fscan_release(g_photo_fs);
         g_photo_fs = NULL;
     }
     g_photo_cnt = 0;
+    photo_fs_unlock();
     if (g_music_fs) {
         fscan_release(g_music_fs);
         g_music_fs = NULL;

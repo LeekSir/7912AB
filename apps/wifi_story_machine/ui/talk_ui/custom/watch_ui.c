@@ -79,6 +79,11 @@ extern volatile u8 app_kws_running;
 extern void server_assign_macaddr_pause(int pause);
 /* BLE 配对表清空（btstack.a），恢复出厂设置时清除 BLE 绑定 */
 extern bool ble_list_clear_all(void);
+/* 经典蓝牙远端设备库（btstack.a）：逐条删除 / 回读校验 */
+extern u8 delete_last_device_from_vm(void);
+extern u8 get_remote_dev_info_index(void);
+extern u8 restore_remote_device_info_opt(bd_addr_t *mac_addr, u8 conn_device_num, u8 id);
+extern void get_remote_device_info_from_vm(void);
 /* LVGL 软件 transform 快速混合开关：环形轮盘滑动期间置 1 走最近邻 */
 extern volatile uint8_t lv_sw_transform_no_aa;
 /* 硬件背光 / 电源键状态（板级 board_7911B.c） */
@@ -109,7 +114,7 @@ extern void bt_call_set_volume(int volume);
  *********************/
 extern const lv_font_t lv_font_watch_20;      /* custom/lv_font_watch_20.c：中文 + ASCII 20px */
 extern const lv_font_t lv_font_watch_14;      /* custom/lv_font_watch_14.c：中文 + ASCII 14px */
-extern const lv_font_t lv_font_music_16;      /* custom/lv_font_music_16.c：GB2312 一级字库，歌曲/歌手名 */
+extern const lv_font_t lv_font_music_16;      /* custom/lv_font_music_16.c：GB2312 全字库+通用规范汉字，动态文本 */
 extern const lv_font_t lv_font_ai_bg_14;      /* custom/lv_font_ai_bg_14.c：背景主题名（原表盘/星光猫…） */
 extern const lv_img_dsc_t sunflower_logo_img;  /* custom/sunflower_logo.c：开机向日葵 184x184 */
 
@@ -377,6 +382,8 @@ static uint8_t     pair_from_settings;               /* 0=应用 / 1=设置 / 2=
 static lv_obj_t *  pair_state_lbl;                   /* "等待连接 / 连接中 / 已连接" */
 static lv_obj_t *  pair_card;                        /* 本机蓝牙名称卡片 */
 static lv_obj_t *  pair_name_lbl;                    /* 卡片里的本机蓝牙名称 */
+static lv_obj_t *  pair_hint_lbl;                    /* 配对页底部提示（取消配对后改文案） */
+static volatile uint8_t pair_wait_tap;               /* 1=取消配对后等用户点卡片再开可发现 */
 static lv_obj_t *  mus_cover;
 static lv_obj_t *  mus_prog;
 static lv_obj_t *  mus_time;
@@ -472,9 +479,18 @@ static lv_obj_t *  bt_switch;                        /* 蓝牙总开关 */
 static lv_obj_t *  bt_state_lbl;                     /* 「蓝牙已开启 / 已关闭」 */
 static lv_obj_t *  bt_local_name_lbl;                /* 本机蓝牙名称 */
 static lv_obj_t *  bt_local_sub_lbl;                 /* 本机蓝牙状态小字 */
+static lv_obj_t *  bt_paired_title_lbl;              /* 「已配对设备」小标题 */
+static lv_obj_t *  bt_paired_card;                   /* 已配对设备卡片（有配对记录才显示） */
+static lv_obj_t *  bt_paired_name_lbl;               /* 已配对设备名（无名称时显示 MAC） */
+static lv_obj_t *  bt_paired_sub_lbl;                /* 已连接 / 已配对 · 未连接 */
+static lv_obj_t *  bt_unpair_btn;                    /* 取消配对按钮（有配对才显示） */
+static uint8_t     bt_dev_paired;                    /* 1=VM 远端设备库里有有效配对记录 */
+static uint8_t     bt_dev_mac[6];                    /* 已配对设备地址 */
+static uint8_t     bt_vm_ready;                      /* 1=btstack 已初始化，可查询 VM 配对库 */
 static uint8_t     bt_conn_idx = 0;                  /* 当前连接设备下标，0xFF = 未连接 */
 static volatile uint8_t bt_unpair_busy;              /* 1=解除配对清理线程进行中 */
 static volatile uint8_t bt_unpair_done;              /* 清理线程完成，等 UI 轮询收尾 */
+static volatile uint8_t bt_unpair_left;              /* 清理后 VM 里剩余记录数（应为 0） */
 
 static lv_obj_t *  wifi_switch;
 static lv_obj_t *  wifi_state_lbl;
@@ -516,7 +532,7 @@ static const char *wifi_st_err = "请检查密码后重试";  /* 连接失败原
 static char        wifi_pass_buf[64];                /* 已输入密码（ASCII） */
 static uint8_t     wifi_pass_len;                    /* 已输入密码位数 */
 static uint8_t     wifi_pass_editing;                /* 1=正在密码页选网输入，状态轮询不得覆盖 wifi_cur_ssid */
-static uint8_t     wifi_kb_layer;                    /* 0=字母 1=数字符号 */
+static uint8_t     wifi_kb_layer;                    /* 0/1=字母 2=数字 3~5=符号页 */
 static uint8_t     wifi_kb_caps;                     /* 1=下一位大写 */
 static uint8_t     wifi_st;                          /* 0=连接中 1=成功 2=失败 */
 static bool        bt_switch_on = true;              /* 蓝牙总开关状态 */
@@ -2408,6 +2424,7 @@ static void act_music(void)
         return;
     }
     pair_from_settings = 0;
+    pair_wait_tap = 0;
     lv_scr_load_anim(scr_pair, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
     toast_show("连接");
 }
@@ -3004,6 +3021,17 @@ static void apps_loaded_cb(lv_event_t * e)
     }
 }
 
+/* 纯 ASCII 字符串判断：混有中文的名字不能用 montserrat（无中文字形，会乱码） */
+static bool str_is_pure_ascii(const char * s)
+{
+    if(s == NULL) return true;
+    while(*s) {
+        if((u8)(*s) >= 0x80) return false;
+        s++;
+    }
+    return true;
+}
+
 /* 轮盘里的一行：左边小圆图标 + 右边名字 */
 static lv_obj_t * make_wheel_item(lv_obj_t * parent, const app_def_t * a, uint8_t id)
 {
@@ -3051,8 +3079,9 @@ static lv_obj_t * make_wheel_item(lv_obj_t * parent, const app_def_t * a, uint8_
     }
 
     lv_obj_t * tx = lv_label_create(it);
-    /* 中文走 watch_20 子集；纯 ASCII 的名字用 montserrat，免得缺字显示方块 */
-    lv_obj_set_style_text_font(tx, (a->name[0] > 0 && a->name[0] < 0x80)
+    /* 只要含非 ASCII（比如“SD卡”）就必须用带中文字形的 watch_20，
+       不能只看首字节：首字节是 S/D 但后面带“卡”会被 montserrat 渲染成乱码 */
+    lv_obj_set_style_text_font(tx, str_is_pure_ascii(a->name)
                                     ? &lv_font_montserrat_20 : &lv_font_watch_20, 0);
     lv_obj_set_style_text_color(tx, C_WHITE, 0);
     lv_label_set_text(tx, a->name);
@@ -5204,6 +5233,8 @@ static void bt_enable_cb(lv_timer_t * t)
 {
     if(t) lv_timer_del(t);
     bt_connection_enable();
+    bt_vm_ready = 1;
+    bt_refresh();
 }
 
 static const char *bt_local_name_text(void)
@@ -5216,6 +5247,72 @@ static const char *bt_local_name_text(void)
         snprintf(cache, sizeof(cache), "%s", (n && n[0]) ? n : "JL-AC79XX");
     }
     return cache;
+}
+
+/* 查询 VM 远端设备库是否有有效配对记录（配对过但当前未连接也能查到） */
+static void bt_paired_state_refresh(void)
+{
+    bd_addr_t mac;
+    if(!bt_vm_ready) {          /* btstack 还没初始化完时不能碰远端库 */
+        bt_dev_paired = 0;
+        return;
+    }
+    u8 idx = (u8)(get_remote_dev_info_index() & 1);
+    bool found = false;
+
+    memset(mac, 0, sizeof(mac));
+    if(restore_remote_device_info_opt(mac, 1, idx)) {
+        found = true;
+    } else {
+        memset(mac, 0, sizeof(mac));
+        if(restore_remote_device_info_opt(mac, 1, (u8)(idx ^ 1))) found = true;
+    }
+    if(found) {
+        memcpy(bt_dev_mac, mac, 6);
+        bt_dev_paired = 1;
+    } else {
+        memset(bt_dev_mac, 0, sizeof(bt_dev_mac));
+        bt_dev_paired = 0;
+    }
+}
+
+static void bt_obj_hide(lv_obj_t * o, bool hide)
+{
+    if(o == NULL) return;
+    bool cur = lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN) != 0;
+    if(cur == hide) return;
+    if(hide) lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    else     lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* 蓝牙子页：有配对设备才显示“已配对设备”卡片 + 取消配对按钮 */
+static void bt_paired_ui_refresh(void)
+{
+    static int8_t sub_style = -1;
+    bool conn = bt_switch_on && (get_total_connect_dev() > 0);
+    bool has = bt_switch_on && (bt_dev_paired || conn);
+
+    bt_obj_hide(bt_paired_title_lbl, !has);
+    bt_obj_hide(bt_paired_card, !has);
+    bt_obj_hide(bt_unpair_btn, !has);
+    if(!has || bt_paired_name_lbl == NULL || bt_paired_sub_lbl == NULL) return;
+
+    char macs[20];
+    snprintf(macs, sizeof(macs), "%02X:%02X:%02X:%02X:%02X:%02X",
+             bt_dev_mac[0], bt_dev_mac[1], bt_dev_mac[2],
+             bt_dev_mac[3], bt_dev_mac[4], bt_dev_mac[5]);
+    const char * nm;
+    if(conn && bt_remote_name[0]) nm = bt_remote_name;
+    else if(bt_dev_paired)        nm = macs;
+    else                          nm = bt_remote_name[0] ? bt_remote_name : macs;
+
+    label_set_text_if_changed(bt_paired_name_lbl, nm);
+    label_set_text_if_changed(bt_paired_sub_lbl, conn ? "已连接" : "已配对 · 未连接");
+    int8_t ns = conn ? 1 : 0;
+    if(ns != sub_style) {
+        sub_style = ns;
+        lv_obj_set_style_text_color(bt_paired_sub_lbl, conn ? UI_GREEN : C_SUB, 0);
+    }
 }
 
 /* 配对页 / 蓝牙子页上显示“本机蓝牙名称”和“已连接设备”文字；
@@ -5234,32 +5331,129 @@ static void bt_status_text_refresh(void)
 
     if(bt_local_name_lbl) label_set_text_if_changed(bt_local_name_lbl, bt_local_name_text());
     if(bt_local_sub_lbl) {
+        /* 本机名称卡片只作为“进入配对”入口，不再显示手机连接态；
+           连接/配对状态统一由下面的“已配对设备”卡片展示，避免看起来像两台设备 */
         if(!bt_switch_on) snprintf(buf, sizeof(buf), "蓝牙已关闭");
-        else if(conn && bt_remote_name[0]) snprintf(buf, sizeof(buf), "已连接：%s", bt_remote_name);
-        else snprintf(buf, sizeof(buf), "%s", conn ? "已连接" : "等待手机连接");
+        else if(conn || bt_dev_paired) snprintf(buf, sizeof(buf), "点击名称进入配对");
+        else snprintf(buf, sizeof(buf), "未配对 · 点击名称配对");
         label_set_text_if_changed(bt_local_sub_lbl, buf);
     }
+
+    bt_paired_ui_refresh();
 }
 
-/* 设备侧解除配对：断开连接 -> 删除经典蓝牙全部配对记录 -> 清 BLE 绑定。
- * 协议栈断开/写 VM 需要等待，放工作线程；完成后由 bt_status_poll_cb 收尾，
- * 自动重新进入可发现/可连接并打开配对页，无需旧手机再“忽略此设备”。 */
+/* 直接清空 VM 里经典蓝牙远端设备库（CFG_REMOTE_DB_00..19，每项 32 字节记录）。
+   btstack 的 USER_CTRL_DEL_ALL_REMOTE_INFO 内部只删它认定的那个库索引，
+   这里把两套库索引的记录都写成 0xFF 兜底，保证删干净。 */
+static int bt_wipe_classic_remote_db_vm(void)
+{
+    u8 buf[32];
+    int wiped = 0;
+    for(u16 id = CFG_REMOTE_DB_00; id <= CFG_REMOTE_DB_19; id++) {
+        int n = syscfg_read(id, buf, sizeof(buf));
+        if(n <= 0) continue;
+        memset(buf, 0xFF, sizeof(buf));
+        if(syscfg_write(id, buf, sizeof(buf)) > 0) wiped++;
+    }
+    return wiped;
+}
+
+/* 设备侧解除配对：关可发现/可连接 -> 断开连接 -> 删除经典蓝牙全部配对记录 -> 清 BLE 绑定。
+ * 协议栈断开/写 VM 需要等待，放工作线程；完成后由 bt_status_poll_cb 收尾。
+ * 注意：手机端“已配对”记录由手机维护，设备无法远程删除；手机必须先
+ * 忽略/取消配对再重新搜索，否则会拿旧 linkkey 回连失败（握手失败）。 */
 static void bt_unpair_task(void * priv)
 {
     (void)priv;
-    printf("[BT_UNPAIR] start\n");
+    printf("[BT_UNPAIR] start conn=%d\n", get_total_connect_dev());
 
+    /* 清理期间先关闭可发现/可连接，防止手机断开后立刻用旧 linkkey 回连 */
+    user_send_cmd_prepare(USER_CTRL_WRITE_SCAN_DISABLE, 0, NULL);
+    user_send_cmd_prepare(USER_CTRL_WRITE_CONN_DISABLE, 0, NULL);
+    msleep(30);
     user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
     user_send_cmd_prepare(USER_CTRL_CONNECTION_CANCEL, 0, NULL);
     user_send_cmd_prepare(USER_CTRL_DISCONNECTION_HCI, 0, NULL);
-    for(int i = 0; i < 20 && get_total_connect_dev() > 0; i++) {
+    int waited = 0;
+    while(get_total_connect_dev() > 0 && waited < 3000) {
         msleep(50);
+        waited += 50;
     }
-    user_send_cmd_prepare(USER_CTRL_DEL_ALL_REMOTE_INFO, 0, NULL);
-    ble_list_clear_all();
-    msleep(400);                 /* 等协议栈把配对表删除写入 VM */
+    if(get_total_connect_dev() > 0) {
+        printf("[BT_UNPAIR] still connected after %dms, retry disconnect\n", waited);
+        user_send_cmd_prepare(USER_CTRL_DISCONNECTION_HCI, 0, NULL);
+        for(int i = 0; i < 40 && get_total_connect_dev() > 0; i++) {
+            msleep(50);
+        }
+    }
+    printf("[BT_UNPAIR] disconnect conn=%d waited=%dms\n",
+           get_total_connect_dev(), waited);
 
-    printf("[BT_UNPAIR] done\n");
+    /* 1. 协议栈全量删库（USER_CTRL 命令经 runloop 异步执行） */
+    user_send_cmd_prepare(USER_CTRL_DEL_ALL_REMOTE_INFO, 0, NULL);
+    msleep(150);
+
+    /* 2. 直接清 VM 远端库记录：不依赖协议栈内部索引 */
+    int vm_wiped = bt_wipe_classic_remote_db_vm();
+
+    /* 3. 再按协议栈实际库索引逐条删，覆盖其它缓存/记录 */
+    int extra_del = 0;
+    for(int i = 0; i < 12; i++) {
+        u8 r = delete_last_device_from_vm();
+        if(r == 0) break;
+        extra_del++;
+        msleep(20);
+    }
+
+    /* 4. 清 BLE 绑定 */
+    ble_list_clear_all();
+    msleep(50);
+
+    /* 5. VM 已清空，重新读一遍刷新 RAM 里的远端设备记录/回连索引 */
+    get_remote_device_info_from_vm();
+
+    /* 6. 回读校验：两个库索引都应无有效记录 */
+    bd_addr_t tmp_addr;
+    memset(tmp_addr, 0, sizeof(tmp_addr));
+    u8 left0 = restore_remote_device_info_opt(tmp_addr, 1, 0);
+    memset(tmp_addr, 0, sizeof(tmp_addr));
+    u8 left1 = restore_remote_device_info_opt(tmp_addr, 1, 1);
+    if(left0 || left1) {
+        printf("[BT_UNPAIR] retry wipe left0=%u left1=%u\n",
+               (unsigned)left0, (unsigned)left1);
+        vm_wiped += bt_wipe_classic_remote_db_vm();
+        user_send_cmd_prepare(USER_CTRL_DEL_ALL_REMOTE_INFO, 0, NULL);
+        msleep(120);
+        for(int i = 0; i < 12; i++) {
+            if(delete_last_device_from_vm() == 0) break;
+            msleep(20);
+        }
+        get_remote_device_info_from_vm();
+        memset(tmp_addr, 0, sizeof(tmp_addr));
+        left0 = restore_remote_device_info_opt(tmp_addr, 1, 0);
+        memset(tmp_addr, 0, sizeof(tmp_addr));
+        left1 = restore_remote_device_info_opt(tmp_addr, 1, 1);
+    }
+
+    /* 7. 清理期间若手机又连回来，再断一次并复查 */
+    if(get_total_connect_dev() > 0) {
+        printf("[BT_UNPAIR] reconnected during wipe, disconnect again\n");
+        user_send_cmd_prepare(USER_CTRL_DISCONNECTION_HCI, 0, NULL);
+        for(int i = 0; i < 40 && get_total_connect_dev() > 0; i++) {
+            msleep(50);
+        }
+        vm_wiped += bt_wipe_classic_remote_db_vm();
+        get_remote_device_info_from_vm();
+        memset(tmp_addr, 0, sizeof(tmp_addr));
+        left0 = restore_remote_device_info_opt(tmp_addr, 1, 0);
+        memset(tmp_addr, 0, sizeof(tmp_addr));
+        left1 = restore_remote_device_info_opt(tmp_addr, 1, 1);
+    }
+
+    printf("[BT_UNPAIR] done conn=%d vm_wiped=%d extra_del=%d left=%u/%u\n",
+           get_total_connect_dev(), vm_wiped, extra_del,
+           (unsigned)left0, (unsigned)left1);
+    bt_unpair_left = (u8)(left0 | left1);
     bt_unpair_done = 1;
 }
 
@@ -5274,7 +5468,7 @@ static void bt_unpair_confirm_cb(void)
     bt_unpair_done = 0;
     speaker_toast("正在取消配对...");
 
-    if(thread_fork("bt_unpair", 15, 4 * 1024, 0, NULL,
+    if(thread_fork("bt_unpair", 15, 6 * 1024, 0, NULL,
                    bt_unpair_task, NULL) != 0) {
         printf("[BT_UNPAIR] task fork fail\n");
         bt_unpair_busy = 0;
@@ -5294,7 +5488,7 @@ static void bt_unpair_btn_cb(lv_event_t * e)
         return;
     }
     speaker_confirm("取消蓝牙配对",
-                    "清除本机蓝牙配对记录\n断开连接，手机重新搜索配对",
+                    "清除本机配对记录并断开连接\n手机蓝牙里需「忽略此设备」再重新搜索",
                     bt_unpair_confirm_cb);
 }
 
@@ -5313,6 +5507,7 @@ static void bt_status_poll_cb(lv_timer_t * t)
         bt_paired = false;
         bt_conn_idx = 0xFF;
         pair_busy = false;
+        bt_remote_name[0] = 0;
         ui_st.bt_ok = false;
         if(pair_state_lbl) {
             lv_obj_set_style_text_color(pair_state_lbl, C_SUB, 0);
@@ -5323,20 +5518,26 @@ static void bt_status_poll_cb(lv_timer_t * t)
             lv_obj_set_style_border_opa(pair_card, 60, 0);
         }
         if(bt_switch_on) {
-            speaker_toast("已取消配对，请在手机蓝牙中重新连接");
+            pair_wait_tap = 1;
+            speaker_toast("已取消配对\n请在手机蓝牙中忽略本机后重新搜索");
             if(lv_scr_act() == scr_bt && scr_pair) {
-                pair_from_settings = 2;      /* 配对页返回仍回蓝牙子页 */
+                /* 配对已删，返回直接回上一级（设置/应用列表），不回蓝牙子页 */
+                pair_from_settings = bt_from_settings ? 1 : 0;
                 lv_scr_load_anim(scr_pair, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
-                /* 配对页加载完成回调会调用 bt_enter_pairing_mode() */
+                /* 配对页加载回调看到 pair_wait_tap 不会自动开可发现，
+                   等用户点“本机蓝牙”卡片再进入配对模式 */
             } else {
+                pair_wait_tap = 0;
                 bt_enter_pairing_mode();
             }
         } else {
             speaker_toast("已取消配对");
         }
+        printf("[BT_UNPAIR] ui done left=%u\n", (unsigned)bt_unpair_left);
         bt_status_text_refresh();
         bt_refresh();
         settings_value_refresh();
+        connected = (get_total_connect_dev() > 0);
     }
 
     mus_bt_sync();      /* 250ms：播放页平滑同步 AVRCP 状态/歌名/进度/音量 */
@@ -5409,7 +5610,9 @@ static void pair_card_cb(lv_event_t * e)
     if(get_total_connect_dev() > 0) { mus_src_select(UI_SRC_BT); return; }  /* 用户主动点：选蓝牙音源 */
 
     /* 打开可发现可连接，手机蓝牙里会看到本机名称 */
+    pair_wait_tap = 0;
     bt_enter_pairing_mode();
+    if(pair_hint_lbl) lv_label_set_text(pair_hint_lbl, "手机蓝牙搜索本机连接");
     bt_status_text_refresh();
     speaker_toast("请在手机蓝牙里搜索本机蓝牙连接");
 }
@@ -5429,8 +5632,15 @@ static void pair_back_cb(lv_event_t * e)
 static void pair_loaded_cb(lv_event_t * e)
 {
     (void)e;
-    bt_enter_pairing_mode();       /* 一进配对页就进入可发现+可连接 */
+    if(!pair_wait_tap) {
+        bt_enter_pairing_mode();       /* 一进配对页就进入可发现+可连接 */
+    }
     bt_status_text_refresh();
+    if(pair_hint_lbl) {
+        lv_label_set_text(pair_hint_lbl,
+                          pair_wait_tap ? "手机忽略旧配对后点此开启配对"
+                                        : "手机蓝牙搜索本机连接");
+    }
     if(pair_state_lbl) {
         bool conn = (get_total_connect_dev() > 0);
         lv_obj_set_style_text_color(pair_state_lbl,
@@ -5585,6 +5795,7 @@ static void build_pair_screen(void)
     lv_obj_set_style_text_color(hint, lv_color_hex(0x5A5A5E), 0);
     lv_label_set_text(hint, "手机蓝牙搜索本机连接");
     lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -8);
+    pair_hint_lbl = hint;
 }
 
 /**********************
@@ -5604,20 +5815,19 @@ static void bt_back_cb(lv_event_t * e)
 /* 刷新蓝牙子页文本/开关态 */
 static void bt_ui_style(void)
 {
-    bool conn = bt_switch_on && (get_total_connect_dev() > 0);
-
     if(bt_state_lbl) {
         label_set_text_if_changed(bt_state_lbl, bt_switch_on ? "蓝牙已开启" : "蓝牙已关闭");
         lv_obj_set_style_text_color(bt_state_lbl, bt_switch_on ? UI_GREEN : C_SUB, 0);
     }
     bt_status_text_refresh();
     if(bt_local_sub_lbl) {
-        lv_obj_set_style_text_color(bt_local_sub_lbl, conn ? UI_GREEN : C_SUB, 0);
+        lv_obj_set_style_text_color(bt_local_sub_lbl, C_SUB, 0);
     }
 }
 
 static void bt_refresh(void)
 {
+    bt_paired_state_refresh();      /* 进入蓝牙页/状态变化时查一次 VM 配对记录 */
     bt_ui_style();
     if(bt_switch) {
         if(bt_switch_on) lv_obj_add_state(bt_switch, LV_STATE_CHECKED);
@@ -5641,6 +5851,7 @@ static void bt_pair_cb(lv_event_t * e)
 {
     (void)e;
     pair_from_settings = 2;              /* 配完返回蓝牙子页 */
+    pair_wait_tap = 0;
 
     /* 立刻可发现+可连接，手机端搜索本机蓝牙名称配对 */
     bt_enter_pairing_mode();
@@ -5687,8 +5898,8 @@ static void build_bt_screen(void)
     /* 总开关卡片 */
     lv_obj_t * swc = lv_obj_create(scr_bt);
     lv_obj_remove_style_all(swc);
-    lv_obj_set_size(swc, 246, 34);
-    lv_obj_set_pos(swc, 25, 40);
+    lv_obj_set_size(swc, 246, 32);
+    lv_obj_set_pos(swc, 25, 38);
     lv_obj_set_style_radius(swc, 12, 0);
     lv_obj_set_style_bg_color(swc, C_ROW, 0);
     lv_obj_set_style_bg_opa(swc, LV_OPA_COVER, 0);
@@ -5715,12 +5926,12 @@ static void build_bt_screen(void)
     lv_obj_set_style_text_font(sec, &lv_font_watch_14, 0);
     lv_obj_set_style_text_color(sec, C_SUB, 0);
     lv_label_set_text(sec, "本机蓝牙");
-    lv_obj_align(sec, LV_ALIGN_TOP_LEFT, 33, 80);
+    lv_obj_align(sec, LV_ALIGN_TOP_LEFT, 33, 74);
 
     lv_obj_t * card = lv_obj_create(scr_bt);
     lv_obj_remove_style_all(card);
-    lv_obj_set_size(card, 246, 52);
-    lv_obj_set_pos(card, 25, 98);
+    lv_obj_set_size(card, 246, 48);
+    lv_obj_set_pos(card, 25, 92);
     lv_obj_set_style_radius(card, 12, 0);
     lv_obj_set_style_bg_color(card, C_ROW, 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
@@ -5732,7 +5943,7 @@ static void build_bt_screen(void)
     lv_obj_t * ic = lv_obj_create(card);
     lv_obj_remove_style_all(ic);
     lv_obj_set_size(ic, 30, 30);
-    lv_obj_set_pos(ic, 8, 11);
+    lv_obj_set_pos(ic, 8, 9);
     lv_obj_set_style_radius(ic, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(ic, lv_color_hex(0x8FDDFF), 0);
     lv_obj_set_style_bg_grad_color(ic, lv_color_hex(0x2085CC), 0);
@@ -5758,42 +5969,76 @@ static void build_bt_screen(void)
     lv_label_set_text(bt_local_sub_lbl, "等待手机连接");
     lv_obj_align(bt_local_sub_lbl, LV_ALIGN_LEFT_MID, 46, 10);
 
-    /* 进入配对模式 */
-    lv_obj_t * btn = lv_obj_create(scr_bt);
-    lv_obj_remove_style_all(btn);
-    lv_obj_set_size(btn, 246, 32);
-    lv_obj_set_pos(btn, 25, 194);
-    lv_obj_set_style_radius(btn, 16, 0);
-    lv_obj_set_style_bg_color(btn, C_ACCENT, 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(btn, bt_pair_cb, LV_EVENT_CLICKED, NULL);
-    press_feedback(btn);
+    /* 已配对设备：和上面的“本机蓝牙”分成两个明确的区块，
+       只有存在真实配对记录/连接时才显示；无配对时隐藏，
+       进入配对模式直接点上面的“本机蓝牙”名称卡片即可 */
+    bt_paired_title_lbl = lv_label_create(scr_bt);
+    lv_obj_set_style_text_font(bt_paired_title_lbl, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(bt_paired_title_lbl, C_SUB, 0);
+    lv_label_set_text(bt_paired_title_lbl, "已配对设备");
+    lv_obj_align(bt_paired_title_lbl, LV_ALIGN_TOP_LEFT, 33, 144);
+    lv_obj_add_flag(bt_paired_title_lbl, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_t * bl = lv_label_create(btn);
-    lv_obj_set_style_text_font(bl, &lv_font_watch_14, 0);
-    lv_obj_set_style_text_color(bl, C_WHITE, 0);
-    lv_label_set_text(bl, "进入配对模式");
-    lv_obj_center(bl);
+    bt_paired_card = lv_obj_create(scr_bt);
+    lv_obj_remove_style_all(bt_paired_card);
+    lv_obj_set_size(bt_paired_card, 246, 42);
+    lv_obj_set_pos(bt_paired_card, 25, 162);
+    lv_obj_set_style_radius(bt_paired_card, 12, 0);
+    lv_obj_set_style_bg_color(bt_paired_card, C_ROW, 0);
+    lv_obj_set_style_bg_opa(bt_paired_card, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(bt_paired_card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(bt_paired_card, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(bt_paired_card, LV_OBJ_FLAG_HIDDEN);
 
-    /* 解除配对：设备侧清掉旧手机的配对记录并回到配对模式 */
-    lv_obj_t * ub = lv_obj_create(scr_bt);
-    lv_obj_remove_style_all(ub);
-    lv_obj_set_size(ub, 246, 30);
-    lv_obj_set_pos(ub, 25, 156);
-    lv_obj_set_style_radius(ub, 15, 0);
-    lv_obj_set_style_bg_color(ub, C_ROW, 0);
-    lv_obj_set_style_bg_opa(ub, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(ub, 1, 0);
-    lv_obj_set_style_border_color(ub, UI_RED, 0);
-    lv_obj_set_style_border_opa(ub, 70, 0);
-    lv_obj_clear_flag(ub, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(ub, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(ub, bt_unpair_btn_cb, LV_EVENT_CLICKED, NULL);
-    press_feedback(ub);
+    lv_obj_t * pic = lv_obj_create(bt_paired_card);
+    lv_obj_remove_style_all(pic);
+    lv_obj_set_size(pic, 28, 28);
+    lv_obj_set_pos(pic, 8, 7);
+    lv_obj_set_style_radius(pic, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(pic, lv_color_hex(0x30D158), 0);
+    lv_obj_set_style_bg_grad_color(pic, lv_color_hex(0x1B8E3E), 0);
+    lv_obj_set_style_bg_grad_dir(pic, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_opa(pic, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(pic, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t * ul = lv_label_create(ub);
+    lv_obj_t * pis = lv_label_create(pic);
+    lv_obj_set_style_text_font(pis, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(pis, C_WHITE, 0);
+    lv_label_set_text(pis, LV_SYMBOL_CALL);
+    lv_obj_center(pis);
+
+    bt_paired_name_lbl = lv_label_create(bt_paired_card);
+    lv_obj_set_style_text_font(bt_paired_name_lbl, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(bt_paired_name_lbl, C_WHITE, 0);
+    lv_obj_set_width(bt_paired_name_lbl, 182);
+    lv_label_set_long_mode(bt_paired_name_lbl, LV_LABEL_LONG_DOT);
+    lv_label_set_text(bt_paired_name_lbl, "");
+    lv_obj_align(bt_paired_name_lbl, LV_ALIGN_LEFT_MID, 44, -8);
+
+    bt_paired_sub_lbl = lv_label_create(bt_paired_card);
+    lv_obj_set_style_text_font(bt_paired_sub_lbl, &lv_font_watch_14, 0);
+    lv_obj_set_style_text_color(bt_paired_sub_lbl, C_SUB, 0);
+    lv_label_set_text(bt_paired_sub_lbl, "已配对");
+    lv_obj_align(bt_paired_sub_lbl, LV_ALIGN_LEFT_MID, 44, 9);
+
+    /* 解除配对：只在存在已配对设备时显示（设备侧清掉配对记录并回到配对模式） */
+    bt_unpair_btn = lv_obj_create(scr_bt);
+    lv_obj_remove_style_all(bt_unpair_btn);
+    lv_obj_set_size(bt_unpair_btn, 246, 26);
+    lv_obj_set_pos(bt_unpair_btn, 25, 208);
+    lv_obj_set_style_radius(bt_unpair_btn, 13, 0);
+    lv_obj_set_style_bg_color(bt_unpair_btn, C_ROW, 0);
+    lv_obj_set_style_bg_opa(bt_unpair_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(bt_unpair_btn, 1, 0);
+    lv_obj_set_style_border_color(bt_unpair_btn, UI_RED, 0);
+    lv_obj_set_style_border_opa(bt_unpair_btn, 70, 0);
+    lv_obj_clear_flag(bt_unpair_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(bt_unpair_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(bt_unpair_btn, bt_unpair_btn_cb, LV_EVENT_CLICKED, NULL);
+    press_feedback(bt_unpair_btn);
+    lv_obj_add_flag(bt_unpair_btn, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t * ul = lv_label_create(bt_unpair_btn);
     lv_obj_set_style_text_font(ul, &lv_font_watch_14, 0);
     lv_obj_set_style_text_color(ul, UI_RED, 0);
     lv_label_set_text(ul, "取消配对");
@@ -6590,7 +6835,9 @@ static void build_wifi_screen(void)
  *       r2   k l m                3 键（居中）
  *       r3  ⇧  N-Z  123  空格  ⌫  5 键（功能行）
  *   底行 y=180..218，屏底弧角在 y=218 处内边界约 x=6，整排都点得到。
- * 三层：0=字母 A–M，1=字母 N–Z，2=数字符号（每层都是 5/5/3，切层不移动键位）。 */
+ * 六层（每层都是 5/5/3，切层不移动键位）：
+ *   0=字母 A–M，1=字母 N–Z，2=数字 + - _ .，3=常用符号，4=括号/引号，5=其余符号；
+ *   3~5 覆盖全部 ASCII 可打印标点（WiFi 密码允许 0x20~0x7E）。 */
 
 /* 键位几何：[行][列] */
 static const lv_coord_t kb_x[4][10] = {
@@ -6608,7 +6855,7 @@ static const lv_coord_t kb_w[4][10] = {
 /* 顶部栏加高后给键盘腾出的空间：4 行，行距 40，键高 36，末行贴底 */
 #define KB_ROW_Y(r)     (72 + (int32_t)(r) * 40)
 #define KB_H            36
-#define KB_LAYER_CNT    3
+#define KB_LAYER_CNT    6
 
 /* 密码条渲染：0 位显示占位；其余前导 * 掩码，最后一位明文便于核对 */
 static void wifi_text_refresh(void)
@@ -6631,11 +6878,15 @@ static void wifi_text_refresh(void)
     lv_obj_set_style_text_color(wifi_pass_txt, C_WHITE, 0);
 }
 
-/* 每层键面：行 0/1 各 5 键，行 2 三键；三层都是 13 个字符 */
+/* 每层键面：行 0/1 各 5 键，行 2 三键；每层 13 个字符。
+   符号页覆盖完整 ASCII 标点（! " # $ % & ' ( ) * + , - . / : ; < = > ? @ [ \ ] ^ _ ` { | } ~） */
 static const char * const kb_lay[KB_LAYER_CNT][3] = {
     { "abcde", "fghij", "klm" },     /* 0：字母 A–M */
     { "nopqr", "stuvw", "xyz" },     /* 1：字母 N–Z */
-    { "12345", "67890", "-_." }      /* 2：数字符号（@ # 放在功能行空出的两键） */
+    { "12345", "67890", "-_." },     /* 2：数字 + 常用标点（@ 在功能行） */
+    { "!@#$%", "^&*()", "-_=" },     /* 3：常用符号 */
+    { "+[]{}", "|\\;:'", "\",." },   /* 4：括号 / 引号 / 标点 */
+    { "<>/?~", "`+-=_", "@#%" }      /* 5：其余符号 */
 };
 
 /* 按当前层 / 大小写刷新所有按键文字 */
@@ -6649,16 +6900,19 @@ static void wifi_kb_apply(void)
             if(l == NULL) continue;
             char ch = L[r][c];
             if(ch == '\0') { lv_label_set_text(l, ""); continue; }
-            if(wifi_kb_layer != 2 && wifi_kb_caps && ch >= 'a' && ch <= 'z')
+            if(wifi_kb_layer < 2 && wifi_kb_caps && ch >= 'a' && ch <= 'z')
                 ch = (char)(ch - 'a' + 'A');
             char t[2] = { ch, '\0' };
             lv_label_set_text(l, t);
         }
     }
 
-    /* 功能行：⇧ / 换页 / 123 · ABC / 空格 / ⌫ */
+    /* 功能行：
+     *   字母页：⇧ / a-m↔n-z（大小写跟随 ⇧ 状态）/ 123
+     *   数字页：ABC / @ / #+=（进符号第 1 页）
+     *   符号页：ABC / #+=（翻下一页）/ 123（回数字页） */
     if(wifi_kb_lbl[3][0]) {
-        if(wifi_kb_layer == 2) {
+        if(wifi_kb_layer >= 2) {
             lv_label_set_text(wifi_kb_lbl[3][0], "ABC");
             lv_obj_set_style_text_color(wifi_kb_lbl[3][0], C_WHITE, 0);
         } else {
@@ -6667,12 +6921,21 @@ static void wifi_kb_apply(void)
                                         wifi_kb_caps ? C_ACCENT : C_WHITE, 0);
         }
     }
-    if(wifi_kb_lbl[3][1])
-        lv_label_set_text(wifi_kb_lbl[3][1],
-                          wifi_kb_layer == 2 ? "@"
-                                             : (wifi_kb_layer == 0 ? "N-Z" : "A-M"));
-    if(wifi_kb_lbl[3][2])
-        lv_label_set_text(wifi_kb_lbl[3][2], wifi_kb_layer == 2 ? "#" : "123");
+    if(wifi_kb_lbl[3][1]) {
+        const char * s;
+        if(wifi_kb_layer == 2)       s = "@";
+        else if(wifi_kb_layer >= 3)  s = "#+=";
+        else if(wifi_kb_layer == 0)  s = wifi_kb_caps ? "N-Z" : "n-z";
+        else                         s = wifi_kb_caps ? "A-M" : "a-m";
+        lv_label_set_text(wifi_kb_lbl[3][1], s);
+    }
+    if(wifi_kb_lbl[3][2]) {
+        const char * s;
+        if(wifi_kb_layer == 2)       s = "#+=";
+        else if(wifi_kb_layer >= 3)  s = "123";
+        else                         s = "123";
+        lv_label_set_text(wifi_kb_lbl[3][2], s);
+    }
     if(wifi_kb_lbl[3][3]) lv_label_set_text(wifi_kb_lbl[3][3], "空格");
     if(wifi_kb_lbl[3][4]) lv_label_set_text(wifi_kb_lbl[3][4], LV_SYMBOL_BACKSPACE);
 }
@@ -6701,7 +6964,7 @@ static void wifi_key_cb(lv_event_t * e)
 
     if(row == 3) {
         if(col == 0) {                                          /* ⇧ / ABC */
-            if(wifi_kb_layer == 2) {
+            if(wifi_kb_layer >= 2) {
                 wifi_kb_layer = 0;
                 wifi_kb_caps  = 0;
                 wifi_kb_apply();
@@ -6709,22 +6972,31 @@ static void wifi_key_cb(lv_event_t * e)
                 wifi_kb_caps = wifi_kb_caps ? 0 : 1;
                 wifi_kb_apply();
             }
-        } else if(col == 1) {                                   /* 字母两页切换 / @ */
+        } else if(col == 1) {                                   /* 字母两页切换 / @ / 符号翻页 */
             if(wifi_kb_layer == 2) {
                 wifi_kb_put('@');
+            } else if(wifi_kb_layer >= 3) {
+                wifi_kb_layer = (wifi_kb_layer >= KB_LAYER_CNT - 1) ? 3
+                                                                    : (uint8_t)(wifi_kb_layer + 1);
+                wifi_kb_caps  = 0;
+                wifi_kb_apply();
             } else {
                 wifi_kb_layer = wifi_kb_layer ? 0 : 1;
                 wifi_kb_caps  = 0;
                 wifi_kb_apply();
             }
-        } else if(col == 2) {                                   /* 123 符号层 / # */
-            if(wifi_kb_layer == 2) {
-                wifi_kb_put('#');
+        } else if(col == 2) {                                   /* 字母->数字 / 数字->符号页 / 符号->数字 */
+            if(wifi_kb_layer >= 3) {
+                wifi_kb_layer = 2;
+                wifi_kb_caps  = 0;
+            } else if(wifi_kb_layer == 2) {
+                wifi_kb_layer = 3;
+                wifi_kb_caps  = 0;
             } else {
                 wifi_kb_layer = 2;
                 wifi_kb_caps  = 0;
-                wifi_kb_apply();
             }
+            wifi_kb_apply();
         } else if(col == 3) {                                   /* 空格 */
             if(wifi_pass_len < sizeof(wifi_pass_buf) - 1) {
                 wifi_pass_buf[wifi_pass_len++] = ' ';
@@ -8433,11 +8705,306 @@ static lv_obj_t *photo_view_title;
 static lv_obj_t *photo_view_bg_btn;
 static lv_color_t *photo_fb;
 static lv_img_dsc_t photo_view_dsc;
-static int photo_view_idx = -1;
-static uint8_t photo_view_path_mode;      /* 1=从「SD卡」文件列表进入的任意路径预览 */
+static volatile int photo_view_idx = -1;
+static volatile uint8_t photo_view_path_mode; /* 1=从「SD卡」文件列表进入的任意路径预览 */
 static char    photo_view_rel[128];       /* 路径模式：相对 storage/sd0/C 的路径 */
-static uint8_t photo_view_kind;
+static volatile uint8_t photo_view_kind;
 static lv_obj_t *photo_view_back_scr;     /* 预览返回的屏幕（相册 / SD卡文件列表） */
+static lv_obj_t *photo_view_loading;      /* 预览页「正在加载...」 */
+static volatile uint8_t  photo_view_img_ready;    /* photo_fb 有可显示的一帧（EXIF 预览或高清） */
+static volatile uint8_t  photo_view_full_ready;   /* 高清整图解码完成 */
+static volatile uint8_t  photo_view_full_failed;  /* 高清整图解码失败（有 EXIF 预览时仍可设背景） */
+static volatile uint32_t photo_view_req_id;
+static uint32_t  photo_view_applied_id;
+
+/* 相册缩略图槽位（后台线程解码，UI 轮询挂到卡片上） */
+#define PHOTO_THUMB_W 122
+#define PHOTO_THUMB_H 92
+static lv_obj_t *photo_icon_lbl[SD_MEDIA_MAX_PHOTOS];
+static lv_obj_t *photo_thumb_img[SD_MEDIA_MAX_PHOTOS];
+static lv_img_dsc_t photo_thumb_dsc[SD_MEDIA_MAX_PHOTOS];
+static lv_color_t *photo_thumb_buf[SD_MEDIA_MAX_PHOTOS];
+static volatile uint8_t photo_thumb_state[SD_MEDIA_MAX_PHOTOS]; /* 0无 1待解码 2就绪 3失败 4已显示 */
+static uint32_t photo_thumb_size[SD_MEDIA_MAX_PHOTOS];
+static uint8_t  photo_thumb_kind[SD_MEDIA_MAX_PHOTOS];
+static volatile uint32_t photo_thumb_gen;
+static uint8_t  photo_workers_started;
+
+/* 预览高清解码请求邮箱（单后台线程顺序解码，新请求覆盖旧请求，避免卡 LVGL） */
+static volatile uint32_t pd_req_id;
+static volatile uint32_t pd_done_id;
+static volatile uint8_t  pd_done_ok;
+static volatile uint8_t  pd_req_mode;      /* 0=相册 idx，1=SD卡文件列表相对路径 */
+static volatile int      pd_req_idx;
+static char              pd_req_rel[256];
+static lv_color_t       *pd_work_buf;
+
+static const char *photo_kind_tag(uint8_t kind);
+static int photo_preview_from_thumb(int idx);
+static void photo_thumb_backfill_from_fb(int idx, const lv_color_t *src_fb);
+
+/* 相册缩略图/预览解码/EXIF 预取共用同一把锁：底层 FAT/VFS 设备缓存不是
+   多任务安全的，两个线程同时从 SD 读不同大图会把读缓冲互相冲掉，导致
+   读到的文件头不是 JPEG/PNG（unknown format）。同一时刻只允许一路解码。 */
+static OS_MUTEX photo_dec_lock;
+static u8 photo_dec_lock_ready;
+
+static void photo_dec_lock_init(void)
+{
+    if (photo_dec_lock_ready) return;
+    os_mutex_create(&photo_dec_lock);
+    __asm_csync();
+    photo_dec_lock_ready = 1;
+}
+
+static void photo_dec_lock_pend(void)
+{
+    photo_dec_lock_init();
+    os_mutex_pend(&photo_dec_lock, 0);
+}
+
+static void photo_dec_lock_post(void)
+{
+    os_mutex_post(&photo_dec_lock);
+}
+
+static void photo_thumb_worker_task(void *p)
+{
+    (void)p;
+    while (1) {
+        uint8_t did = 0;
+        int preview_wait = 0;
+        for (int i = 0; i < SD_MEDIA_MAX_PHOTOS; i++) {
+            if (photo_thumb_state[i] != 1) continue;
+            /* 浏览器刚打开的这张图正在后台解高清，缩略图让路，高清完成会回填缩略图 */
+            if (photo_view_req_id && !photo_view_path_mode &&
+                !photo_view_full_ready && !photo_view_full_failed &&
+                photo_view_idx == i) {
+                preview_wait = 1;
+                break;
+            }
+            did = 1;
+            uint32_t gen = photo_thumb_gen;
+            lv_color_t *buf = photo_thumb_buf[i];
+            if (!buf) {
+                if (gen == photo_thumb_gen && photo_thumb_state[i] == 1) photo_thumb_state[i] = 3;
+                continue;
+            }
+            photo_dec_lock_pend();
+            int ok = -1;
+            /* JPEG 优先用 EXIF 内嵌小图，只读文件头 + 几 KB 小图 */
+            int exret = sd_media_photo_decode_exif_thumb_idx(i, buf, PHOTO_THUMB_W, PHOTO_THUMB_H);
+            if (exret == 0) {
+                ok = 0;
+            } else {
+                /* 无 EXIF 小图：小文件才整图降采样，超大图留给预览页按需解码 */
+                uint8_t kind = photo_thumb_kind[i];
+                uint32_t sz = photo_thumb_size[i];
+                int allow = 0;
+                if (kind == SD_MEDIA_KIND_BMP) allow = 1;
+                else if (kind == SD_MEDIA_KIND_JPG) allow = (sz <= 4u * 1024u * 1024u);
+                else if (kind == SD_MEDIA_KIND_PNG || kind == SD_MEDIA_KIND_GIF) allow = (sz <= 4u * 1024u * 1024u);
+                if (allow) {
+                    void *fh = sd_media_photo_open_idx(i);
+                    if (fh) {
+                        if (sd_media_photo_decode_fh(fh, buf, PHOTO_THUMB_W, PHOTO_THUMB_H) == 0) ok = 0;
+                        sd_media_photo_close_fh(fh);
+                    }
+                }
+            }
+            photo_dec_lock_post();
+            if (photo_thumb_kind[i] == SD_MEDIA_KIND_JPG) {
+                printf("[SD_IMG] thumb jpg idx=%d exif=%d sz=%u ok=%d\n",
+                       i, exret, (unsigned)photo_thumb_size[i], ok);
+            }
+            if (gen == photo_thumb_gen && photo_thumb_state[i] == 1) {
+                __asm_csync();
+                photo_thumb_state[i] = (ok == 0) ? 2 : 3;
+            }
+        }
+        if (!did) os_time_dly(preview_wait ? 2 : 5);
+    }
+}
+
+static void photo_dec_worker_task(void *p)
+{
+    (void)p;
+    uint32_t served = 0;
+    while (1) {
+        uint32_t id = pd_req_id;
+        if (id == served || id == 0) {
+            os_time_dly(2);
+            continue;
+        }
+        uint8_t mode = pd_req_mode;
+        int idx = pd_req_idx;
+        char rel[sizeof(pd_req_rel)];
+        memcpy(rel, pd_req_rel, sizeof(rel));
+        rel[sizeof(rel) - 1] = 0;
+
+        photo_dec_lock_pend();
+        void *fh = (mode == 1) ? sd_media_photo_open_path(rel)
+                               : sd_media_photo_open_idx(idx);
+        int ok = -1;
+        if (fh) {
+            if (!pd_work_buf) {
+                pd_work_buf = (lv_color_t *)malloc((size_t)UI_W * UI_H * sizeof(lv_color_t));
+            }
+            if (pd_work_buf) ok = sd_media_photo_decode_fh(fh, pd_work_buf, UI_W, UI_H);
+            sd_media_photo_close_fh(fh);
+        } else {
+            printf("[SD_IMG] preview open fail mode=%u idx=%d rel=%s\n", (unsigned)mode, idx, rel);
+        }
+        photo_dec_lock_post();
+        served = id;
+        if (pd_req_id == id) {
+            pd_done_ok = (ok == 0) ? 1 : 0;
+            __asm_csync();
+            pd_done_id = id;
+        }
+    }
+}
+
+static void photo_workers_start(void)
+{
+    if (photo_workers_started) return;
+    photo_dec_lock_init();
+    photo_workers_started = 1;
+    thread_fork("photo_thumb", 15, 6144, 0, NULL, photo_thumb_worker_task, NULL);
+    thread_fork("photo_dec", 12, 6144, 0, NULL, photo_dec_worker_task, NULL);
+}
+
+static void photo_view_show_fb(void)
+{
+    if (scr_photo_view == NULL || photo_fb == NULL) return;
+    photo_view_dsc.header.always_zero = 0;
+    photo_view_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+    photo_view_dsc.header.w = UI_W;
+    photo_view_dsc.header.h = UI_H;
+    photo_view_dsc.data_size = (uint32_t)UI_W * UI_H * sizeof(lv_color_t);
+    photo_view_dsc.data = (const uint8_t *)photo_fb;
+    lv_img_set_src(photo_view_img, &photo_view_dsc);
+    lv_obj_clear_flag(photo_view_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_invalidate(photo_view_img);
+    if (photo_view_loading) lv_obj_add_flag(photo_view_loading, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void photo_view_cancel(void)
+{
+    photo_view_req_id = 0;
+    photo_view_img_ready = 0;
+    photo_view_full_ready = 0;
+    photo_view_full_failed = 0;
+}
+
+static void photo_view_unloaded_cb(lv_event_t * e)
+{
+    (void)e;
+    photo_view_cancel();
+}
+
+static void photo_view_enter(uint8_t kind, const char *name)
+{
+    if (scr_photo_view == NULL) return;
+    photo_view_img_ready = 0;
+    photo_view_full_ready = 0;
+    photo_view_full_failed = 0;
+    photo_view_applied_id = 0;
+    lv_obj_add_flag(photo_view_img, LV_OBJ_FLAG_HIDDEN);
+    if (photo_view_loading) {
+        lv_obj_clear_flag(photo_view_loading, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(photo_view_loading, "正在加载...");
+    }
+    if (photo_view_title) {
+        char tbuf[SD_MEDIA_NAME_LEN + 8];
+        snprintf(tbuf, sizeof(tbuf), "[%s] %s", photo_kind_tag(kind),
+                 (name && name[0]) ? name : "图片");
+        lv_label_set_text(photo_view_title, tbuf);
+    }
+    if (lv_scr_act() != scr_photo_view) {
+        lv_scr_load_anim(scr_photo_view, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+    }
+}
+
+static void photo_view_request(uint8_t mode, int idx, const char *rel)
+{
+    pd_req_mode = mode;
+    pd_req_idx = idx;
+    if (rel) {
+        strncpy(pd_req_rel, rel, sizeof(pd_req_rel) - 1);
+        pd_req_rel[sizeof(pd_req_rel) - 1] = 0;
+    } else {
+        pd_req_rel[0] = 0;
+    }
+    uint32_t id = pd_req_id + 1;
+    if (id == 0) id = 1;
+    __asm_csync();
+    pd_req_id = id;
+    photo_view_req_id = id;
+}
+
+static void photo_async_poll_cb(lv_timer_t * t)
+{
+    (void)t;
+    /* 相册缩略图：就绪后挂到卡片 */
+    for (u8 i = 0; i < photo_dyn_cnt; i++) {
+        if (photo_thumb_state[i] != 2) continue;
+        lv_obj_t *img = photo_thumb_img[i];
+        lv_color_t *buf = photo_thumb_buf[i];
+        if (!img || !buf) {
+            photo_thumb_state[i] = 3;
+            continue;
+        }
+        lv_img_dsc_t *d = &photo_thumb_dsc[i];
+        d->header.always_zero = 0;
+        d->header.cf = LV_IMG_CF_TRUE_COLOR;
+        d->header.w = PHOTO_THUMB_W;
+        d->header.h = PHOTO_THUMB_H;
+        d->data_size = (uint32_t)PHOTO_THUMB_W * PHOTO_THUMB_H * sizeof(lv_color_t);
+        d->data = (const uint8_t *)buf;
+        lv_img_set_src(img, d);
+        lv_obj_clear_flag(img, LV_OBJ_FLAG_HIDDEN);
+        if (photo_icon_lbl[i]) lv_obj_add_flag(photo_icon_lbl[i], LV_OBJ_FLAG_HIDDEN);
+        photo_thumb_state[i] = 4;
+    }
+
+    /* 预览还在等整图：当前图片缩略图刚生成可先上屏，避免空等 */
+    if (photo_view_req_id && !photo_view_img_ready && !photo_view_path_mode &&
+        photo_view_idx >= 0 && photo_view_idx < SD_MEDIA_MAX_PHOTOS &&
+        (photo_thumb_state[photo_view_idx] == 2 || photo_thumb_state[photo_view_idx] == 4)) {
+        if (photo_preview_from_thumb(photo_view_idx) == 0) {
+            photo_view_img_ready = 1;
+            if (lv_scr_act() == scr_photo_view) photo_view_show_fb();
+        }
+    }
+
+    /* 预览页高清解码结果：只接受当前请求 */
+    if (!photo_view_req_id || pd_req_id != photo_view_req_id) return;
+    uint32_t done = pd_done_id;
+    __asm_csync();
+    if (done != photo_view_req_id || done == photo_view_applied_id) return;
+    photo_view_applied_id = done;
+    if (pd_done_ok && pd_work_buf && photo_fb) {
+        memcpy(photo_fb, pd_work_buf, (size_t)UI_W * UI_H * sizeof(lv_color_t));
+        if (!photo_view_path_mode && photo_view_idx >= 0 &&
+            photo_view_idx < SD_MEDIA_MAX_PHOTOS &&
+            photo_view_idx < photo_dyn_cnt && photo_thumb_buf[photo_view_idx]) {
+            photo_thumb_backfill_from_fb(photo_view_idx, pd_work_buf);
+            photo_thumb_state[photo_view_idx] = 2;
+        }
+        photo_view_img_ready = 1;
+        photo_view_full_ready = 1;
+        if (lv_scr_act() == scr_photo_view) {
+            photo_view_show_fb();
+        }
+    } else {
+        photo_view_full_failed = 1;
+        if (!photo_view_img_ready) {
+            if (photo_view_loading) lv_label_set_text(photo_view_loading, "图片加载失败");
+            toast_show("图片加载失败");
+        }
+    }
+}
 
 static lv_color_t *photo_fb_ensure(void)
 {
@@ -8516,6 +9083,7 @@ static lv_obj_t *scr_sdfiles;              /* 定义在 10.1.3，预览页返回
 static void photo_view_back_cb(lv_event_t * e)
 {
     (void)e;
+    photo_view_cancel();
     lv_obj_t * back = photo_view_back_scr ? photo_view_back_scr : scr_photos;
     lv_scr_load_anim(back, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
 }
@@ -8540,6 +9108,10 @@ static int photos_apply_background_path(const char *rel, uint8_t kind, bool pers
 static void photo_view_setbg_cb(lv_event_t * e)
 {
     (void)e;
+    if (!photo_view_img_ready || (!photo_view_full_ready && !photo_view_full_failed)) {
+        toast_show("请稍候");       /* 高清图仍在后台解码 */
+        return;
+    }
     int ret;
     if (photo_view_path_mode) {
         ret = photos_apply_background_path(photo_view_rel, photo_view_kind, true);
@@ -8553,6 +9125,7 @@ static void photo_view_setbg_cb(lv_event_t * e)
         toast_show("设置失败");
         return;
     }
+    photo_view_cancel();
     clock_bg_visibility_refresh();
     toast_show("已设为桌面");
     lv_scr_load_anim(scr_clock, LV_SCR_LOAD_ANIM_OVER_RIGHT, 220, 0, false);
@@ -8578,26 +9151,73 @@ static void photo_view_gesture_cb(lv_event_t * e)
     }
 }
 
-static void photo_view_show(uint8_t kind, const char *name)
+/* 高清预览解码完成后反向缩略图回填：大图也有列表预览，且避免重复解码 */
+static void photo_thumb_backfill_from_fb(int idx, const lv_color_t *src_fb)
 {
-    if (scr_photo_view == NULL || photo_fb == NULL) return;
-    photo_view_dsc.header.always_zero = 0;
-    photo_view_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
-    photo_view_dsc.header.w = UI_W;
-    photo_view_dsc.header.h = UI_H;
-    photo_view_dsc.data_size = (uint32_t)UI_W * UI_H * sizeof(lv_color_t);
-    photo_view_dsc.data = (const uint8_t *)photo_fb;
-    lv_img_set_src(photo_view_img, &photo_view_dsc);
-    lv_obj_invalidate(photo_view_img);
-    if (photo_view_title) {
-        char tbuf[SD_MEDIA_NAME_LEN + 8];
-        snprintf(tbuf, sizeof(tbuf), "[%s] %s", photo_kind_tag(kind),
-                 (name && name[0]) ? name : "图片");
-        lv_label_set_text(photo_view_title, tbuf);
+    if (idx < 0 || idx >= SD_MEDIA_MAX_PHOTOS || !src_fb) return;
+    lv_color_t *dst = photo_thumb_buf[idx];
+    if (!dst) return;
+    int sw = UI_W, sh = UI_H;
+    int dw = PHOTO_THUMB_W, dh = PHOTO_THUMB_H;
+    int crop_x = 0, crop_y = 0, crop_w = sw, crop_h = sh;
+    if ((long long)sw * dh >= (long long)sh * dw) {
+        crop_h = sh;
+        crop_w = (int)(((long long)sh * dw) / dh);
+        if (crop_w < 1) crop_w = 1;
+        if (crop_w > sw) crop_w = sw;
+        crop_x = (sw - crop_w) / 2;
+    } else {
+        crop_w = sw;
+        crop_h = (int)(((long long)sw * dh) / dw);
+        if (crop_h < 1) crop_h = 1;
+        if (crop_h > sh) crop_h = sh;
+        crop_y = (sh - crop_h) / 2;
     }
-    if (lv_scr_act() != scr_photo_view) {
-        lv_scr_load_anim(scr_photo_view, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
+    for (int dy = 0; dy < dh; dy++) {
+        int sy = crop_y + (int)(((long long)dy * crop_h) / dh);
+        const lv_color_t *srow = src_fb + (u32)sy * sw;
+        lv_color_t *drow = dst + (u32)dy * dw;
+        for (int dx = 0; dx < dw; dx++) {
+            int sx = crop_x + (int)(((long long)dx * crop_w) / dw);
+            drow[dx] = srow[sx];
+        }
     }
+}
+
+/* 相册已缓存的缩略图 -> 先上屏当临时预览（避免等整图解码，画面先出来） */
+static int photo_preview_from_thumb(int idx)
+{
+    if (!photo_fb || idx < 0 || idx >= SD_MEDIA_MAX_PHOTOS) return -1;
+    lv_color_t *src = photo_thumb_buf[idx];
+    if (!src) return -1;
+    if (photo_thumb_state[idx] != 2 && photo_thumb_state[idx] != 4) return -1;
+
+    int sw = PHOTO_THUMB_W, sh = PHOTO_THUMB_H;
+    int dw = UI_W, dh = UI_H;
+    int crop_x = 0, crop_y = 0, crop_w = sw, crop_h = sh;
+    if ((long long)sw * dh >= (long long)sh * dw) {
+        crop_h = sh;
+        crop_w = (int)(((long long)sh * dw) / dh);
+        if (crop_w < 1) crop_w = 1;
+        if (crop_w > sw) crop_w = sw;
+        crop_x = (sw - crop_w) / 2;
+    } else {
+        crop_w = sw;
+        crop_h = (int)(((long long)sw * dh) / dw);
+        if (crop_h < 1) crop_h = 1;
+        if (crop_h > sh) crop_h = sh;
+        crop_y = (sh - crop_h) / 2;
+    }
+    for (int dy = 0; dy < dh; dy++) {
+        int sy = crop_y + (int)(((long long)dy * crop_h) / dh);
+        const lv_color_t *srow = src + (u32)sy * sw;
+        lv_color_t *drow = photo_fb + (u32)dy * dw;
+        for (int dx = 0; dx < dw; dx++) {
+            int sx = crop_x + (int)(((long long)dx * crop_w) / dw);
+            drow[dx] = srow[sx];
+        }
+    }
+    return 0;
 }
 
 static void photos_view_open(int idx)
@@ -8610,14 +9230,35 @@ static void photos_view_open(int idx)
         toast_show("内存错误");
         return;
     }
-    if (sd_media_photo_decode(idx, fb, UI_W, UI_H) != 0) {
-        toast_show("图片加载失败");
-        return;
-    }
+    photo_workers_start();
+    photo_view_cancel();
+
     photo_view_path_mode = 0;
     photo_view_idx = idx;
     photo_view_back_scr = scr_photos;
-    photo_view_show(f->kind, f->name);
+    photo_view_kind = f->kind;
+
+    photo_view_enter(f->kind, f->name);
+
+    /* JPEG 先用 EXIF 内嵌小图秒开预览（几 ms），高清整图随后在后台解码替换 */
+    if (f->kind == SD_MEDIA_KIND_JPG) {
+        int exret = -1;
+        if (os_mutex_accept(&photo_dec_lock) == 0) {
+            exret = sd_media_photo_decode_exif_thumb_idx(idx, fb, UI_W, UI_H);
+            photo_dec_lock_post();
+        }
+        printf("[SD_IMG] preview exif idx=%d name=%s ret=%d\n", idx, f->key, exret);
+        if (exret == 0) {
+            photo_view_img_ready = 1;
+            photo_view_show_fb();
+        }
+    }
+    if (!photo_view_img_ready && photo_preview_from_thumb(idx) == 0) {
+        photo_view_img_ready = 1;
+        photo_view_show_fb();
+    }
+    /* 相册列表按 idx 走同一份扫描句柄（加锁保护，避免长文件名/子目录路径问题） */
+    photo_view_request(0, idx, NULL);
 }
 
 /* 「SD卡」文件列表点击图片：按相对路径解码预览 */
@@ -8634,19 +9275,30 @@ static void photos_view_open_path(const char *rel_path)
         toast_show("内存错误");
         return;
     }
-    if (sd_media_photo_decode_path(rel_path, fb, UI_W, UI_H) != 0) {
-        toast_show("图片加载失败");
-        return;
-    }
+    photo_workers_start();
+    photo_view_cancel();
+
     photo_view_path_mode = 1;
     photo_view_idx = -1;
     photo_view_kind = kind;
     strncpy(photo_view_rel, rel_path, sizeof(photo_view_rel) - 1);
     photo_view_rel[sizeof(photo_view_rel) - 1] = 0;
     photo_view_back_scr = scr_sdfiles;
+
     const char *base = strrchr(rel_path, '/');
     base = base ? (base + 1) : rel_path;
-    photo_view_show(kind, base);
+    photo_view_enter(kind, base);
+
+    if (kind == SD_MEDIA_KIND_JPG && os_mutex_accept(&photo_dec_lock) == 0) {
+        int exret = sd_media_photo_decode_exif_thumb_path(rel_path, fb, UI_W, UI_H);
+        photo_dec_lock_post();
+        printf("[SD_IMG] preview exif path %s ret=%d\n", rel_path, exret);
+        if (exret == 0) {
+            photo_view_img_ready = 1;
+            photo_view_show_fb();
+        }
+    }
+    photo_view_request(1, -1, rel_path);
 }
 
 static void photos_sd_card_cb(lv_event_t * e)
@@ -8657,6 +9309,12 @@ static void photos_sd_card_cb(lv_event_t * e)
 
 static void photos_sd_clear(void)
 {
+    photo_thumb_gen++;
+    for (uint8_t i = 0; i < SD_MEDIA_MAX_PHOTOS; i++) {
+        photo_thumb_img[i] = NULL;
+        photo_icon_lbl[i] = NULL;
+        photo_thumb_state[i] = 0;
+    }
     for (uint8_t i = 0; i < photo_dyn_cnt; i++) {
         if (photo_dyn_card[i]) {
             lv_obj_del(photo_dyn_card[i]);
@@ -8673,6 +9331,7 @@ static void photos_sd_clear(void)
 static void photos_sd_rebuild(void)
 {
     if (photo_content == NULL) return;
+    photo_workers_start();
     photos_sd_clear();
 
     int n = 0;
@@ -8701,6 +9360,7 @@ static void photos_sd_rebuild(void)
         lv_obj_set_style_border_width(card, 2, 0);
         lv_obj_set_style_border_color(card, C_ORANGE, 0);
         lv_obj_set_style_border_opa(card, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_clip_corner(card, true, 0);   /* 缩略图按圆角裁切 */
         lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(card, photos_sd_card_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
@@ -8710,21 +9370,48 @@ static void photos_sd_rebuild(void)
         lv_obj_set_style_text_font(ic, &lv_font_montserrat_28, 0);
         lv_obj_set_style_text_color(ic, f->kind == SD_MEDIA_KIND_GIF ? C_ORANGE : C_SUB, 0);
         lv_label_set_text(ic, f->kind == SD_MEDIA_KIND_GIF ? LV_SYMBOL_PLAY : LV_SYMBOL_IMAGE);
-        lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 10);
+        lv_obj_center(ic);
+        photo_icon_lbl[slot] = ic;
+
+        /* 缩略图铺满卡片；解码完成后由 photo_async_poll_cb 显示 */
+        lv_obj_t * timg = lv_img_create(card);
+        lv_obj_set_size(timg, PHOTO_THUMB_W, PHOTO_THUMB_H);
+        lv_obj_set_pos(timg, 0, 0);
+        lv_obj_clear_flag(timg, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(timg, LV_OBJ_FLAG_HIDDEN);
+        photo_thumb_img[slot] = timg;
+        if (photo_thumb_buf[slot] == NULL) {
+            photo_thumb_buf[slot] = (lv_color_t *)malloc((size_t)PHOTO_THUMB_W * PHOTO_THUMB_H * sizeof(lv_color_t));
+        }
+        photo_thumb_size[slot] = f->size;
+        photo_thumb_kind[slot] = f->kind;
+        __asm_csync();
+        photo_thumb_state[slot] = photo_thumb_buf[slot] ? 1 : 3;
 
         lv_obj_t * tag = lv_label_create(card);
         lv_obj_set_style_text_font(tag, &lv_font_montserrat_14, 0);
         lv_obj_set_style_text_color(tag, f->kind == SD_MEDIA_KIND_GIF ? C_ORANGE : C_SUB, 0);
         lv_label_set_text(tag, photo_kind_tag(f->kind));
-        lv_obj_align(tag, LV_ALIGN_TOP_RIGHT, -8, 6);
+        lv_obj_align(tag, LV_ALIGN_TOP_RIGHT, -6, 4);
 
-        lv_obj_t * name = lv_label_create(card);
+        /* 底部固定高度文件名条（半透明遮底）：单行省略，长文件名不再盖住缩略图 */
+        lv_obj_t * bar = lv_obj_create(card);
+        lv_obj_remove_style_all(bar);
+        lv_obj_set_size(bar, PHOTO_CARD_W, 20);
+        lv_obj_set_pos(bar, 0, PHOTO_CARD_H - 20);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(bar, 150, 0);
+        lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t * name = lv_label_create(bar);
         lv_obj_set_style_text_font(name, &lv_font_music_16, 0);
         lv_obj_set_style_text_color(name, C_WHITE, 0);
-        lv_obj_set_width(name, PHOTO_CARD_W - 12);
+        lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_size(name, PHOTO_CARD_W - 8, 18);
         lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
         lv_label_set_text(name, f->name[0] ? f->name : "图片");
-        lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, -6);
+        lv_obj_set_pos(name, 4, 1);
 
         photo_dyn_card[photo_dyn_cnt++] = card;
     }
@@ -8795,11 +9482,18 @@ static void build_photo_view_screen(void)
     lv_obj_clear_flag(scr_photo_view, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(scr_photo_view, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(scr_photo_view, photo_view_gesture_cb, LV_EVENT_GESTURE, NULL);
+    lv_obj_add_event_cb(scr_photo_view, photo_view_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
 
     photo_view_img = lv_img_create(scr_photo_view);
     lv_obj_set_pos(photo_view_img, 0, 0);
     lv_obj_clear_flag(photo_view_img, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(photo_view_img, LV_OBJ_FLAG_SCROLLABLE);
+
+    photo_view_loading = lv_label_create(scr_photo_view);
+    lv_obj_set_style_text_font(photo_view_loading, &lv_font_music_16, 0);
+    lv_obj_set_style_text_color(photo_view_loading, C_SUB, 0);
+    lv_label_set_text(photo_view_loading, "正在加载...");
+    lv_obj_center(photo_view_loading);
 
     lv_obj_t * top = lv_obj_create(scr_photo_view);
     lv_obj_remove_style_all(top);
@@ -8822,7 +9516,7 @@ static void build_photo_view_screen(void)
     photo_view_title = lv_label_create(top);
     lv_obj_set_style_text_font(photo_view_title, &lv_font_music_16, 0);
     lv_obj_set_style_text_color(photo_view_title, C_WHITE, 0);
-    lv_obj_set_width(photo_view_title, 150);   /* 避开左上返回按钮 */
+    lv_obj_set_size(photo_view_title, 150, 18);   /* 避开左上返回按钮，固定单行省略 */
     lv_label_set_long_mode(photo_view_title, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(photo_view_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(photo_view_title, "");
@@ -9133,7 +9827,7 @@ static void sdf_render(int n, const char *hint)
         lv_obj_t * nm = lv_label_create(row);
         lv_obj_set_style_text_font(nm, &lv_font_music_16, 0);
         lv_obj_set_style_text_color(nm, C_WHITE, 0);
-        lv_obj_set_width(nm, 170);
+        lv_obj_set_size(nm, 170, 20);
         lv_label_set_long_mode(nm, LV_LABEL_LONG_DOT);
         lv_label_set_text(nm, en->name);
         lv_obj_align(nm, LV_ALIGN_LEFT_MID, 38, 0);
@@ -9148,10 +9842,14 @@ static void sdf_render(int n, const char *hint)
             const char *dot = strrchr(en->name, '.');
             if (dot && dot[1]) {
                 int k = 0;
-                for (const char *q = dot + 1; *q && k < 5; q++, k++) {
+                for (const char *q = dot + 1; *q && k < 5; q++) {
                     char c = *q;
                     if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-                    extbuf[k] = c;
+                    else if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+                        k = 0;      /* 非 ASCII 扩展名不喂给 montserrat，避免乱码 */
+                        break;
+                    }
+                    extbuf[k++] = c;
                 }
                 extbuf[k] = 0;
             }
@@ -9251,7 +9949,7 @@ static void build_sd_files_screen(void)
     lv_obj_set_style_text_font(sdf_title, &lv_font_music_16, 0);
     lv_obj_set_style_text_color(sdf_title, C_SUB, 0);
     /* 避开左上返回按钮及其点击热区：从 x=68 开始，太长省略 */
-    lv_obj_set_width(sdf_title, UI_W - 68 - 14);
+    lv_obj_set_size(sdf_title, UI_W - 68 - 14, 20);
     lv_label_set_long_mode(sdf_title, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(sdf_title, LV_TEXT_ALIGN_LEFT, 0);
     lv_label_set_text(sdf_title, "SD卡");
@@ -12751,6 +13449,7 @@ void watch_ui_init(lv_ui * ui)
     build_photos_screen();
     build_photo_view_screen();
     build_sd_files_screen();
+    lv_timer_create(photo_async_poll_cb, 60, NULL);   /* 缩略图/高清解码结果回填 */
     build_sw_screen();
     build_phone_screen();
     build_call_screen();

@@ -38,6 +38,7 @@ extern "C" {
 typedef struct {
     char     name[SD_MEDIA_NAME_LEN];   /* UTF-8 文件名（已去扩展名，用于显示） */
     char     key[SD_MEDIA_NAME_LEN];    /* UTF-8 完整文件名（用于掉电记忆匹配） */
+    char     rel[SD_MEDIA_NAME_LEN * 2];/* 相对 storage/sd0/C 的路径（photo/xxx.jpg） */
     uint32_t size;
     uint16_t scan_idx;                  /* fselect(FSEL_BY_NUMBER) 用的原始序号 */
     uint8_t  kind;
@@ -69,6 +70,16 @@ int  sd_media_browse(const char *rel_path, sd_media_dir_entry_t *out, int max);
 int  sd_media_photo_decode(int idx, lv_color_t *dst, int dst_w, int dst_h);
 /* 读取第 idx 张图片原始文件字节（GIF 动图背景用；尾部额外补 1KB 零防越界） */
 int  sd_media_photo_read_raw(int idx, uint8_t **out_buf, uint32_t *out_size, uint32_t max_size);
+
+/* 异步解码用文件句柄（打开/解码/关闭分开，便于后台线程工作，不占用 UI 线程） */
+void *sd_media_photo_open_idx(int idx);
+void *sd_media_photo_open_path(const char *rel_path);
+int   sd_media_photo_decode_fh(void *fh, lv_color_t *dst, int dw, int dh);
+void  sd_media_photo_close_fh(void *fh);
+
+/* 仅解 JPEG 内嵌 EXIF 缩略图（不读整张图，速度快）；成功返回 0，无缩略图/非 JPEG 返回 <0 */
+int  sd_media_photo_decode_exif_thumb_idx(int idx, lv_color_t *dst, int dw, int dh);
+int  sd_media_photo_decode_exif_thumb_path(const char *rel_path, lv_color_t *dst, int dw, int dh);
 
 /* 任意相对路径（相对 storage/sd0/C）访问：供「SD卡」文件列表点击文件用 */
 uint8_t sd_media_path_image_kind(const char *rel_path);
