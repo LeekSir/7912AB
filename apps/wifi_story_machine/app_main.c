@@ -549,7 +549,8 @@ void app_main()
         extern void power_key_boot_decide(void);
         power_key_boot_decide();
     }
-    os_task_create(story_bringup_hb, NULL, 10, 1024, 0, "story_bringup_hb");
+    /* 原 story_bringup_hb（100ms 调试心跳）已移除：生产固件常驻 10Hz 唤醒
+       会影响息屏功耗；调试电源键可直接看 [POWER]/串口日志。 */
 #ifdef CONFIG_STORY_SD_MEDIA
     os_task_create(story_sd_init_task, NULL, 4, 1024, 0, "sd_init");
 #endif

@@ -89,6 +89,35 @@ void JD9853_SleepOutMode(void)
     lcd_delay(120);  //Delay 120ms
 }
 
+/* 息屏：关显示 -> 关 TE -> 进 sleep（停内部扫描/电荷泵，TE 不再产生中断） */
+static void JD9853_sleep_enter(void)
+{
+    lcd_interface_non_block_wait();
+    WriteCOM(0x28);     // display off
+    lcd_delay(20);
+    WriteCOM(0x34);     // TE off
+    lcd_delay(10);
+    WriteCOM(0x10);     // sleep in
+    lcd_delay(120);
+}
+
+/* 唤醒：sleep out -> 恢复基础寄存器 -> 开显示 -> 开 TE */
+static void JD9853_sleep_exit(void)
+{
+    WriteCOM(0x11);     // sleep out
+    lcd_delay(120);
+#if LCD_W > LCD_H
+    WriteCOM(0x36); WriteDAT_8(0x60);   // MADCTL: MV|MX
+#else
+    WriteCOM(0x36); WriteDAT_8(0x00);   // MADCTL: 原生竖屏
+#endif
+    WriteCOM(0x3A); WriteDAT_8(0x05);   // RGB565
+    WriteCOM(0x21);                     // display inversion on
+    WriteCOM(0x29);                     // display on
+    WriteCOM(0x35); WriteDAT_8(0x00);   // TE on
+    lcd_delay(20);
+}
+
 void st7789_shown_image(u8 *buff, u16 x_addr, u16 y_addr, u16 width, u16 height)
 {
     lcd_interface_non_block_wait();
@@ -304,6 +333,8 @@ REGISTER_LCD_DEV(LCD_JD9853) = {
     .LCD_ClearScreen   = JD9853_clear_screen,
     .Reset             = JD9853_reset,
     .BackLightCtrl     = JD9853_led_ctrl,
+    .SleepIn           = JD9853_sleep_enter,
+    .SleepOut          = JD9853_sleep_exit,
 };
 
 #endif

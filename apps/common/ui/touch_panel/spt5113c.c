@@ -68,6 +68,12 @@
 
 static void *iic;
 static u8 touch_en = 1;
+static volatile u8 spt_low_power;   /* 1=息屏省电：轮询降到 30ms，仍可双击唤醒 */
+
+void spt5113c_set_low_power(u8 on)
+{
+    spt_low_power = on ? 1 : 0;
+}
 
 /* 供 UI 读取最近一次映射后的触摸坐标（屏幕坐标）；seq 保证三元组一致 */
 static volatile int spt_last_x;
@@ -477,7 +483,7 @@ static void spt_touch_task(void *p)
     log_info("start work, poll 10ms, screen %dx%d", VK_X, VK_Y);
 
     while (1) {
-        os_time_dly(1);     /* 10ms */
+        os_time_dly(spt_low_power ? 3 : 1);     /* 正常 10ms；息屏 30ms（双击窗口 350/400ms 足够） */
 
         if (!spt_rd_app(0x00, buf, 7)) {
             if ((i2c_err++ % 50) == 0) {

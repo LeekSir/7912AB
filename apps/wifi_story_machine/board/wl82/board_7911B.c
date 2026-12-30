@@ -2,6 +2,7 @@
 
 #ifdef CONFIG_BOARD_7911B
 #include "app_power_manage.h"
+#include "generic/log.h"
 #include "asm/system_reset_reason.h"
 #include "syscfg/syscfg_id.h"
 #include "system/includes.h"
@@ -913,8 +914,13 @@ static void board_set_soft_poweroff_ota(void)
     gpio_latch_en(IO_PORTB_07, 1);
 }
 
+/* 低功耗进入/退出计数：仅调试观察，不在休眠回调里打印（回调禁止打印） */
+static volatile u32 power_lp_enter_cnt;
+static volatile u32 power_lp_exit_cnt;
+
 static void sleep_exit_callback(u32 usec)
 {
+    power_lp_exit_cnt++;
 #ifdef PORT_VCC33_CTRL_IO
     gpio_direction_output(PORT_VCC33_CTRL_IO, 1);
     gpio_set_pull_up(PORT_VCC33_CTRL_IO, 1);
@@ -926,8 +932,11 @@ static void sleep_exit_callback(u32 usec)
 static void sleep_enter_callback(u8  step)
 {
     /* 此函数禁止添加打印 */
+    power_lp_enter_cnt++;
     if (step == 1) {
+#if (TCFG_LOWPOWER_LOWPOWER_SEL & SYS_SLEEP_EN)
         dac_power_off();
+#endif
     } else {
 #ifdef PORT_VCC33_CTRL_IO
         gpio_direction_output(PORT_VCC33_CTRL_IO, 0);
@@ -1003,7 +1012,10 @@ void debug_uart_init()
    检测到充电（CHR_PG）时不关机。 */
 #define STORY_BATT_SHUTDOWN_PCT 20
 #define STORY_BATT_GRACE_MS     60000
-#define STORY_BATT_OFF_CONFIRM  2       /* 连续 2 次（每秒一次）确认，防电量抖动误关 */
+/* 连续 5 次（每秒一次）确认：连 WiFi 时射频发射/扫描会把电池端电压瞬间拉低，
+   原来 2 次确认（约 1~2s，UI 也在刷电量滤波）容易在扫描/连接瞬间误判低电关机；
+   5s 持续确认既能避开短时压降，又能在真低电时及时保护。 */
+#define STORY_BATT_OFF_CONFIRM  5
 
 enum {
     PWR_KEY_ST_WAIT,        /* 等待按下 */
@@ -1078,6 +1090,15 @@ unsigned char PWR_CTL(unsigned char on_off)
     return 0;
 }
 
+/* 断电前先把日志缓冲刷到串口：printf 走 lbuf 异步输出，直接 PWR_CTL(0)
+   会把最后一条“为什么关机”的日志丢掉，串口看起来就像无声断电 */
+static void power_rail_cut(void)
+{
+    log_flush();
+    mdelay(50);
+    PWR_CTL(0);
+}
+
 /* UI 轮播会反复开背光：已关机（USB 供电时 MCU 仍在跑）后不能又被点亮 */
 u8 power_key_is_user_off(void)
 {
@@ -1114,6 +1135,7 @@ static void power_battery_grace_reset(void)
 }
 
 /* 每秒检查一次电量：20% 且未充电自动关机；充电中不关 */
+extern u16 get_vbat_level(void);    /* power_manage.c：未滤波的原始电池电压(10mV) */
 static void power_battery_scan(void *priv)
 {
     (void)priv;
@@ -1125,7 +1147,32 @@ static void power_battery_scan(void *priv)
     if (p < 0 || p > 100) {
         return;
     }
-    if (sys_power_is_charging()) {
+    int chg = sys_power_is_charging();
+    int chg_pin = -1;
+#if defined(CONFIG_BOARD_7912AB)
+    chg_pin = gpio_read(IO_PORTB_03) ? 1 : 0;
+#endif
+    u32 now = jiffies_msec();
+
+    /* 电量/充电诊断日志：每 5s 一条；电量 <=30%（含 WiFi 发射瞬间压降）、
+       充电状态变化、低电确认时立刻打印，便于定位“连 WiFi 就断电关机”。
+       vbat/raw 单位 mV；lp=休眠进入/退出计数（看是否进了 RF sleep） */
+    static u32 batt_log_ms;
+    static int batt_log_pct = -1;
+    static int batt_log_chg = -1;
+    if (p != batt_log_pct || chg != batt_log_chg || p <= 30 ||
+        batt_log_ms == 0 || (now - batt_log_ms) >= 5000) {
+        batt_log_pct = p;
+        batt_log_chg = chg;
+        batt_log_ms = now;
+        printf("STORY_BATT: vbat=%umV raw=%umV pct=%d%% chg=%d pin=%d lp=%u/%u\r\n",
+               (unsigned)get_vbat_value() * 10,
+               (unsigned)get_vbat_level() * 10,
+               p, chg, chg_pin,
+               (unsigned)power_lp_enter_cnt, (unsigned)power_lp_exit_cnt);
+    }
+
+    if (chg) {
         /* 检测到充电：不关机（拔掉充电器后再按低电规则处理） */
         power_low_off_cnt = 0;
         return;
@@ -1135,7 +1182,6 @@ static void power_battery_scan(void *priv)
         return;
     }
 
-    u32 now = jiffies_msec();
     if ((s32)(now - power_boot_grace_until) < 0) {
         /* 低电开机：提示由 UI 负责，这里给 1 分钟宽限，期间不关机 */
         power_low_off_cnt = 0;
@@ -1149,10 +1195,11 @@ static void power_battery_scan(void *priv)
 
     if (++power_low_off_cnt >= STORY_BATT_OFF_CONFIRM) {
         power_low_off_cnt = 0;
-        printf("STORY_BATT: low %d%% no charger, auto power off\r\n", p);
+        printf("STORY_BATT: low %d%% no charger, auto power off (vbat=%umV raw=%umV)\r\n",
+               p, (unsigned)get_vbat_value() * 10, (unsigned)get_vbat_level() * 10);
         power_key_user_off = 1;
         power_key_display(0);
-        PWR_CTL(0);
+        power_rail_cut();
         power_key_state = PWR_KEY_ST_POWEROFF;
     }
 }
@@ -1211,7 +1258,7 @@ static void power_key_scan(void *priv)
             power_key_release_cnt = 0;
             power_key_boot_latched = 0;
             printf("STORY_BRINGUP: key released before boot, power off\r\n");
-            PWR_CTL(0);
+            power_rail_cut();
         }
         break;
 
@@ -1239,7 +1286,7 @@ static void power_key_scan(void *priv)
                 break;      /* 消抖期间保持 PB7 锁存 */
             }
             printf("STORY_BRINGUP: released <3s (%dms), power off (adc=%d)\r\n", held_ms, adc);
-            PWR_CTL(0);
+            power_rail_cut();
             power_key_state = PWR_KEY_ST_POWEROFF;
             break;
         }
@@ -1310,7 +1357,7 @@ static void power_key_scan(void *priv)
             power_key_low_active = 0;
             power_key_user_off = 1;
             power_key_display(0);
-            PWR_CTL(0);
+            power_rail_cut();
             power_key_state = PWR_KEY_ST_POWEROFF;
         }
         break;

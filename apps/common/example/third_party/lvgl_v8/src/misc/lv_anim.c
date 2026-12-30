@@ -39,6 +39,7 @@ static uint32_t last_timer_run;
 static bool anim_list_changed;
 static bool anim_run_round;
 static lv_timer_t *_lv_anim_tmr;
+static bool anim_all_paused;
 
 /**********************
  *      MACROS
@@ -176,6 +177,22 @@ void lv_anim_del_all(void)
 {
     _lv_ll_clear(&LV_GC_ROOT(_lv_anim_ll));
     anim_mark_list_change();
+}
+
+void lv_anim_pause_all(bool pause)
+{
+    if (_lv_anim_tmr == NULL) return;
+
+    anim_all_paused = pause;
+    if (pause) {
+        lv_timer_pause(_lv_anim_tmr);
+    } else {
+        /* 恢复时重置基准时间，避免暂停期间的时间差造成动画一次性跳变 */
+        last_timer_run = lv_tick_get();
+        if (!_lv_ll_is_empty(&LV_GC_ROOT(_lv_anim_ll))) {
+            lv_timer_resume(_lv_anim_tmr);
+        }
+    }
 }
 
 lv_anim_t *lv_anim_get(void *var, lv_anim_exec_xcb_t exec_cb)
@@ -489,7 +506,7 @@ static void anim_ready_handler(lv_anim_t *a)
 static void anim_mark_list_change(void)
 {
     anim_list_changed = true;
-    if (_lv_ll_get_head(&LV_GC_ROOT(_lv_anim_ll)) == NULL) {
+    if (anim_all_paused || _lv_ll_get_head(&LV_GC_ROOT(_lv_anim_ll)) == NULL) {
         lv_timer_pause(_lv_anim_tmr);
     } else {
         lv_timer_resume(_lv_anim_tmr);

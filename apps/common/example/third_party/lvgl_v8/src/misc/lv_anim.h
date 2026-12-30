@@ -353,6 +353,14 @@ bool lv_anim_del(void *var, lv_anim_exec_xcb_t exec_cb);
 void lv_anim_del_all(void);
 
 /**
+ * Pause/resume all animations globally without deleting them.
+ * Paused animations keep their state and continue when resumed.
+ * Useful for screen-off power saving.
+ * @param pause     true: pause all animations; false: resume
+ */
+void lv_anim_pause_all(bool pause);
+
+/**
  * Get the animation of a variable and its `exec_cb`.
  * @param var       pointer to variable
  * @param exec_cb   a function pointer which is animating 'var', or NULL to return first matching 'var'

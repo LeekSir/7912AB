@@ -17,6 +17,8 @@
 #include "syscfg/syscfg_id.h"
 #include "sock_api/sock_api.h"
 #include "asm/rf_coexistence_config.h"
+#include "asm/power_interface.h"
+#include "generic/log.h"
 
 #ifdef CONFIG_NET_ENABLE
 
@@ -412,6 +414,40 @@ int wifi_bringup_is_on_done(void)
    避免固定 3s 等待在扫描中途取到残缺列表（只显示 5 个左右） */
 static volatile u8 wifi_sta_scan_done_flag;
 
+/* WiFi 深度休眠闸门（仅 CONFIG_LOW_POWER_ENABLE 有效）：
+   打开低功耗后，WiFi 库的 wf_low_power_request 默认实现会在开机射频校准
+   阶段就调用 low_power_request("wifi") 请求休眠（串口打完 setbak 后打印
+   '{' 即进入低功耗），当前板子此时进低功耗会直接复位（reset reason
+   LOW POWER），表现为开机 0.8s 反复重启。所以启动/配网/未连接阶段先用
+   low_power_hw_unsleep_lock() 禁止休眠，等 STA 连上 AP（DHCP 成功）后
+   再解锁；断线重连时重新上锁。连上之后的 PSM 休眠（RF sleep + 心跳保活）
+   不受影响。 */
+#if defined CONFIG_LOW_POWER_ENABLE
+static u8 wifi_lp_sleep_locked;
+
+static void wifi_lp_sleep_lock(void)
+{
+    if (!wifi_lp_sleep_locked) {
+        wifi_lp_sleep_locked = 1;
+        low_power_hw_unsleep_lock();
+        printf("[WIFI_LP] sleep lock (PSM off)\r\n");
+    }
+}
+
+static void wifi_lp_sleep_unlock(void)
+{
+    if (wifi_lp_sleep_locked) {
+        wifi_lp_sleep_locked = 0;
+        low_power_hw_unsleep_unlock();
+        printf("[WIFI_LP] sleep unlock (PSM allowed)\r\n");
+        log_flush();    /* 解锁后 WiFi 可能马上进 RF sleep/复位，先把日志发出去 */
+    }
+}
+#else
+#define wifi_lp_sleep_lock()    do {} while (0)
+#define wifi_lp_sleep_unlock()  do {} while (0)
+#endif
+
 void wifi_sta_scan_done_reset(void)
 {
     wifi_sta_scan_done_flag = 0;
@@ -557,6 +593,10 @@ static int wifi_event_callback(void *network_ctx, enum WIFI_EVENT event)
 
     case WIFI_EVENT_STA_START:
         puts("|network_user_callback->WIFI_EVENT_STA_START\n");
+        /* STA 重新初始化/重连/扫描期间禁止 WiFi 深度休眠：
+           驱动在射频/扫描/入网阶段会请求休眠（low_power_request("wifi")），
+           未关联 AP 时进休眠会把芯片复位，复位后按键态判成“点了一下”直接断电 */
+        wifi_lp_sleep_lock();
 #if defined CONFIG_MP_TEST_ENABLE
         __this->udp_recv_test_exit_flag = 0;
         if (__this->rf_test_mode == WIFI_STA_TEST_MODE) {
@@ -571,6 +611,7 @@ static int wifi_event_callback(void *network_ctx, enum WIFI_EVENT event)
 
     case WIFI_EVENT_STA_STOP:
         puts("|network_user_callback->WIFI_EVENT_STA_STOP\n");
+        wifi_lp_sleep_lock();   /* 停止/切换 STA（如切网重连）期间禁止 WiFi 深度休眠 */
 #if defined CONFIG_MP_TEST_ENABLE
         __this->udp_recv_test_exit_flag = 1;
         thread_kill(&__this->udp_recv_pid, KILL_WAIT);
@@ -587,6 +628,8 @@ static int wifi_event_callback(void *network_ctx, enum WIFI_EVENT event)
 
     case WIFI_EVENT_STA_CONNECT_SUCC:
         printf("|network_user_callback->WIFI_STA_CONNECT_SUCC,CH=%d\r\n", wifi_get_channel());
+        /* 已关联 AP（静态 IP 场景可能不走 DHCP_SUCC）：允许 WiFi 低功耗休眠 */
+        wifi_lp_sleep_unlock();
 
         /*wifi_rxfilter_cfg(3);    //过滤not_my_bssid,如果需要使用扫描空中SSID就不要过滤*/
 
@@ -630,6 +673,8 @@ static int wifi_event_callback(void *network_ctx, enum WIFI_EVENT event)
 
     case WIFI_EVENT_STA_NETWORK_STACK_DHCP_SUCC:
         puts("|network_user_callback->WIFI_EVENT_STA_NETWPRK_STACK_DHCP_SUCC\n");
+        /* 已连上 AP：允许 WiFi 低功耗休眠（PSM 心跳保活） */
+        wifi_lp_sleep_unlock();
 
 #if defined CONFIG_MP_TEST_ENABLE
         if (__this->rf_test_mode == WIFI_STA_TEST_MODE) {
@@ -703,6 +748,8 @@ static int wifi_event_callback(void *network_ctx, enum WIFI_EVENT event)
 
     case WIFI_EVENT_STA_DISCONNECT:
         puts("|network_user_callback->WIFI_STA_DISCONNECT\n");
+        /* 断线重连期间禁止 WiFi 深度休眠，连上（DHCP 成功）后再解锁 */
+        wifi_lp_sleep_lock();
 
         /*wifi_rxfilter_cfg(0);*/
 
@@ -753,6 +800,7 @@ static int wifi_event_callback(void *network_ctx, enum WIFI_EVENT event)
 
     case WIFI_EVENT_SMP_CFG_START:
         puts("|network_user_callback->WIFI_EVENT_SMP_CFG_START\n");
+        wifi_lp_sleep_lock();   /* 配网/监听扫描阶段未关联 AP，禁止 WiFi 深度休眠 */
         break;
 
     case WIFI_EVENT_SMP_CFG_STOP:
@@ -932,6 +980,8 @@ void wifi_sta_connect(char *ssid, char *pwd, char save)
         /* wifi_store_mode_info(STA_MODE,ssid,pwd); */
     }
 
+    /* 切网/重连：从 enter_sta_mode 到真正连上 AP 之前禁止 WiFi 深度休眠 */
+    wifi_lp_sleep_lock();
     wifi_enter_sta_mode(ssid, pwd);
 #if defined CONFIG_BT_ENABLE
     //卸载wifi驱动后需要重新设置一下共存参数才能生效
@@ -981,6 +1031,8 @@ static void wifi_app_task(void *priv)  //主要是create wifi 线程的
 
     wifi_set_event_callback(wifi_event_callback);
 #if !IP_NAPT_EXT
+    /* 开机 wifi_on/射频校准期间禁止 WiFi 深度休眠：此时进低功耗会复位重启 */
+    wifi_lp_sleep_lock();
     wifi_and_network_on();
     wifi_bringup_on_done = 1;
 #endif

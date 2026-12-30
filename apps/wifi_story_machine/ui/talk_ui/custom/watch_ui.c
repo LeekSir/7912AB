@@ -88,6 +88,9 @@ extern void get_remote_device_info_from_vm(void);
 extern volatile uint8_t lv_sw_transform_no_aa;
 /* 硬件背光 / 电源键状态（板级 board_7911B.c） */
 extern void lcd_bl_pinstate(u8 state);
+extern int  lcd_sleep_control(u8 enter);     /* 面板 sleep in/out（lcd_drive.c） */
+/* 触摸息屏降频（spt5113c.c）；非 SPT5113C 板型/模拟器用弱空实现兜底 */
+__attribute__((weak)) void spt5113c_set_low_power(u8 on) { (void)on; }
 extern u8 power_key_is_user_off(void);
 extern u8 power_key_take_short_click(void);
 /* 蓝牙 HFP 通话状态 / 来电信息（bt_music.c） */
@@ -327,7 +330,7 @@ static const setting_def_t settings[] = {
     { LV_SYMBOL_BLUETOOTH,  "蓝牙",       "未连接",   0x0A84FF, 3 },
     { LV_SYMBOL_WIFI,       "无线网络",   "已连接",   0x0A84FF, 4 },
     { LV_SYMBOL_MUTE,       "麦克风",     "开启",     0xFF9F0A, 5 },
-    { LV_SYMBOL_EYE_OPEN,   "亮度",       "100%",     0xBF5AF2, 6 },
+    { LV_SYMBOL_EYE_OPEN,   "亮度",       "60%",      0xBF5AF2, 6 },
     { LV_SYMBOL_LIST,       "日期与时间", "12月12日", 0x64D2FF, 9 },
     { LV_SYMBOL_REFRESH,    "系统更新",   "v1.0.0",   0x5E5CE6, 10 },
     { LV_SYMBOL_SETTINGS,   "关于本机",   "v1.0.0",   0x8E8E93, 7 },
@@ -365,6 +368,7 @@ static lv_timer_t *bt_poll_tmr;                      /* 轮询真实蓝牙连接
 static bool        bt_connected_prev;
 extern void bt_connection_enable(void);
 extern void bt_connection_disable(void);
+extern void bt_connection_wake_restore(void);   /* 息屏唤醒快速恢复：直接可连接，不等 18s 自动回连 */
 extern void bt_enter_pairing_mode(void);
 extern const char *bt_get_local_name(void);
 /* 蓝牙音乐信息（bt_music.c 维护） */
@@ -452,9 +456,20 @@ static volatile uint8_t wake_word_req;               /* KWS 回调置位，LVGL 
 static lv_timer_t *ai_poll_tmr;                      /* 轮询 agent 真实状态 */
 
 /* ---- 息屏省电状态 ---- */
-static uint8_t screen_off;              /* 1=已息屏：背光关、LVGL 停止标脏/刷新 */
+static volatile uint8_t screen_off;     /* 1=已息屏：背光关、LVGL 停止标脏/刷新（worker 线程也会读） */
 static uint8_t screen_wake_bl_pending;  /* 1=已唤醒，等首帧整屏推完再开背光 */
 static uint8_t screen_user_off_seen;    /* 1=检测到用户关机（USB 供电时 MCU 仍在跑） */
+static uint8_t screen_modules_off;      /* 1=息屏已执行外设/业务关停（OTA 期间跳过） */
+static uint8_t bt_off_by_screen;        /* 1=息屏时关了蓝牙，唤醒时恢复 */
+static uint8_t screen_ai_was_active;    /* 1=息屏时停在 AI 页，唤醒需恢复云端连接 */
+/* 息屏/唤醒时暂停/恢复的 LVGL 定时器句柄（wifi_status_tmr 在上方已声明） */
+static lv_timer_t *photo_poll_tmr;
+static lv_timer_t *bt_status_tmr;
+static lv_timer_t *sd_status_tmr;
+static lv_timer_t *idle_check_tmr;
+static lv_timer_t *mus_tick_tmr;
+static lv_timer_t *ota_poll_tmr;
+static lv_timer_t *charge_poll_tmr;
 
 /* ---- 息屏双击唤醒触摸状态 ---- */
 static uint8_t  wake_touch_down;        /* 上一次触摸采样是否按下 */
@@ -537,9 +552,11 @@ static uint8_t     wifi_kb_caps;                     /* 1=下一位大写 */
 static uint8_t     wifi_st;                          /* 0=连接中 1=成功 2=失败 */
 static bool        bt_switch_on = true;              /* 蓝牙总开关状态 */
 
-/* 屏幕亮度：0=40% 1=70% 2=100%。硬件背光只有开/关，
- * 这里用顶层黑色遮罩的透明度做真实可见的软件调光。 */
-static uint8_t     bright_level = 2;
+/* 屏幕亮度：10 挡（10%~100%，每挡 10%），默认 60%（index 5）。
+ * 硬件背光只有开/关，这里用顶层黑色遮罩的透明度做真实可见的软件调光。 */
+#define BRIGHT_LEVEL_CNT      10
+#define BRIGHT_LEVEL_DEFAULT  5
+static uint8_t     bright_level = BRIGHT_LEVEL_DEFAULT;
 static lv_obj_t *  bright_ovl;
 
 /* ---- 闹钟 ---- */
@@ -1201,16 +1218,14 @@ static void toast_show(const char * txt)
  **********************/
 static uint8_t bright_pct(void)
 {
-    static const uint8_t pct[3] = { 40, 70, 100 };
-    return pct[bright_level % 3];
+    return (uint8_t)(((bright_level % BRIGHT_LEVEL_CNT) + 1) * 100 / BRIGHT_LEVEL_CNT);
 }
 
 /* 硬件背光只有开/关，没有 PWM 亮度；用顶层黑色遮罩做真实可见的调光。
  * 遮罩不接收触摸，事件仍然落到下面的页面。 */
 static void bright_apply(void)
 {
-    static const lv_opa_t dim[3] = { 153, 77, 0 };   /* 40% / 70% / 100% */
-    const lv_opa_t opa = dim[bright_level % 3];
+    const lv_opa_t opa = (lv_opa_t)(((100 - bright_pct()) * 255) / 100);
 
     if(bright_ovl == NULL) {
         bright_ovl = lv_obj_create(lv_layer_top());
@@ -3295,7 +3310,7 @@ static void settings_value_refresh(void)
     if(set_val_lbl[6]) {
         lv_label_set_text_fmt(set_val_lbl[6], "%u%%", (unsigned)bright_pct());
         lv_obj_set_style_text_color(set_val_lbl[6],
-                                    (bright_level == 2) ? UI_GREEN : C_SUB, 0);
+                                    (bright_pct() >= 100) ? UI_GREEN : C_SUB, 0);
     }
     if(set_val_lbl[7]) lv_label_set_text_fmt(set_val_lbl[7], "%d月%d日", clk_month, clk_day);
 
@@ -3475,8 +3490,8 @@ static void setting_item_cb(lv_event_t * e)
         speaker_statusbar_refresh();
         toast_show(ui_st.mic_muted ? "麦克风已关闭" : "麦克风已开启");
         break;
-    case 6:      /* 亮度：40% / 70% / 100% 循环，软件遮罩真实生效 */
-        bright_level = (uint8_t)((bright_level + 1) % 3);
+    case 6:      /* 亮度：10%~100% 共 10 挡循环，软件遮罩真实生效 */
+        bright_level = (uint8_t)((bright_level + 1) % BRIGHT_LEVEL_CNT);
         bright_apply();
         settings_value_refresh();
         {
@@ -4722,7 +4737,7 @@ static void build_ota_screen(void)
 
     ota_step = OTA_STEP_IDLE;
     ota_state_apply();                  /* 归位初始态 */
-    lv_timer_create(ota_poll_cb, 100, NULL);
+    ota_poll_tmr = lv_timer_create(ota_poll_cb, 100, NULL);
 }
 
 /* 柔和光斑：两层叠出边缘渐隐，模拟模糊 */
@@ -5232,8 +5247,13 @@ static void call_ringtone_stop(void)
 static void bt_enable_cb(lv_timer_t * t)
 {
     if(t) lv_timer_del(t);
-    bt_connection_enable();
     bt_vm_ready = 1;
+    if(screen_off) {
+        /* 息屏期间不打开蓝牙；唤醒时按 bt_off_by_screen 恢复 */
+        if(bt_switch_on) bt_off_by_screen = 1;
+    } else {
+        bt_connection_enable();
+    }
     bt_refresh();
 }
 
@@ -5244,7 +5264,7 @@ static const char *bt_local_name_text(void)
     static char cache[32];
     if (!cache[0]) {
         const char * n = bt_get_local_name();
-        snprintf(cache, sizeof(cache), "%s", (n && n[0]) ? n : "JL-AC79XX");
+        snprintf(cache, sizeof(cache), "%s", (n && n[0]) ? n : "SmartBox");
     }
     return cache;
 }
@@ -5302,9 +5322,10 @@ static void bt_paired_ui_refresh(void)
              bt_dev_mac[0], bt_dev_mac[1], bt_dev_mac[2],
              bt_dev_mac[3], bt_dev_mac[4], bt_dev_mac[5]);
     const char * nm;
-    if(conn && bt_remote_name[0]) nm = bt_remote_name;
-    else if(bt_dev_paired)        nm = macs;
-    else                          nm = bt_remote_name[0] ? bt_remote_name : macs;
+    /* 断线后仍保留上次连接的设备名（bt_music 不再在断开时清空），
+       显示“已配对 · 未连接”时也优先用名字，没有再退回 MAC */
+    if(bt_remote_name[0])  nm = bt_remote_name;
+    else                   nm = macs;
 
     label_set_text_if_changed(bt_paired_name_lbl, nm);
     label_set_text_if_changed(bt_paired_sub_lbl, conn ? "已连接" : "已配对 · 未连接");
@@ -5508,6 +5529,10 @@ static void bt_status_poll_cb(lv_timer_t * t)
         bt_conn_idx = 0xFF;
         pair_busy = false;
         bt_remote_name[0] = 0;
+        {
+            extern void bt_forget_last_remote(void);
+            bt_forget_last_remote();    /* 清唤醒回连保存的手机地址 */
+        }
         ui_st.bt_ok = false;
         if(pair_state_lbl) {
             lv_obj_set_style_text_color(pair_state_lbl, C_SUB, 0);
@@ -7535,6 +7560,10 @@ static void mus_play_cb(lv_event_t * e)
 
     bool target = !mus_playing;
     if(ui_st.src == UI_SRC_BT) {
+        /* 息屏时可能已关闭蓝牙音频通道；重新播放前先恢复，否则手机 A2DP 推流会被当无通道丢弃 */
+        if(target && !bt_music_channel_enabled()) {
+            bt_music_set_channel(1);
+        }
         /* 发送 AVRCP 播放/暂停给手机 */
         user_send_cmd_prepare(target ? USER_CTRL_AVCTP_OPID_PLAY
                                      : USER_CTRL_AVCTP_OPID_PAUSE,
@@ -7548,8 +7577,9 @@ static void mus_play_cb(lv_event_t * e)
     }
     if(ui_st.src == UI_SRC_SD) {
         if(target && !sd_music_active()) {
-            /* 上一首结束/出错后播放器已停止：重新打开当前/第一首 */
-            if(sd_music_play(0) == 0) {
+            /* 停止后重新播放：优先接着上次曲目（息屏停播会记下 sd_last_music_idx） */
+            int idx = (sd_last_music_idx >= 0) ? sd_last_music_idx : 0;
+            if(sd_music_play(idx) == 0) {
                 mus_playing = sd_music_is_playing() ? true : false;
                 mus_total = sd_music_duration();
                 mus_pos = sd_music_position();
@@ -7883,7 +7913,7 @@ typedef struct {
     const char * name;
     uint8_t    is_level;        /* 1 = 亮度档位按钮，点击循环档位 */
     uint8_t    on;
-    uint8_t    idx;             /* 亮度档 0..2 */
+    uint8_t    idx;             /* 亮度档 0..9 */
 } cc_btn_t;
 
 static cc_btn_t cc_btns[CC_BTN_CNT];
@@ -7941,7 +7971,7 @@ static void cc_btn_cb(lv_event_t * e)
     if(b == NULL) return;
 
     if(b->is_level != 0) {
-        bright_level = (uint8_t)((bright_level + 1) % 3);
+        bright_level = (uint8_t)((bright_level + 1) % BRIGHT_LEVEL_CNT);
         bright_apply();
         settings_value_refresh();
         lv_label_set_text_fmt(b->txt, "%u%%", (unsigned)bright_pct());
@@ -8595,7 +8625,7 @@ static void build_charge_screen(void)
     lv_anim_start(&a);
 
     charge_sync();
-    lv_timer_create(charge_poll_cb, 1000, NULL);
+    charge_poll_tmr = lv_timer_create(charge_poll_cb, 1000, NULL);
 }
 
 /**********************
@@ -8772,6 +8802,10 @@ static void photo_thumb_worker_task(void *p)
 {
     (void)p;
     while (1) {
+        if (screen_off || !sd_media_is_accessible()) {
+            os_time_dly(10);    /* 息屏/断电/reprobe 期间不开始新的 SD 解码，就绪后继续 */
+            continue;
+        }
         uint8_t did = 0;
         int preview_wait = 0;
         for (int i = 0; i < SD_MEDIA_MAX_PHOTOS; i++) {
@@ -8791,6 +8825,11 @@ static void photo_thumb_worker_task(void *p)
                 continue;
             }
             photo_dec_lock_pend();
+            if (screen_off || !sd_media_is_accessible()) {
+                /* 等锁期间已息屏断电/reprobe：不碰 SD，保留 state=1 唤醒后重试 */
+                photo_dec_lock_post();
+                break;
+            }
             int ok = -1;
             /* JPEG 优先用 EXIF 内嵌小图，只读文件头 + 几 KB 小图 */
             int exret = sd_media_photo_decode_exif_thumb_idx(i, buf, PHOTO_THUMB_W, PHOTO_THUMB_H);
@@ -8831,6 +8870,10 @@ static void photo_dec_worker_task(void *p)
     (void)p;
     uint32_t served = 0;
     while (1) {
+        if (screen_off || !sd_media_is_accessible()) {
+            os_time_dly(10);    /* 息屏/断电/reprobe 期间不开始新的 SD 解码，就绪后继续 */
+            continue;
+        }
         uint32_t id = pd_req_id;
         if (id == served || id == 0) {
             os_time_dly(2);
@@ -8843,6 +8886,10 @@ static void photo_dec_worker_task(void *p)
         rel[sizeof(rel) - 1] = 0;
 
         photo_dec_lock_pend();
+        if (screen_off || !sd_media_is_accessible()) {
+            photo_dec_lock_post();
+            continue;
+        }
         void *fh = (mode == 1) ? sd_media_photo_open_path(rel)
                                : sd_media_photo_open_idx(idx);
         int ok = -1;
@@ -9553,6 +9600,8 @@ static void sd_bg_restore_cb(lv_timer_t * t)
         lv_timer_del(t);
         return;
     }
+    /* 息屏期间不计数超时、不访问 SD；唤醒后继续恢复 */
+    if (screen_off) return;
     if (!sd_media_ready()) {
         if (++sd_bg_restore_tries > 60) {
             printf("[BG] SD bg restore timeout\n");
@@ -9651,6 +9700,7 @@ static volatile int sdf_scan_n = -1;         /* <0=无待取结果，>=0=结果�
 static char         sdf_scan_path[96];
 static sd_media_dir_entry_t sdf_scan_buf[SDF_ROW_MAX];
 static u8           sdf_scan_started;
+static volatile u8  sdf_scan_busy;           /* 1=正在 sd_media_browse，息屏断电 SD 前需等待 */
 static lv_timer_t * sdf_poll_tmr;
 
 static void sdf_scan_task(void *p)
@@ -9658,12 +9708,16 @@ static void sdf_scan_task(void *p)
     (void)p;
     u8 seen = 0;
     while (1) {
-        os_time_dly(5);                 /* 50ms 轮询请求 */
+        /* 息屏时降到 500ms 轮询，避免 50ms 空转唤醒 */
+        os_time_dly(screen_off ? 50 : 5);
         if (sdf_scan_req == seen) continue;
+        if (screen_off || !sd_media_is_accessible()) continue;   /* 息屏/断电/reprobe 中，保留请求稍后重试 */
         seen = sdf_scan_req;
         char path[96];
         memcpy(path, sdf_scan_path, sizeof(path));
+        sdf_scan_busy = 1;
         int n = sd_media_browse(path, sdf_scan_buf, SDF_ROW_MAX);
+        sdf_scan_busy = 0;
         sdf_scan_n = n;
         sdf_scan_done = seen;
     }
@@ -10074,7 +10128,8 @@ static void sd_status_poll_cb(lv_timer_t * t)
     if (ev == 0) {
         /* 无卡检测脚：停留在 SD 页面且卡未就绪时，节流重探测，插卡后自动恢复 */
         if (!sd_media_ready() &&
-            (lv_scr_act() == scr_sdfiles || lv_scr_act() == scr_photos)) {
+            (lv_scr_act() == scr_sdfiles || lv_scr_act() == scr_photos ||
+             lv_scr_act() == scr_photo_view)) {
             sd_media_reprobe();
         }
         return;
@@ -10083,7 +10138,9 @@ static void sd_status_poll_cb(lv_timer_t * t)
     sdf_path[0] = 0;
     if (lv_scr_act() == scr_sdfiles) {
         sdf_rebuild();
-    } else if (lv_scr_act() == scr_photos) {
+    } else if (lv_scr_act() == scr_photos || lv_scr_act() == scr_photo_view) {
+        /* 停在预览页时也要重建相册列表：否则 sd_media_photo_get/photo_count 为空，
+           滑动切图和「设为背景」都会失效 */
         photos_sd_rebuild();
     }
     if (ev == 1 && ui_st.src == UI_SRC_SD) {
@@ -11894,7 +11951,7 @@ static void build_music_screen(void)
     mus_source_apply();
     mus_refresh();
     mus_ctrl_show();
-    lv_timer_create(mus_tick_cb, 1000, NULL);
+    mus_tick_tmr = lv_timer_create(mus_tick_cb, 1000, NULL);
 }
 
 /**********************
@@ -13250,21 +13307,167 @@ static void screen_invalidate_all(void)
     lv_obj_invalidate(scr);
 }
 
+/* 息屏暂停的非必需 LVGL 定时器（保留 wake_poll_cb 唤醒检测 / clock_tick_cb 闹钟与低电保护 /
+   call_poll_cb 通话状态） */
+static void screen_timers_pause(void)
+{
+    if(photo_poll_tmr)  lv_timer_pause(photo_poll_tmr);
+    if(wifi_status_tmr) lv_timer_pause(wifi_status_tmr);
+    if(bt_status_tmr)   lv_timer_pause(bt_status_tmr);
+    if(sd_status_tmr)   lv_timer_pause(sd_status_tmr);
+    if(idle_check_tmr)  lv_timer_pause(idle_check_tmr);
+    if(mus_tick_tmr)    lv_timer_pause(mus_tick_tmr);
+    if(charge_poll_tmr) lv_timer_pause(charge_poll_tmr);
+    if(sdf_poll_tmr)    lv_timer_pause(sdf_poll_tmr);
+    if(phone_poll_tmr)  lv_timer_pause(phone_poll_tmr);
+    if(sw_poll_tmr)     lv_timer_pause(sw_poll_tmr);
+    if(ai_poll_tmr)     lv_timer_pause(ai_poll_tmr);
+    /* OTA 轮询在升级过程中不能停，否则进度/完成事件不处理 */
+    if(ota_poll_tmr && !ota_step_busy()) lv_timer_pause(ota_poll_tmr);
+}
+
+static void screen_timers_resume(void)
+{
+    if(photo_poll_tmr)  lv_timer_resume(photo_poll_tmr);
+    if(wifi_status_tmr) lv_timer_resume(wifi_status_tmr);
+    if(bt_status_tmr)   lv_timer_resume(bt_status_tmr);
+    if(sd_status_tmr)   lv_timer_resume(sd_status_tmr);
+    if(idle_check_tmr)  lv_timer_resume(idle_check_tmr);
+    if(mus_tick_tmr)    lv_timer_resume(mus_tick_tmr);
+    if(charge_poll_tmr) lv_timer_resume(charge_poll_tmr);
+    if(sdf_poll_tmr)    lv_timer_resume(sdf_poll_tmr);
+    if(phone_poll_tmr)  lv_timer_resume(phone_poll_tmr);
+    if(sw_poll_tmr)     lv_timer_resume(sw_poll_tmr);
+    if(ai_poll_tmr)     lv_timer_resume(ai_poll_tmr);
+    if(ota_poll_tmr)    lv_timer_resume(ota_poll_tmr);
+}
+
+/* 息屏停音乐：SD 本地播放与蓝牙 A2DP 都停，释放音频焦点；
+   提示音/闹钟/来电不属于音乐，不受影响。 */
+static void screen_music_stop(void)
+{
+    if(sd_music_active()) {
+        int idx = sd_music_current_index();
+        if(idx >= 0) sd_last_music_idx = idx;
+    }
+    sd_music_release();
+
+    if(bt_music_channel_enabled()) {
+        if(ui_st.src == UI_SRC_BT && get_total_connect_dev() > 0) {
+            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
+        }
+        bt_music_set_channel(0);
+    }
+    if(mus_sync_tmr) {
+        lv_timer_del(mus_sync_tmr);
+        mus_sync_tmr = NULL;
+    }
+    if(mus_bt_req_tmr) {
+        lv_timer_del(mus_bt_req_tmr);
+        mus_bt_req_tmr = NULL;
+    }
+    if(mus_ctrl_tmr) {
+        lv_timer_del(mus_ctrl_tmr);
+        mus_ctrl_tmr = NULL;
+    }
+    mus_cmd_pending = 0;
+    mus_playing = false;
+    music_focus_paused = 0;
+    if(music_focus_held) {
+        music_focus_held = 0;
+        audio_focus_release(AUDIO_FOCUS_MUSIC);
+    }
+    if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
+}
+
+/* 息屏把 AI 状态收回静止等待；云端 WS 挂起由 worker 线程完成（blocking），
+   云端真正关麦后再更新 KWS（见 screen_off_worker_task）。 */
+static void screen_ai_quiesce(void)
+{
+    if(!ai_real) return;
+    ai_talking = 0;
+    ai_listen_beep = 0;
+    if(ai_auto_tmr) {
+        lv_timer_del(ai_auto_tmr);
+        ai_auto_tmr = NULL;
+    }
+    if(ai_state != AI_IDLE) ai_set_state(AI_IDLE);
+}
+
+/* 息屏清理线程：story_voice_suspend 会等云端 agent 退出（最长约 2.4s），
+   SD 卸载也可能阻塞，不能放在 LVGL 任务里同步执行。 */
+static void screen_off_worker_task(void *p)
+{
+    (void)p;
+    if(!screen_off) return;
+
+    story_voice_suspend();
+
+    if(screen_off) {
+        /* 等相册解码/目录扫描结束：息屏后 worker 不再开新活，拿到 photo_dec_lock
+           即说明旧解码已退出；断电期间继续持锁，防止 worker 恰好此时开始新解码 */
+        photo_dec_lock_pend();
+        for (int i = 0; i < 200 && sdf_scan_busy; i++) {
+            msleep(10);
+        }
+        if(screen_off) sd_media_power_off();
+        photo_dec_lock_post();
+        /* 云端挂起/关麦完成后再恢复本地 KWS（息屏仍要语音唤醒） */
+        if(ai_real) ai_kws_resume();
+        return;
+    }
+    /* 挂起期间已唤醒：补一次 resume，避免云端留在 suspended */
+    if(screen_ai_was_active) story_voice_resume();
+    if(ai_real) ai_kws_resume();
+}
+
+/* 唤醒后延迟重新上电 SD（放到独立线程，先让首帧亮屏） */
+static void screen_sd_wake_task(void *p)
+{
+    (void)p;
+    msleep(300);
+    if(screen_off) return;
+    if(!sd_media_is_powered_off()) return;
+    sd_media_reprobe();
+}
+
 static void screen_enter_off(void)
 {
     if(screen_off) return;
     screen_off = 1;
     screen_wake_bl_pending = 0;
+    screen_ai_was_active = (ai_real && lv_scr_act() == scr_ai) ? 1 : 0;
 
     lv_disp_t * d = lv_disp_get_default();
     if(d != NULL) {
-        /* 先清掉待刷新脏区，再关掉标脏：息屏后屏幕状态在唤醒时整屏重绘 */
+        /* 先清掉待刷新脏区，再关掉标脏/刷新定时器：息屏后屏幕状态在唤醒时整屏重绘 */
         _lv_inv_area(d, NULL);
         lv_disp_enable_invalidation(d, false);
+        if(d->refr_timer) lv_timer_pause(d->refr_timer);
     }
 
     ai_bg_pause();
     lcd_bl_pinstate(0);
+    lcd_sleep_control(1);       /* display off + TE off + sleep in，停面板扫描/TE 中断 */
+
+    spt5113c_set_low_power(1);  /* 触摸轮询 10ms -> 30ms（双击唤醒窗口足够） */
+    lv_anim_pause_all(true);    /* 暂停全部 LVGL 动画（含隐藏页面的无限动画） */
+    screen_timers_pause();
+
+    screen_music_stop();
+    screen_ai_quiesce();
+
+    if(!ota_step_busy()) {
+        if(bt_switch_on && get_call_status() == BT_CALL_HANGUP) {
+            bt_connection_disable();
+            bt_off_by_screen = 1;
+        }
+        screen_modules_off = 1;
+        thread_fork("scr_off", 12, 4096, 0, NULL, screen_off_worker_task, NULL);
+    } else {
+        /* OTA/升级进行中：只息屏显示，不断网络/蓝牙/SD */
+        screen_modules_off = 0;
+    }
     printf("WATCH_UI: screen off\n");
 }
 
@@ -13275,12 +13478,44 @@ void watch_ui_screen_wake(void)
     if(screen_off) {
         screen_off = 0;
 
+        /* 面板先 sleep out 恢复显示/TE，再整屏重绘等 TE 推首帧 */
+        lcd_sleep_control(0);
+        spt5113c_set_low_power(0);
+
+        lv_anim_pause_all(false);
+        screen_timers_resume();
+
         lv_disp_t * d = lv_disp_get_default();
         if(d != NULL) {
             lv_disp_enable_invalidation(d, true);
+            if(d->refr_timer) lv_timer_resume(d->refr_timer);
             screen_invalidate_all();
         }
         if(lv_scr_act() == scr_clock) ai_bg_resume();
+
+        if(screen_modules_off) {
+            screen_modules_off = 0;
+            if(bt_off_by_screen) {
+                bt_off_by_screen = 0;
+                if(bt_switch_on) bt_connection_wake_restore();
+                /* 息屏断开的蓝牙重新回连：重置连接态，避免唤醒轮询弹“蓝牙已断开” */
+                bt_connected_prev = false;
+                bt_paired = false;
+                bt_conn_idx = 0xFF;
+                pair_busy = false;
+                ui_st.bt_ok = false;
+                speaker_statusbar_refresh();
+            }
+            if(screen_ai_was_active || (lv_scr_act() == scr_ai && ai_real)) {
+                story_voice_resume();
+            }
+            if(ai_real) ai_kws_resume();
+            thread_fork("scr_sd_on", 10, 4096, 0, NULL, screen_sd_wake_task, NULL);
+        }
+        screen_ai_was_active = 0;
+
+        wifi_status_poll_cb(NULL);
+        bt_status_poll_cb(NULL);
 
         /* 背光由 lvgl_demo_task 在首帧整屏推完后再打开，避免看到息屏前的旧画面 */
         screen_wake_bl_pending = 1;
@@ -13449,7 +13684,7 @@ void watch_ui_init(lv_ui * ui)
     build_photos_screen();
     build_photo_view_screen();
     build_sd_files_screen();
-    lv_timer_create(photo_async_poll_cb, 60, NULL);   /* 缩略图/高清解码结果回填 */
+    photo_poll_tmr = lv_timer_create(photo_async_poll_cb, 60, NULL);   /* 缩略图/高清解码结果回填 */
     build_sw_screen();
     build_phone_screen();
     build_call_screen();
@@ -13460,6 +13695,9 @@ void watch_ui_init(lv_ui * ui)
 
     lv_obj_clear_flag(lv_layer_top(), LV_OBJ_FLAG_CLICKABLE);
 
+    /* 默认亮度（60%）在开机就生效；先于 toast/音量浮层创建，保证它们不被遮罩压暗 */
+    bright_apply();
+
     /* 全局组件（状态栏 / 浮条 / 音量 / 确认弹窗）初始化 */
     speaker_ui_init();
 
@@ -13469,7 +13707,7 @@ void watch_ui_init(lv_ui * ui)
 
     /* 真实 WiFi 状态同步（状态栏 / 设置页 / WiFi 页） */
     wifi_status_poll_cb(NULL);
-    lv_timer_create(wifi_status_poll_cb, 500, NULL);
+    wifi_status_tmr = lv_timer_create(wifi_status_poll_cb, 500, NULL);
 
     /* 联网后自动校时（写入 RTC，clock_tick_cb 每秒轮询同步到 UI） */
     os_sem_create(&clock_ntp_lock, 1);
@@ -13481,7 +13719,7 @@ void watch_ui_init(lv_ui * ui)
     bt_connected_prev = false;
     bt_paired = false;
     ui_st.bt_ok = false;
-    lv_timer_create(bt_status_poll_cb, 250, NULL);
+    bt_status_tmr = lv_timer_create(bt_status_poll_cb, 250, NULL);
 
     /* 唤醒词：KWS 回调只置位，这里 100ms 轮询一次（不在 KWS 任务里碰 LVGL） */
     lv_timer_create(wake_poll_cb, 100, NULL);
@@ -13489,11 +13727,11 @@ void watch_ui_init(lv_ui * ui)
     lv_timer_create(call_poll_cb, 250, NULL);
 
     /* SD 卡插拔状态全局轮询（500ms）：插拔后自动刷新 SD 列表/相册 */
-    lv_timer_create(sd_status_poll_cb, 500, NULL);
+    sd_status_tmr = lv_timer_create(sd_status_poll_cb, 500, NULL);
 
     /* 空闲检测：3 分钟无操作息屏，触摸/唤醒词点亮 */
 #if !WATCH_SHOT && WATCH_IDLE_SCREEN_OFF_ENABLE
-    lv_timer_create(idle_check_cb, 1000, NULL);
+    idle_check_tmr = lv_timer_create(idle_check_cb, 1000, NULL);
     lv_disp_trig_activity(NULL);        /* 从 UI 就绪开始计 3 分钟空闲 */
 #endif
 

@@ -93,7 +93,7 @@ extern int bytecmp(unsigned char *p, unsigned char ch, unsigned int num);
 
 /* 没有产测写入/服务器分配 MAC 时的固定本地 MAC：
    只用 flash 唯一 ID 做 CRC，不使用 rand32()/JL_RAND，否则每次开机 MAC 都变，
-   会导致蓝牙名（JL-AC79XX-<MAC 末 2 字节>）和 BLE 地址每次重启都不同，
+   会导致蓝牙名（SmartBox_<MAC 末 2 字节>）和 BLE 地址每次重启都不同，
    手机侧看起来就是一台新设备。
    放在 CONFIG_BT_ENABLE 之外：assign_macaddr.c 在仅开网络（无蓝牙）的工程里
    也会调用它，不能只跟着蓝牙模块编译。 */
@@ -150,7 +150,7 @@ const char *bt_get_local_name(void)
 #ifndef CONFIG_RF_TEST_ENABLE
     const u8 *mac_addr;
     mac_addr = bt_get_mac_addr();
-    sprintf(edr_name, "JL-AC79XX-%02X%02X", mac_addr[4], mac_addr[5]);
+    sprintf(edr_name, "SmartBox_%02X%02X", mac_addr[4], mac_addr[5]);
 #endif
     return edr_name;
 }

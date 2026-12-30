@@ -48,6 +48,12 @@ typedef struct {
 void sd_media_boot_init(void);
 /* 卡是否已挂载可读 */
 int  sd_media_ready(void);
+/* 息屏省电：停 SD 播放、释放扫描句柄、卸载 sd0 并拉高 PA4 断电。
+   之后 sd_media_ready() 返回 0；首次扫描/浏览/reprobe 会自动重新上电挂载。 */
+void sd_media_power_off(void);
+int  sd_media_is_powered_off(void);
+int  sd_media_is_reprobe_busy(void);
+int  sd_media_is_accessible(void);   /* 1=当前可做 SD 文件 IO（未断电且不在 reprobe 中） */
 
 /* 扫描/刷新文件列表，返回文件数（<=0 表示无文件或卡未就绪） */
 int  sd_media_scan_photos(void);
@@ -104,6 +110,7 @@ int  sd_music_set_playing(int play);     /* 1=播放 0=暂停 */
 int  sd_music_next(void);
 int  sd_music_prev(void);
 void sd_music_stop(void);
+void sd_music_release(void);             /* 停止并关闭 audio_server dec 句柄（息屏/断电用） */
 /* 周期调用（LVGL 任务）：处理一曲播完后的自动下一首 */
 void sd_music_poll(void);
 int  sd_music_active(void);              /* 有已打开的文件（含暂停） */

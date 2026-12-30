@@ -746,10 +746,14 @@
 //*********************************************************************************//
 //                                    电源配置                                     //
 //*********************************************************************************//
-// #define CONFIG_LOW_POWER_ENABLE              		//低功耗开关
+/* 息屏功耗：打开低功耗总开关。
+   只开 RF_SLEEP_EN（WiFi RF 休眠，STA 走 PSM Fast_PSP；BT 关闭路径才会
+   btctrler_task_close_bredr()）。不要开 SYS_SLEEP_EN / SYS_SLEEP_BY_IDLE：
+   JLKWS 软件模型常驻、单核接近满载，系统睡眠进不去还会丢帧。 */
+#define CONFIG_LOW_POWER_ENABLE              		//低功耗开关
 #define TCFG_LOWPOWER_BTOSC_DISABLE			0
 #ifdef CONFIG_LOW_POWER_ENABLE
-#define TCFG_LOWPOWER_LOWPOWER_SEL			(RF_SLEEP_EN | SYS_SLEEP_EN | RF_FORCE_SYS_SLEEP_EN | SYS_SLEEP_BY_IDLE)
+#define TCFG_LOWPOWER_LOWPOWER_SEL			RF_SLEEP_EN
 #else
 #define TCFG_LOWPOWER_LOWPOWER_SEL			0
 #endif

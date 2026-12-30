@@ -581,6 +581,21 @@ int lcd_backlight_ctrl(u8 on)
 
 int lcd_sleep_control(u8 enter)
 {
+    if (!lcd_dev) {
+        return -1;
+    }
+    if (enter) {
+        if (lcd_dev->LCD_Lvgl_WaitDone) {
+            lcd_dev->LCD_Lvgl_WaitDone();
+        }
+        if (lcd_dev->SleepIn) {
+            lcd_dev->SleepIn();
+        }
+    } else {
+        if (lcd_dev->SleepOut) {
+            lcd_dev->SleepOut();
+        }
+    }
     return 0;
 }
 

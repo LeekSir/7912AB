@@ -91,6 +91,9 @@ struct app_bt_opr {
     u8 media_volume;
     u8 inband_ringtone;
     u8 last_call_type;
+    u8 power_off_busy;          /* 1=bt_power_off 正在等 POWER_OFF 生效/关闭 bredr，期间不要重新 init */
+    u8 enable_retry_wake;       /* 1=待执行的延后使能走“熄屏唤醒快速恢复”（不跑 18s 自动回连） */
+    u8 auto_connection_no_rearm;/* 1=本次回连轮次结束后直接常开 scan，不再自动重置 18s 轮次 */
     u8 auto_connection_addr[6];
     u8 income_phone_num[30];
     u8 income_phone_len;
@@ -102,6 +105,7 @@ struct app_bt_opr {
     char calllog_num[24];
     u16 phone_timer_id;
     u16 poweroff_timer_id;
+    u16 enable_retry_timer;     /* bt_enable_retry 定时器（避开 poweroff_timer_id） */
     u16 a2dp_drop_frame_timer;
     u16 auto_connection_timer;
     u16 sniff_timer;
@@ -119,6 +123,16 @@ char bt_music_title[64];
 char bt_music_artist[64];
 char bt_music_album[64];
 char bt_remote_name[64];
+/* 最近一次连接的手机地址（bt_read_remote_name 回调里记录）：息屏唤醒时主动 page 回连用 */
+static u8 bt_last_remote_addr[6];
+static u8 bt_last_remote_addr_ok;
+
+/* 取消配对时清掉记录的手机地址，避免唤醒时去 page 已解除配对的手机 */
+void bt_forget_last_remote(void)
+{
+    memset(bt_last_remote_addr, 0, sizeof(bt_last_remote_addr));
+    bt_last_remote_addr_ok = 0;
+}
 u32  bt_music_total_ms;
 u32  bt_music_pos_ms;
 
@@ -160,9 +174,12 @@ int bt_phonebook_sync_start(void);
 static volatile u8     s_pbap_syncing;
 static volatile u8     s_pbap_read_req;
 static volatile u8     s_pbap_done_seen;
-static volatile u8     s_pbap_retry_connect;
+static volatile u8     s_pbap_read_retry;    /* 1=READ_ALL 一直没数据，已补发过一次 */
+static volatile u8     s_pbap_auto;          /* 1=连接后自动发起的同步（失败可自动重试） */
+static volatile u8     s_pbap_auto_retry;    /* 自动重试次数 */
 static volatile u32    s_pbap_start_ms;
 static volatile u32    s_pbap_last_pkt_ms;
+static volatile u32    s_pbap_retry_ms;      /* 上次重发 PBAP_CONNECT 的时刻 */
 static u16             s_pbap_timer;
 
 static void ph_str_copy(char *dst, int dst_sz, const u8 *src)
@@ -302,8 +319,21 @@ static void bt_pbap_autosync_timeout(void *p)
 {
     (void)p;
     if (get_total_connect_dev() > 0 && !s_pbap_syncing && s_pb_count == 0) {
+        s_pbap_auto = 1;
         bt_phonebook_sync_start();
     }
+}
+
+/* 自动同步失败（PBAP 没连上 / 没拿到数据）时过 3s 再自动试一次，最多 2 次。
+   刚连上时手机侧还在建 HFP/A2DP，第一次 PBAP 连接可能被拒或超时。 */
+static void bt_pbap_auto_retry_sched(void)
+{
+    if (!s_pbap_auto || s_pbap_auto_retry >= 2 || get_total_connect_dev() <= 0) {
+        return;
+    }
+    s_pbap_auto_retry++;
+    printf("[PBAP] auto retry %u in 3s\n", (unsigned)s_pbap_auto_retry);
+    sys_timeout_add_to_task("app_core", NULL, bt_pbap_autosync_timeout, 3000);
 }
 
 static void bt_pbap_timer_cb(void *p)
@@ -323,22 +353,38 @@ static void bt_pbap_timer_cb(void *p)
             user_send_cmd_prepare(USER_CTRL_PBAP_READ_ALL, 0, NULL);
             s_pbap_read_req = 1;
             s_pbap_done_seen = 0;
+            s_pbap_read_retry = 0;
             s_pbap_last_pkt_ms = now;
             printf("[PBAP] connected -> READ_ALL\n");
-        } else if (!s_pbap_retry_connect && (now - s_pbap_start_ms) > 1500) {
-            s_pbap_retry_connect = 1;
+        } else if ((now - s_pbap_start_ms) > 1500 &&
+                   (now - s_pbap_retry_ms) >= 2000) {
+            /* 每 2s 重发 PBAP_CONNECT 直到 PBAP_CH 建立（最多等 12s） */
+            s_pbap_retry_ms = now;
             user_send_cmd_prepare(USER_CTRL_PBAP_CONNECT, 0, NULL);
-            printf("[PBAP] retry connect\n");
-        } else if ((now - s_pbap_start_ms) > 8000) {
-            printf("[PBAP] connect timeout\n");
+            printf("[PBAP] retry connect (%ums)\n", (unsigned)(now - s_pbap_start_ms));
+        } else if ((now - s_pbap_start_ms) > 12000) {
+            printf("[PBAP] connect timeout ch=0x%x\n", get_curr_channel_state());
             bt_pbap_sync_stop();
+            bt_pbap_auto_retry_sched();
         }
         return;
+    }
+    /* READ_ALL 发出后一直没收到任何联系人或结束标志：补发一次 READ_ALL */
+    if (!s_pbap_done_seen && !s_pbap_read_retry &&
+        (now - s_pbap_last_pkt_ms) > 4000) {
+        s_pbap_read_retry = 1;
+        s_pbap_last_pkt_ms = now;
+        user_send_cmd_prepare(USER_CTRL_PBAP_READ_ALL, 0, NULL);
+        printf("[PBAP] no data, resend READ_ALL\n");
     }
     if ((s_pbap_done_seen && (now - s_pbap_last_pkt_ms) > 2500) ||
         (now - s_pbap_start_ms) > 20000) {
         printf("[PBAP] sync done pb=%d calls=%d\n", s_pb_count, s_pb_call_count);
+        int got_nothing = (s_pb_count == 0 && s_pb_call_count == 0);
         bt_pbap_sync_stop();
+        if (got_nothing) {
+            bt_pbap_auto_retry_sched();
+        }
     }
 }
 
@@ -357,11 +403,12 @@ int bt_phonebook_sync_start(void)
     s_pbap_syncing = 1;
     s_pbap_read_req = 0;
     s_pbap_done_seen = 0;
-    s_pbap_retry_connect = 0;
+    s_pbap_read_retry = 0;
     s_pbap_start_ms = sys_timer_get_ms();
     s_pbap_last_pkt_ms = s_pbap_start_ms;
+    s_pbap_retry_ms = s_pbap_start_ms;
     user_send_cmd_prepare(USER_CTRL_PBAP_CONNECT, 0, NULL);
-    s_pbap_timer = sys_timer_add(NULL, bt_pbap_timer_cb, 300);
+    s_pbap_timer = sys_timer_add_to_task("app_core",NULL, bt_pbap_timer_cb, 300);
     printf("[PBAP] sync start\n");
     return 0;
 }
@@ -369,6 +416,8 @@ int bt_phonebook_sync_start(void)
 void bt_phonebook_sync_request(void)
 {
     if (get_total_connect_dev() <= 0 || s_pbap_syncing) return;
+    s_pbap_auto = 0;
+    s_pbap_auto_retry = 0;
     struct bt_event evt = {0};
     evt.event = BT_MUSIC_DEC_EVENT_PBAP_SYNC;
     evt.value = 1;
@@ -672,10 +721,11 @@ static int bt_wait_connect_and_phone_connect_switch(void *p)
         __this->auto_connection_counter = 0;
         user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
 
-        if (get_current_poweron_memory_search_index(NULL)) {
+        if (!__this->auto_connection_no_rearm && get_current_poweron_memory_search_index(NULL)) {
             bt_init_ok_search_index();
             return bt_wait_connect_and_phone_connect_switch(0);
         } else {
+            __this->auto_connection_no_rearm = 0;
             bt_wait_phone_connect_control(1);
             return 0;
         }
@@ -701,7 +751,7 @@ static int bt_wait_connect_and_phone_connect_switch(void *p)
         log_info("do=%d", __this->auto_connection_counter);
     }
 
-    __this->auto_connection_timer = sys_timeout_add((void *)(!(int)p),
+    __this->auto_connection_timer = sys_timeout_add_to_task("app_core",(void *)(!(int)p),
                                     (void (*)(void *))bt_wait_connect_and_phone_connect_switch, timeout);
 
     return ret;
@@ -825,7 +875,7 @@ static void bt_music_channel_apply(u8 on)
             __this->media_play_flag = 0;
         }
         if (bt_a2dp_streaming && !__this->a2dp_drop_frame_timer) {
-            __this->a2dp_drop_frame_timer = sys_timer_add(NULL, a2dp_drop_frame, 100);
+            __this->a2dp_drop_frame_timer = sys_timer_add_to_task("app_core",NULL, a2dp_drop_frame, 100);
         }
         if (get_total_connect_dev() > 0) {
             user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
@@ -889,7 +939,7 @@ static void bt_music_player_time_timer_deal(u8 en)
 {
     if (en) {
         if (__this->get_music_player_timer == 0) {
-            __this->get_music_player_timer = sys_timer_add(NULL, music_player_time_deal, 800);
+            __this->get_music_player_timer = sys_timer_add_to_task("app_core",NULL, music_player_time_deal, 800);
         }
     } else {
         if (__this->get_music_player_timer) {
@@ -922,6 +972,10 @@ static void bt_read_remote_name(u8 status, u8 *addr, u8 *name)
             while (nlen < (int)sizeof(bt_remote_name) - 1 && name[nlen]) nlen++;
             bt_text_to_utf8(bt_remote_name, sizeof(bt_remote_name), name, nlen);
         }
+    }
+    if (addr) {
+        memcpy(bt_last_remote_addr, addr, 6);
+        bt_last_remote_addr_ok = 1;
     }
 
     put_buf(addr, 6);
@@ -1236,7 +1290,7 @@ static void sys_auto_sniff_controle(u8 enable, u8 *addr)
 
         if (__this->sniff_timer == 0) {
             log_info("check_sniff_enable");
-            __this->sniff_timer = sys_timer_add(NULL, bt_check_enter_sniff, 1000);
+            __this->sniff_timer = sys_timer_add_to_task("app_core",NULL, bt_check_enter_sniff, 1000);
         }
     } else {
         if (get_total_connect_dev() > 0) {
@@ -1254,7 +1308,7 @@ static void sys_auto_sniff_controle(u8 enable, u8 *addr)
             __this->sniff_timer = 0;
 
             if (exit_sniff_timer == 0) {
-                /* exit_sniff_timer = sys_timer_add(NULL, bt_check_exit_sniff, 5000); */
+                /* exit_sniff_timer = sys_timer_add_to_task("app_core",NULL, bt_check_exit_sniff, 5000); */
             }
         }
     }
@@ -1316,7 +1370,7 @@ static void phone_num_play_timer(void *priv)
         /* tone_file_list_play((const char **)len_lst); */
     } else {
         /*电话号码还没有获取到，定时查询*/
-        __this->phone_timer_id = sys_timeout_add(NULL, phone_num_play_timer, 200);
+        __this->phone_timer_id = sys_timeout_add_to_task("app_core",NULL, phone_num_play_timer, 200);
     }
 }
 
@@ -1325,7 +1379,7 @@ static void phone_num_play_start(void)
     /* check if support inband ringtone */
     if (!__this->inband_ringtone) {
         __this->phone_num_flag = 0;
-        __this->phone_timer_id = sys_timeout_add(NULL, phone_num_play_timer, 500);
+        __this->phone_timer_id = sys_timeout_add_to_task("app_core",NULL, phone_num_play_timer, 500);
     }
 }
 
@@ -1340,7 +1394,7 @@ static void phone_ring_play_timer(void *priv)
     it.data = "ring.mp3";
     start_app(&it);
     //通话铃声逻辑暂未处理
-    __this->phone_timer_id = sys_timeout_add(NULL, phone_ring_play_timer, 1000);
+    __this->phone_timer_id = sys_timeout_add_to_task("app_core",NULL, phone_ring_play_timer, 1000);
 }
 
 static void phone_ring_play_start(void)
@@ -1351,7 +1405,7 @@ static void phone_ring_play_start(void)
     }
     /* check if support inband ringtone */
     if (!__this->inband_ringtone) {
-        __this->phone_timer_id = sys_timeout_add(NULL, phone_ring_play_timer, 1000);
+        __this->phone_timer_id = sys_timeout_add_to_task("app_core",NULL, phone_ring_play_timer, 1000);
     }
 }
 #endif /* !CONFIG_STORY_UI_LVGL_DEMO */
@@ -1395,7 +1449,7 @@ static void a2dp_audio_codec_open(void)
     if (!bt_music_channel_on) {
         /* 未选择蓝牙音源：不打开 A2DP 解码（不占 audio_server/DAC），继续丢包 */
         if (!__this->a2dp_drop_frame_timer) {
-            __this->a2dp_drop_frame_timer = sys_timer_add(NULL, a2dp_drop_frame, 100);
+            __this->a2dp_drop_frame_timer = sys_timer_add_to_task("app_core",NULL, a2dp_drop_frame, 100);
         }
         return;
     }
@@ -1439,11 +1493,41 @@ void bt_ble_module_init(void)
 #endif
 }
 
+static void bt_enable_retry(void *p);
+static void bt_connection_enable_internal(u8 wake_restore);
+
 void bt_connection_enable(void)
+{
+    bt_connection_enable_internal(0);
+}
+
+/* 息屏唤醒恢复蓝牙：跳过开机 18s 自动回连（4s page 关扫描 / 2s 开扫描循环），
+   直接进入可发现 + 可连接，让手机侧立刻回连（或用户点一下就连上）。 */
+void bt_connection_wake_restore(void)
+{
+    bt_connection_enable_internal(1);
+}
+
+static void bt_connection_enable_internal(u8 wake_restore)
 {
     if (__this->enable) {
         return;
     }
+    if (__this->power_off_busy) {
+        /* bt_power_off 还在 os_time_dly(50) 里等 POWER_OFF 生效：此时 init_bredr 会被
+           随后的 close_bredr 抵消（息屏后很快唤醒时会发生）。延后重试，等关闭流程结束。 */
+        if (__this->enable_retry_timer) {
+            sys_timeout_del(__this->enable_retry_timer);
+        }
+        __this->enable_retry_wake = wake_restore ? 1 : 0;
+        __this->enable_retry_timer = sys_timeout_add_to_task("app_core",NULL, bt_enable_retry, 100);
+        return;
+    }
+    if (__this->enable_retry_timer) {
+        sys_timeout_del(__this->enable_retry_timer);
+        __this->enable_retry_timer = 0;
+    }
+    __this->enable_retry_wake = 0;
     if (__this->poweroff_timer_id) {
         sys_timeout_del(__this->poweroff_timer_id);
         __this->poweroff_timer_id = 0;
@@ -1455,7 +1539,34 @@ void bt_connection_enable(void)
 #endif
     __this->enable = 1;
     __this->auto_connection_counter = 0;
+    __this->auto_connection_no_rearm = 0;
     get_remote_device_info_from_vm();
+
+    if (wake_restore) {
+        if (__this->auto_connection_timer) {
+            sys_timeout_del(__this->auto_connection_timer);
+            __this->auto_connection_timer = 0;
+        }
+        user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
+        switch_rf_coexistence_config_table(0);
+
+        /* 息屏唤醒回连：先主动 page 已配对手机（之前只开 scan 等手机自己连，
+           很多手机不会主动连回来，表现为唤醒后蓝牙一直断开）；page 不成功再
+           开可发现+可连接等手机连。6s 后常开 scan，不再重置 18s 轮次。 */
+        bt_init_ok_search_index();
+        if (!__this->auto_connection_counter && bt_last_remote_addr_ok) {
+            memcpy(__this->auto_connection_addr, bt_last_remote_addr, 6);
+        }
+        if (__this->auto_connection_counter || bt_last_remote_addr_ok) {
+            __this->auto_connection_counter = 6000;   /* 4s page + 2s scan */
+            __this->auto_connection_no_rearm = 1;
+            bt_wait_connect_and_phone_connect_switch(0);
+        } else {
+            bt_wait_phone_connect_control(1);
+        }
+        return;
+    }
+
     bt_init_ok_search_index();
 
 #if ((CONFIG_BT_MODE == BT_BQB)||(CONFIG_BT_MODE == BT_PER))
@@ -1468,6 +1579,15 @@ void bt_connection_enable(void)
     bt_wait_connect_and_phone_connect_switch(0);
 #endif
 #endif
+}
+
+static void bt_enable_retry(void *p)
+{
+    u8 wake = __this->enable_retry_wake;
+    (void)p;
+    __this->enable_retry_timer = 0;
+    __this->enable_retry_wake = 0;
+    bt_connection_enable_internal(wake);
 }
 
 /* 配对页/配对按钮：立刻进入可发现+可连接，并取消开机回连搜索，
@@ -1492,10 +1612,11 @@ static void bt_power_off(void *p)
         user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
         user_send_cmd_prepare(USER_CTRL_CONNECTION_CANCEL, 0, NULL);
         user_send_cmd_prepare(USER_CTRL_DISCONNECTION_HCI, 0, NULL);
-        __this->poweroff_timer_id = sys_timeout_add(NULL, bt_power_off, 100);
+        __this->poweroff_timer_id = sys_timeout_add_to_task("app_core",NULL, bt_power_off, 100);
         return;
     }
     __this->poweroff_timer_id = 0;
+    __this->power_off_busy = 1;
     user_send_cmd_prepare(USER_CTRL_POWER_OFF, 0, NULL);
 #ifdef CONFIG_LOW_POWER_ENABLE
     os_time_dly(50);
@@ -1503,6 +1624,7 @@ static void bt_power_off(void *p)
     btctrler_task_close_bredr();
     low_power_hw_unsleep_unlock();
 #endif
+    __this->power_off_busy = 0;
 #if TCFG_BT_SNIFF_ENABLE
     lmp_set_sniff_establish_by_remote(0);
 #endif
@@ -1519,6 +1641,12 @@ void bt_delete_power_off_timer(void)
 //关闭蓝牙
 void bt_connection_disable(void)
 {
+    /* 关蓝牙时取消尚未触发的延后使能（息屏关闭 500ms 内唤醒又立刻关开关的情况） */
+    if (__this->enable_retry_timer) {
+        sys_timeout_del(__this->enable_retry_timer);
+        __this->enable_retry_timer = 0;
+    }
+    __this->enable_retry_wake = 0;
 #if !TCFG_USER_EMITTER_ENABLE
     if (!__this->enable) {
         return;
@@ -1538,7 +1666,7 @@ void bt_connection_disable(void)
     emitter_or_receiver_switch(0);
 #endif
     if (!__this->poweroff_timer_id) {
-        __this->poweroff_timer_id = sys_timeout_add(NULL, bt_power_off, 500);
+        __this->poweroff_timer_id = sys_timeout_add_to_task("app_core",NULL, bt_power_off, 500);
     }
     /* user_send_cmd_prepare(USER_CTRL_INQUIRY_CANCEL, 0, NULL); */
 }
@@ -1666,7 +1794,8 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         /* 连接一建立就开 AVRCP 元数据轮询，不依赖后续 A2DP_MEDIA_START 事件 */
         bt_music_player_time_timer_deal(1);
         /* 连接稳定后自动同步一次电话簿/通话记录（PBAP） */
-        sys_timeout_add(NULL, bt_pbap_autosync_timeout, 2000);
+        s_pbap_auto_retry = 0;
+        sys_timeout_add_to_task("app_core",NULL, bt_pbap_autosync_timeout, 2000);
 #if (TCFG_BD_NUM == 2)
         if (get_current_poweron_memory_search_index(NULL) == 0) {
 #if USER_SUPPORT_DUAL_A2DP_SOURCE
@@ -1678,7 +1807,7 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
 #if TCFG_AUTO_STOP_PAGE_SCAN_TIME
         if (get_total_connect_dev() == 1) {   //当前有一台连接上了
             if (__this->auto_stop_page_scan_timer == 0) {
-                __this->auto_stop_page_scan_timer = sys_timeout_add(NULL, bt_close_page_scan, (TCFG_AUTO_STOP_PAGE_SCAN_TIME * 1000));
+                __this->auto_stop_page_scan_timer = sys_timeout_add_to_task("app_core",NULL, bt_close_page_scan, (TCFG_AUTO_STOP_PAGE_SCAN_TIME * 1000));
             }
         } else {
             if (__this->auto_stop_page_scan_timer) {
@@ -1702,7 +1831,8 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
             bt_music_title[0] = 0;
             bt_music_artist[0] = 0;
             bt_music_album[0] = 0;
-            bt_remote_name[0] = 0;
+            /* 保留 bt_remote_name：息屏/断线后在蓝牙页显示“已配对·未连接”的设备名，
+               而不是只剩一串 MAC；取消配对/恢复出厂时由 UI 清掉 */
             bt_music_total_ms = 0;
             bt_music_pos_ms = 0;
             bt_music_player_time_timer_deal(0);
@@ -1888,7 +2018,7 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
             __this->media_type = bt->value;
             __this->media_play_flag = 0;
             if (!__this->a2dp_drop_frame_timer) {
-                __this->a2dp_drop_frame_timer = sys_timer_add(NULL, a2dp_drop_frame, 100);
+                __this->a2dp_drop_frame_timer = sys_timer_add_to_task("app_core",NULL, a2dp_drop_frame, 100);
             }
             user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
             printf("[BT_MUSIC] A2DP start ignored (channel off)\n");
@@ -1897,7 +2027,7 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
         }
         if (get_bt_connecting_flag()) {
             __this->media_type = bt->value;
-            __this->a2dp_drop_frame_timer = sys_timer_add(NULL, a2dp_drop_frame, 100);
+            __this->a2dp_drop_frame_timer = sys_timer_add_to_task("app_core",NULL, a2dp_drop_frame, 100);
             set_bt_dec_end_handler(a2dp_audio_codec_open);
             break;
         }
@@ -2018,7 +2148,7 @@ static int bt_connction_status_event_handler(struct bt_event *bt)
                 user_send_cmd_prepare(USER_CTRL_HID_DISCONNECT, 0, NULL);
             }
         }
-        sys_timeout_add(NULL, sync_call_volume_timer, 500);
+        sys_timeout_add_to_task("app_core",NULL, sync_call_volume_timer, 500);
         break;
     case BT_STATUS_VOICE_RECOGNITION:
         log_info(" BT_STATUS_VOICE_RECOGNITION:%d", bt->value);
@@ -2166,7 +2296,7 @@ static int bt_hci_event_handler(struct bt_event *bt)
 #if (TCFG_AUTO_STOP_PAGE_SCAN_TIME && TCFG_BD_NUM == 2)
         if (get_total_connect_dev() == 1) {   //当前有一台连接上了
             if (__this->auto_stop_page_scan_timer == 0) {
-                __this->auto_stop_page_scan_timer = sys_timeout_add(NULL, bt_close_page_scan, (TCFG_AUTO_STOP_PAGE_SCAN_TIME * 1000));
+                __this->auto_stop_page_scan_timer = sys_timeout_add_to_task("app_core",NULL, bt_close_page_scan, (TCFG_AUTO_STOP_PAGE_SCAN_TIME * 1000));
             }
         } else {
             if (__this->auto_stop_page_scan_timer) {
@@ -2214,6 +2344,7 @@ static int bt_hci_event_handler(struct bt_event *bt)
                 __this->auto_connection_timer = 0;
             }
             __this->auto_connection_counter = 0;
+            __this->auto_connection_no_rearm = 0;
             bt_wait_phone_connect_control(0);
             user_send_cmd_prepare(USER_CTRL_ALL_SNIFF_EXIT, 0, NULL);
             break;
@@ -2228,7 +2359,7 @@ static int bt_hci_event_handler(struct bt_event *bt)
             log_info(" ERROR_CODE_PIN_OR_KEY_MISSING");
 #if TCFG_USER_EMITTER_ENABLE
             if (__this->emitter_reconnect_flag) {
-                sys_timeout_add(NULL, emitter_auto_connection_deal, 500);
+                sys_timeout_add_to_task("app_core",NULL, emitter_auto_connection_deal, 500);
                 break;
             }
 #endif
@@ -2242,7 +2373,7 @@ static int bt_hci_event_handler(struct bt_event *bt)
 #if (TCFG_AUTO_STOP_PAGE_SCAN_TIME && TCFG_BD_NUM == 2)
             if (get_total_connect_dev() == 1) {   //当前有一台连接上了
                 if (__this->auto_stop_page_scan_timer == 0) {
-                    __this->auto_stop_page_scan_timer = sys_timeout_add(NULL, bt_close_page_scan, (TCFG_AUTO_STOP_PAGE_SCAN_TIME * 1000));
+                    __this->auto_stop_page_scan_timer = sys_timeout_add_to_task("app_core",NULL, bt_close_page_scan, (TCFG_AUTO_STOP_PAGE_SCAN_TIME * 1000));
                 }
             } else {
                 if (__this->auto_stop_page_scan_timer) {
@@ -2266,7 +2397,7 @@ static int bt_hci_event_handler(struct bt_event *bt)
 #endif
 #if TCFG_USER_EMITTER_ENABLE
             if (__this->emitter_reconnect_flag) {
-                sys_timeout_add(NULL, emitter_auto_connection_deal, 500);
+                sys_timeout_add_to_task("app_core",NULL, emitter_auto_connection_deal, 500);
                 break;
             }
 #endif
@@ -2293,7 +2424,7 @@ static int bt_hci_event_handler(struct bt_event *bt)
 #if TCFG_USER_EMITTER_ENABLE
 #if BT_SUPPORT_EMITTER_PAGE_SCAN
             if (__this->emitter_reconnect_flag) {
-                sys_timeout_add(NULL, emitter_auto_connection_deal, 500);
+                sys_timeout_add_to_task("app_core",NULL, emitter_auto_connection_deal, 500);
                 break;
             }
 #endif
@@ -2321,7 +2452,7 @@ static int bt_hci_event_handler(struct bt_event *bt)
                 user_send_cmd_prepare(USER_CTRL_WRITE_CONN_DISABLE, 0, NULL);
                 user_send_cmd_prepare(USER_CTRL_WRITE_SCAN_DISABLE, 0, NULL);
                 memcpy(__this->auto_connection_addr, bt->args, 6);
-                sys_timeout_add(NULL, emitter_auto_connection_deal, 800);
+                sys_timeout_add_to_task("app_core",NULL, emitter_auto_connection_deal, 800);
                 __this->emitter_reconnect_flag = 1;
 #endif
                 break;

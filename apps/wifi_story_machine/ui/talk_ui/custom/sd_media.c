@@ -23,6 +23,7 @@
 #include "server/audio_server.h"
 #include "server/server_core.h"
 #include "syscfg/syscfg_id.h"
+#include "system/spinlock.h"
 #include "sd_media.h"
 #include "../../../bt_ble/bt_text_enc.h"
 #include "zliblite/zlib.h"
@@ -39,6 +40,11 @@
 #define SD_POWER_ON_LEVEL   0
 
 static volatile u8 g_boot_inited;
+static volatile u8 g_sd_power_off;      /* 1=息屏已断电；访问 SD 前需 reprobe 重新上电挂载 */
+static volatile u8 g_reprobe_busy;      /* 防止 UI/唤醒线程并发 reprobe */
+static int8_t      g_sd_last_ready;
+static u32         g_last_reprobe_ms;
+static DEFINE_SPINLOCK(g_sd_state_lock); /* 保护上面断电/reprobe 状态切换（双核并发） */
 
 /* 扫描结果缓存（文件句柄通过 fselect 按序号重新获取，避免路径编码问题） */
 static struct vfscan *g_photo_fs;
@@ -1352,24 +1358,80 @@ void sd_media_boot_init(void)
 
 int sd_media_ready(void)
 {
-    if (!g_boot_inited) return 0;
+    if (!g_boot_inited || g_sd_power_off || g_reprobe_busy) return 0;
     return sdcard_storage_device_ready("sd0") ? 1 : 0;
 }
 
 static void sd_media_drop_scans(void);
 
+int sd_media_is_powered_off(void)
+{
+    return g_sd_power_off ? 1 : 0;
+}
+
+int sd_media_is_reprobe_busy(void)
+{
+    return g_reprobe_busy ? 1 : 0;
+}
+
+/* 1=SD 当前可做文件 IO（已启动、未断电、不在 reprobe 上电/挂载过程中） */
+int sd_media_is_accessible(void)
+{
+    int ok;
+    spin_lock(&g_sd_state_lock);
+    ok = (g_boot_inited && !g_sd_power_off && !g_reprobe_busy) ? 1 : 0;
+    spin_unlock(&g_sd_state_lock);
+    return ok;
+}
+
+/* 息屏省电：停播放 -> 释放扫描句柄 -> 卸载文件系统 -> PA4 拉高断电。
+   唤醒后首次 sd_media_reprobe()/扫描会自动上电并重新挂载。 */
+void sd_media_power_off(void)
+{
+    u8 busy;
+
+    spin_lock(&g_sd_state_lock);
+    busy = (!g_boot_inited || g_sd_power_off || g_reprobe_busy) ? 1 : 0;
+    if (!busy) {
+        g_sd_power_off = 1;     /* 先占位，防止与 reprobe 并发 */
+        g_sd_last_ready = 0;    /* 重新上电后 poll 会报“卡插入”，触发界面刷新 */
+        g_last_reprobe_ms = 0;  /* 唤醒后立即允许 reprobe */
+    }
+    spin_unlock(&g_sd_state_lock);
+    if (busy) return;
+
+    printf("[SD_MEDIA] power off\n");
+    sd_music_release();
+    sd_media_drop_scans();
+    unmount("storage/sd0");
+    gpio_direction_output(SD_POWER_GPIO, 1);   /* PA4 高 = 断电 */
+}
+
 /* 强制重新探测卡：停播放、卸载旧挂载、TF 卡断电再上电、重新 mount 触发
    dev_open -> sdx_init_card。返回 0 成功。带节流避免短时间反复重试。 */
-static u32 g_last_reprobe_ms;
 int sd_media_reprobe(void)
 {
-    u32 now = timer_get_ms();
-    if (g_last_reprobe_ms != 0 && (now - g_last_reprobe_ms) < 1200) {
+    u32 now;
+    int ret;
+    u8 from_power_off;
+
+    spin_lock(&g_sd_state_lock);
+    if (g_reprobe_busy) {
+        spin_unlock(&g_sd_state_lock);
         return -1;
     }
+    now = timer_get_ms();
+    if (g_last_reprobe_ms != 0 && (now - g_last_reprobe_ms) < 1200) {
+        spin_unlock(&g_sd_state_lock);
+        return -1;
+    }
+    g_reprobe_busy = 1;
     g_last_reprobe_ms = now ? now : 1;
+    from_power_off = g_sd_power_off;
+    g_sd_power_off = 0;         /* 由 g_reprobe_busy 继续挡住期间的 SD 访问 */
+    spin_unlock(&g_sd_state_lock);
 
-    printf("[SD_MEDIA] reprobe sd0\n");
+    printf("[SD_MEDIA] reprobe sd0%s\n", from_power_off ? " (from power off)" : "");
     if (sd_music_active()) {
         sd_music_stop();
     }
@@ -1381,7 +1443,10 @@ int sd_media_reprobe(void)
     gpio_direction_output(SD_POWER_GPIO, SD_POWER_ON_LEVEL);
     mdelay(150);
 
-    int ret = sdcard_storage_device_reprobe("sd0");
+    ret = sdcard_storage_device_reprobe("sd0");
+    spin_lock(&g_sd_state_lock);
+    g_reprobe_busy = 0;
+    spin_unlock(&g_sd_state_lock);
     printf("[SD_MEDIA] reprobe ret=%d ready=%d\n", ret, sd_media_ready());
     return (ret == 0) ? 0 : -1;
 }
@@ -2183,6 +2248,17 @@ void sd_music_stop(void)
     g_music_total_sec = 0;
 }
 
+/* 停止并释放 audio_server dec 句柄（息屏/断电/拔卡等真正结束播放时用）。
+   切歌路径仍用 sd_music_stop() 复用同一个 server，避免每首重开。 */
+void sd_music_release(void)
+{
+    sd_music_stop();
+    if (g_dec_server) {
+        server_close(g_dec_server);
+        g_dec_server = NULL;
+    }
+}
+
 static int sd_music_start_file(FILE *f, int idx, const char *disp_name)
 {
     union audio_req req;
@@ -2260,7 +2336,10 @@ static int sd_music_open_index(int idx)
 
 int sd_music_play(int index)
 {
-    if (!sd_media_ready()) return -1;
+    if (!sd_media_ready()) {
+        /* 息屏断电后唤醒：按需重新上电挂载，避免播放按钮直接失败 */
+        if (sd_media_reprobe() != 0) return -1;
+    }
     if (g_music_cnt <= 0) {
         if (sd_media_scan_music() <= 0) return -1;
     }
@@ -2272,7 +2351,9 @@ int sd_music_play(int index)
 int sd_music_play_path(const char *rel_path)
 {
     if (!rel_path || !rel_path[0]) return -1;
-    if (!sd_media_ready()) return -1;
+    if (!sd_media_ready()) {
+        if (sd_media_reprobe() != 0) return -1;
+    }
 
     const char *base = strrchr(rel_path, '/');
     base = base ? (base + 1) : rel_path;
@@ -2447,10 +2528,12 @@ static void sd_media_drop_scans(void)
 
 int sd_media_poll(void)
 {
-    static int8_t last_ready = 0;
-    int ready = sd_media_ready() ? 1 : 0;
-    if (ready == last_ready) return 0;
-    last_ready = (int8_t)ready;
+    int ready;
+
+    if (g_sd_power_off) return 0;
+    ready = sd_media_ready() ? 1 : 0;
+    if (ready == g_sd_last_ready) return 0;
+    g_sd_last_ready = (int8_t)ready;
 
     if (!ready) {
         /* 卡拔出：停播放、释放 vfscan 句柄，重新插入后再重新扫描 */

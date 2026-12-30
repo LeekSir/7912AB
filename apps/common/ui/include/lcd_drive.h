@@ -145,6 +145,8 @@ struct lcd_device {
     void (*LCD_ClearScreen)(u32 color);
     void (*Reset)(void);
     void (*BackLightCtrl)(u8);
+    void (*SleepIn)(void);      /* 息屏：display off + TE off + sleep in */
+    void (*SleepOut)(void);     /* 唤醒：sleep out + display on + TE on */
 };
 
 struct lcd_interface {
@@ -220,6 +222,7 @@ u8 lcd_lvgl_async_supported(void);
 void lcd_lvgl_set_window(u16 xs, u16 xe, u16 ys, u16 ye);
 void lcd_lvgl_write_async(u8 *img, u32 len);
 void lcd_lvgl_wait_done(void);
+int lcd_sleep_control(u8 enter);
 
 #endif
 
