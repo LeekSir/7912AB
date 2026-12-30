@@ -387,11 +387,11 @@
 #define CONFIG_STORY_KWS_LEVEL_LOG              0
 #endif
 /* KWS 唤醒峰值门限（0~32767，取最近 1s 窗口峰值）：
- * 越大越不灵敏、误唤醒越少；远场唤醒差可降到 400/300。 */
-#define CONFIG_STORY_KWS_PEAK_GATE              300
-/* KWS 编码器 ADC 增益（0~100）：100 在近场会削顶（实测日志 peak=32768），
-   70 远场偏小；先取 85 折中，现场可按 [KWS] 10s peak 继续调整。 */
-#define CONFIG_STORY_KWS_MIC_GAIN               85
+ * 越大越不灵敏、误唤醒越少；远场唤醒差可适当降低（静音峰值一般 <200）。 */
+#define CONFIG_STORY_KWS_PEAK_GATE              150
+/* KWS 编码器 ADC 增益（0~100，SDK 映射到模拟 PGA 0~31）：
+ * 远场唤醒需要高信噪比，恢复板级满增益 100（此前 85 折中导致远场灵敏度偏低）。 */
+#define CONFIG_STORY_KWS_MIC_GAIN               100
 #endif
 
 #ifdef CONFIG_ASR_ALGORITHM
