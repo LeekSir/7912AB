@@ -864,7 +864,8 @@ static void grid_tick_start(void);
 static void grid_tick_cb(lv_timer_t * t);
 static void toast_show(const char * txt);
 static void build_ai_screen(void);
-static void ai_close(void);
+static void watch_ui_local_bubble_show(const char *txt, uint32_t ms);
+static void watch_ui_local_bubble_hide(void);static void ai_close(void);
 static void screen_enter_off(void);
 static void screen_music_stop(void);
 static void screen_off_worker_task(void *p);
@@ -12902,6 +12903,7 @@ static void ai_close(void)
 void watch_ui_ai_open(void)
 {
     if(ota_step_busy()) return;     /* OTA 检查/下载期间不进入 AI 对话 */
+    watch_ui_local_bubble_hide();
 
     const uint8_t start_on_open = ai_wake_start;
     ai_wake_start = 0;
@@ -13798,6 +13800,77 @@ void app_wake_word_cmd(int ret)
     }
 }
 
+/* ---- 端侧语音互动气泡（非 AI 页面喊“小杰小杰”时弹出，不跳 AI 对话） ----
+   气泡显示期间 KWS 继续运行：可继续说本地指令词（播放/暂停/音量/上下首）；
+   点气泡才进入云端 AI 对话（“小杰同学”也直接进云端对话）。 */
+static lv_obj_t *local_bubble;
+static lv_obj_t *local_bubble_lbl;
+static lv_timer_t *local_bubble_tmr;
+
+static void local_bubble_hide_cb(lv_timer_t * t)
+{
+    if(t) lv_timer_del(t);
+    local_bubble_tmr = NULL;
+    if(local_bubble) lv_obj_add_flag(local_bubble, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void watch_ui_local_bubble_hide(void)
+{
+    if(local_bubble_tmr) {
+        lv_timer_del(local_bubble_tmr);
+        local_bubble_tmr = NULL;
+    }
+    if(local_bubble) lv_obj_add_flag(local_bubble, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void local_bubble_click_cb(lv_event_t * e)
+{
+    lv_event_stop_bubbling(e);
+    watch_ui_local_bubble_hide();
+    if(ota_step_busy() || power_key_is_user_off()) return;
+    ai_wake_start = 1;
+    watch_ui_ai_open();
+}
+
+static void watch_ui_local_bubble_show(const char *txt, uint32_t ms)
+{
+    if(!txt) return;
+    if(screen_off) return;      /* 息屏时只在后台执行动作，不弹气泡 */
+
+    if(local_bubble == NULL) {
+        local_bubble = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(local_bubble);
+        lv_obj_set_style_bg_color(local_bubble, C_ROW, 0);
+        lv_obj_set_style_bg_opa(local_bubble, LV_OPA_90, 0);
+        lv_obj_set_style_radius(local_bubble, 18, 0);
+        lv_obj_set_style_border_width(local_bubble, 1, 0);
+        lv_obj_set_style_border_color(local_bubble, C_ACCENT, 0);
+        lv_obj_set_style_border_opa(local_bubble, 170, 0);
+        lv_obj_set_style_pad_hor(local_bubble, 12, 0);
+        lv_obj_set_style_pad_ver(local_bubble, 7, 0);
+        lv_obj_clear_flag(local_bubble, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(local_bubble, LV_OBJ_FLAG_CLICKABLE);
+
+        local_bubble_lbl = lv_label_create(local_bubble);
+        lv_obj_set_style_text_font(local_bubble_lbl, &lv_font_music_16, 0);
+        lv_obj_set_style_text_color(local_bubble_lbl, C_WHITE, 0);
+        lv_obj_set_style_text_align(local_bubble_lbl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(local_bubble_lbl, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(local_bubble_lbl, 202);
+        lv_obj_center(local_bubble_lbl);
+        lv_obj_add_event_cb(local_bubble, local_bubble_click_cb, LV_EVENT_CLICKED, NULL);
+        lv_obj_add_flag(local_bubble, LV_OBJ_FLAG_HIDDEN);
+    }
+    label_set_text_if_changed(local_bubble_lbl, txt);
+    lv_obj_set_size(local_bubble, 226, LV_SIZE_CONTENT);
+    lv_obj_align(local_bubble, LV_ALIGN_BOTTOM_MID, 0, -14);
+    lv_obj_clear_flag(local_bubble, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(local_bubble);
+
+    if(local_bubble_tmr) lv_timer_del(local_bubble_tmr);
+    local_bubble_tmr = lv_timer_create(local_bubble_hide_cb, ms, NULL);
+}
+
 static void watch_ui_local_cmd(uint8_t ret)
 {
     const bool call_busy = bt_call_active() || audio_focus_top() == AUDIO_FOCUS_CALL;
@@ -13823,6 +13896,7 @@ static void watch_ui_local_cmd(uint8_t ret)
             music_focus_sync();
             watch_ui_screen_wake();
             music_open();
+            watch_ui_local_bubble_show("播放音乐", 1500);
         } else if(ui_st.src == UI_SRC_BT && bt_on && bt_music_channel_enabled()) {
             /* 蓝牙音频通道已开：直接发 AVRCP PLAY */
             user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PLAY, 0, NULL);
@@ -13836,12 +13910,15 @@ static void watch_ui_local_cmd(uint8_t ret)
             music_focus_sync();
             watch_ui_screen_wake();
             music_open();
+            watch_ui_local_bubble_show("播放音乐", 1500);
         } else if(bt_on) {
             watch_ui_screen_wake();
             music_enter(UI_SRC_BT);     /* 打开蓝牙通道+播放页并 PLAY */
+            watch_ui_local_bubble_show("播放音乐", 1500);
         } else if(sd_media_ready()) {
             watch_ui_screen_wake();
             music_enter(UI_SRC_SD);     /* 有 SD 卡就播 SD 音乐 */
+            watch_ui_local_bubble_show("播放音乐", 1500);
         }
         break;
 
@@ -13852,6 +13929,7 @@ static void watch_ui_local_cmd(uint8_t ret)
             mus_playing = false;
             if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
             music_focus_sync();
+            watch_ui_local_bubble_show("已暂停", 1500);
         } else if(ui_st.src == UI_SRC_BT && bt_on && mus_playing) {
             user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
             mus_cmd_pending = 1;
@@ -13860,6 +13938,7 @@ static void watch_ui_local_cmd(uint8_t ret)
             mus_playing = false;
             if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
             music_focus_sync();
+            watch_ui_local_bubble_show("已暂停", 1500);
         }
         break;
 
@@ -13874,6 +13953,7 @@ static void watch_ui_local_cmd(uint8_t ret)
                                       0, NULL);
                 mus_bt_req_retry = 1;
                 mus_bt_req_schedule(500);
+                watch_ui_local_bubble_show(dir > 0 ? "下一首" : "上一首", 1500);
             } else if(ui_st.src == UI_SRC_SD && sd_music_active()) {
                 int r = (dir > 0) ? sd_music_next() : sd_music_prev();
                 if(r == 0) {
@@ -13884,6 +13964,7 @@ static void watch_ui_local_cmd(uint8_t ret)
                     mus_source_apply();
                     mus_refresh();
                     music_focus_sync();
+                    watch_ui_local_bubble_show(dir > 0 ? "下一首" : "上一首", 1500);
                 }
             }
         }
@@ -13894,14 +13975,15 @@ static void watch_ui_local_cmd(uint8_t ret)
     }
 }
 
-/* jlkws 唤醒词回调（运行在 KWS 任务里）：只置位，不直接碰 LVGL */
+/* jlkws 唤醒词回调（运行在 KWS 任务里）：只置位，不直接碰 LVGL
+   ret=2 小杰小杰 / ret=3 小杰同学 */
+static volatile uint8_t wake_word_ret;
 void app_wake_word_detected(int ret)
 {
 #if CONFIG_STORY_KWS_LEVEL_LOG
     printf("WATCH_UI: wake callback ret=%d\n", ret);
-#else
-    (void)ret;
 #endif
+    wake_word_ret = (uint8_t)ret;
     wake_word_req = 1;
 }
 
@@ -14003,19 +14085,35 @@ static void wake_poll_cb(lv_timer_t * t)
 
     if(act == NULL || act == scr_boot) return;
     if(act == scr_alarm_ring) {
-        /* 闹钟响铃中唤醒：停铃声、退响铃页，直接进入 AI 对话 */
+        /* 闹钟响铃中唤醒：先停铃声、退响铃页 */
         alarm_ring_leave();
+        if(wake_word_ret == 2) {
+            watch_ui_local_bubble_show("我在，请说\n说指令或点我对话", 4000);
+            return;
+        }
         ai_wake_start = 1;
         watch_ui_ai_open();
         return;
     }
-    if(ai_open_pending) return;
 
     if(act == scr_ai) {
         /* 静止等待时唤醒词触发一轮收音（播提示音）；听/思考/回答中忽略 */
         if(ai_real && ai_state == AI_IDLE) ai_request_listen(1);
         return;
     }
+
+    /* 非 AI 页面：
+       - “小杰小杰”(ret=2)：不跳 AI 对话，弹端侧语音气泡；KWS 继续监听本地指令词，
+         可接着说“播放音乐/暂停播放/增大音量/下一首”等；点气泡才进入云端对话
+       - “小杰同学”(ret=3)：直接进入云端 AI 对话 */
+    if(wake_word_ret == 2) {
+#if CONFIG_STORY_KWS_LEVEL_LOG
+        printf("WATCH_UI: wake word -> local bubble (scr=%p)\n", (void *)act);
+#endif
+        watch_ui_local_bubble_show("我在，请说\n说指令或点我对话", 4000);
+        return;
+    }
+    if(ai_open_pending) return;
 
 #if CONFIG_STORY_KWS_LEVEL_LOG
     printf("WATCH_UI: wake word -> ai open (scr=%p)\n", (void *)act);
