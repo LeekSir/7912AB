@@ -13768,6 +13768,114 @@ void watch_ui_wake_word_detected(void)
     wake_word_req = 1;
 }
 
+/* ---- 本地唤醒词模型的内置免唤醒指令词（JLKWS ret 4..10） ----
+   纯端侧执行、不依赖网络：播放音乐/暂停播放/增大音量/减小音量/上一首/下一首。
+   回调运行在 KWS 任务里只置位，真正动作在 wake_poll_cb（LVGL 任务）执行。 */
+static volatile uint8_t wake_cmd_req;
+
+void app_wake_word_cmd(int ret)
+{
+    if(ret >= 4 && ret <= 10) {
+        wake_cmd_req = (uint8_t)ret;
+    }
+}
+
+static void watch_ui_local_cmd(uint8_t ret)
+{
+    const bool call_busy = bt_call_active() || audio_focus_top() == AUDIO_FOCUS_CALL;
+    const bool bt_on = (bt_switch_on && get_total_connect_dev() > 0);
+
+    printf("WATCH_UI: local voice cmd ret=%u\n", (unsigned)ret);
+
+    switch(ret) {
+    case 7:     /* 增大音量 */
+    case 8:     /* 减小音量 */
+        speaker_volume_step(ret == 7 ? 5 : -5);
+        break;
+
+    case 4:     /* 播放音乐 */
+        if(call_busy) break;
+        if(ui_st.src == UI_SRC_SD && sd_music_active()) {
+            /* SD 当前曲目续播 */
+            sd_music_set_playing(1);
+            mus_playing = sd_music_is_playing() ? true : false;
+            if(mus_play_sym) lv_label_set_text(mus_play_sym, mus_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+            mus_source_apply();
+            mus_refresh();
+            music_focus_sync();
+            watch_ui_screen_wake();
+            music_open();
+        } else if(ui_st.src == UI_SRC_BT && bt_on && bt_music_channel_enabled()) {
+            /* 蓝牙音频通道已开：直接发 AVRCP PLAY */
+            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PLAY, 0, NULL);
+            mus_cmd_pending = 1;
+            mus_cmd_target  = 1;
+            mus_cmd_tick    = lv_tick_get();
+            mus_bt_pos_tick = lv_tick_get();
+            mus_bt_req_schedule(350);
+            mus_playing = true;
+            if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PAUSE);
+            music_focus_sync();
+            watch_ui_screen_wake();
+            music_open();
+        } else if(bt_on) {
+            watch_ui_screen_wake();
+            music_enter(UI_SRC_BT);     /* 打开蓝牙通道+播放页并 PLAY */
+        } else if(sd_media_ready()) {
+            watch_ui_screen_wake();
+            music_enter(UI_SRC_SD);     /* 有 SD 卡就播 SD 音乐 */
+        }
+        break;
+
+    case 5:     /* 暂停播放 */
+        if(call_busy) break;
+        if(ui_st.src == UI_SRC_SD && sd_music_active() && sd_music_is_playing()) {
+            sd_music_set_playing(0);
+            mus_playing = false;
+            if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
+            music_focus_sync();
+        } else if(ui_st.src == UI_SRC_BT && bt_on && mus_playing) {
+            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
+            mus_cmd_pending = 1;
+            mus_cmd_target  = 0;
+            mus_cmd_tick    = lv_tick_get();
+            mus_playing = false;
+            if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
+            music_focus_sync();
+        }
+        break;
+
+    case 9:     /* 上一首 */
+    case 10:    /* 下一首 */
+        {
+            int8_t dir = (ret == 10) ? 1 : -1;
+            if(call_busy) break;
+            if(ui_st.src == UI_SRC_BT && bt_on) {
+                user_send_cmd_prepare((dir > 0) ? USER_CTRL_AVCTP_OPID_NEXT
+                                                : USER_CTRL_AVCTP_OPID_PREV,
+                                      0, NULL);
+                mus_bt_req_retry = 1;
+                mus_bt_req_schedule(500);
+            } else if(ui_st.src == UI_SRC_SD && sd_music_active()) {
+                int r = (dir > 0) ? sd_music_next() : sd_music_prev();
+                if(r == 0) {
+                    mus_playing = sd_music_is_playing() ? true : false;
+                    mus_total = sd_music_duration();
+                    mus_pos = sd_music_position();
+                    if(mus_play_sym) lv_label_set_text(mus_play_sym, mus_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+                    mus_source_apply();
+                    mus_refresh();
+                    music_focus_sync();
+                }
+            }
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
 /* jlkws 唤醒词回调（运行在 KWS 任务里）：只置位，不直接碰 LVGL */
 void app_wake_word_detected(int ret)
 {
@@ -13784,6 +13892,15 @@ static void wake_poll_cb(lv_timer_t * t)
     (void)t;
     /* 恢复出厂清理/重启期间不再拉起 AI、KWS 或 WiFi 扫描 */
     if(factory_reset_busy) return;
+
+    /* 本地内置指令词（播放/暂停/音量/上下首）：纯端侧执行，不依赖网络 */
+    if(wake_cmd_req) {
+        uint8_t cmd = wake_cmd_req;
+        wake_cmd_req = 0;
+        if(!ota_step_busy()) {
+            watch_ui_local_cmd(cmd);
+        }
+    }
 
     /* 对话页提示同步 KWS 实际状态：模型没起来时明确显示未就绪，便于现场判断 */
     if(ai_wake_hint) {

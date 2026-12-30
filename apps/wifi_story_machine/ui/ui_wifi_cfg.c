@@ -258,6 +258,10 @@ void app_wake_word_detected(int ret)
     (void)ret;
     wf_wake_req = 1;
 }
+void app_wake_word_cmd(int ret)
+{
+    (void)ret;      /* 旧面板不支持本地指令词 */
+}
 #endif
 #endif
 

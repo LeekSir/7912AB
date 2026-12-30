@@ -15,6 +15,7 @@ int aisp_open(u16 sample_rate);
 void aisp_suspend(void);
 void aisp_resume(void);
 extern void app_wake_word_detected(int ret);
+extern void app_wake_word_cmd(int ret);      /* 本地免唤醒指令词回调（watch_ui） */
 
 extern void aisp_resume(void);
 
@@ -138,10 +139,11 @@ static struct {
 #define __this (&aisp_server)
 
 /* 各词条的模型置信度门限：越小越灵敏（提高远场/小声唤醒率，过大需要靠近大声喊才命中）。
- * 原厂示例 0.5；现场远场唤醒差，整体下调到 0.35（峰值门限仍会过滤静音/底噪误触发）。 */
+ * 唤醒词（小杰小杰/小杰同学）下调到 0.35 提高远场灵敏度；
+ * 内置指令词（播放/暂停/音量/上下首）保持原厂 0.5，避免环境声误触发切歌/暂停。 */
 static const float confidence[8] = {
-    0.35, 0.35, 0.35, 0.35, //小杰小杰，小杰同学，播放音乐，暂停播放
-    0.35, 0.35, 0.35, 0.35, //增大音量，减小音量，上一首, 下一首
+    0.35, 0.35, 0.5, 0.5, //小杰小杰，小杰同学，播放音乐，暂停播放
+    0.5, 0.5, 0.5, 0.5, //增大音量，减小音量，上一首, 下一首
 };
 
 enum {
@@ -477,31 +479,9 @@ static void aisp_task(void *priv)
             }
 #endif
 
-            //add your button event according to ret
-            struct key_event key = {0};
-
-            if (ret == PLAY_MUSIC_EVENT) {
-                key.action = KEY_EVENT_UP;
-                key.value = KEY_LOCAL;
-            } else if (ret == STOP_MUSIC_EVENT) {
-                key.action = KEY_EVENT_HOLD;
-                key.value = KEY_LOCAL;
-            } else if (ret == VOLUME_INC_EVENT) {
-                key.action = KEY_EVENT_CLICK;
-                key.value = KEY_DOWN;
-            } else if (ret == VOLUME_DEC_EVENT) {
-                key.action = KEY_EVENT_CLICK;
-                key.value = KEY_UP;
-            } else if (ret == SONG_PREVIOUS_EVENT) {
-                key.action = KEY_EVENT_LONG;
-                key.value = KEY_UP;
-            } else if (ret == SONG_NEXT_EVENT) {
-                key.action = KEY_EVENT_LONG;
-                key.value = KEY_DOWN;
-            }
-
-            key.type = KEY_EVENT_USER;
-            /* key_event_notify(KEY_EVENT_FROM_USER, &key); */
+            /* 本地内置指令词：播放音乐/暂停播放/增大音量/减小音量/上一首/下一首
+               （4..10）交给 UI 在 LVGL 任务里执行，纯端侧、不依赖网络 */
+            app_wake_word_cmd(ret);
 
 #if (defined CONFIG_SXY_QYAI_ENABLE)
             if (ret == 2) {
