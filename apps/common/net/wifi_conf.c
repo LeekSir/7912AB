@@ -116,7 +116,9 @@ u8 wifi_lowpower_mode = 1;
 u8 wifi_lowpower_mode = 0;
 #endif
 
-u8 wifi_psmode_transfer_statistics_enable = 1;	// 会统计低功耗唤醒后到休眠之前的收发包动作，以确认是否处于正常的保活状态
+/* PSM 周期统计打印（<rx : N> - <tx : M>，无换行）在 Fast_PSP 下每个唤醒周期
+   都刷一次串口，会和其他日志交错/刷屏；功能与 PSM 保活无关，默认关闭。 */
+u8 wifi_psmode_transfer_statistics_enable = 0;	// 会统计低功耗唤醒后到休眠之前的收发包动作，以确认是否处于正常的保活状态
 
 u8 wl_active_wait_interval_count = 0;	// 默认配置不等待
 u16 wl_custom_listen_interval = 10;		// 默认自定义的监听间隔是 10，防止没有 set 这个变量而导致异常

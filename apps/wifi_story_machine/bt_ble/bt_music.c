@@ -925,9 +925,9 @@ static void music_player_time_deal(void *priv)
     if (!(ch & (A2DP_CH | AVCTP_CH))) {
         return;
     }
-    if (BT_STATUS_PLAYING_MUSIC == get_bt_connect_status()) {
-        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_PLAY_TIME, 0, NULL);
-    }
+    /* 播放进度也按固定 800ms 拉取，不依赖 BT_STATUS_PLAYING_MUSIC：
+       状态位偶发滞后时若停止拉取，UI 只能本地外推，进度会漂到曲尾再跳回。 */
+    user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_GET_PLAY_TIME, 0, NULL);
     /* 有些手机切歌后不发 TRACK_CHANGED 通知，或第一次通知丢失：
        每隔一次轮询（1.6s）主动拉一遍歌名/歌手/总时长，保证 UI 及时跟上。 */
     if ((++music_info_poll_cnt & 1) == 0) {
@@ -1016,44 +1016,50 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
            直接赋值会让进度条跳满再恢复，这里忽略异常值 */
         if (time != 0xFFFFFFFFu && time <= 24u * 3600u * 1000u) {
             bt_music_pos_ms = time;
-            u32 player_time_min = time / 1000 / 60;
-            u32 player_time_sec = time / 1000 - (player_time_min * 60);
-            log_debug("muisc time %d:%d->", player_time_min, player_time_sec);
         }
         break;
-    case 1:
+    case 1: {
+        char nb[64];
+        nb[0] = 0;
         if (len > 0) {
-            memcpy(buf, info, len >= sizeof(buf) ? sizeof(buf) - 1 : len);
-            log_debug("bt music title : %s", buf);
-            bt_text_to_utf8(bt_music_title, sizeof(bt_music_title), info,
-                            (len > 256) ? 256 : len);
-        } else {
-            bt_music_title[0] = 0;
+            bt_text_to_utf8(nb, sizeof(nb), info, (len > 256) ? 256 : len);
+        }
+        if (strcmp(nb, bt_music_title) != 0) {
+            if (bt_music_title[0] && nb[0]) {
+                bt_music_pos_ms = 0;    /* 换歌：清掉上一首的位置，等新位置上报 */
+            }
+            strcpy(bt_music_title, nb);
+            log_debug("bt music title : %s", nb);
         }
         deal_type |= BIT(type);
         break;
-    case 2:
+    }
+    case 2: {
+        char nb[64];
+        nb[0] = 0;
         if (len > 0) {
-            memcpy(buf, info, len >= sizeof(buf) ? sizeof(buf) - 1 : len);
-            log_debug("bt music artist : %s", buf);
-            bt_text_to_utf8(bt_music_artist, sizeof(bt_music_artist), info,
-                            (len > 256) ? 256 : len);
-        } else {
-            bt_music_artist[0] = 0;
+            bt_text_to_utf8(nb, sizeof(nb), info, (len > 256) ? 256 : len);
+        }
+        if (strcmp(nb, bt_music_artist) != 0) {
+            strcpy(bt_music_artist, nb);
+            log_debug("bt music artist : %s", nb);
         }
         deal_type |= BIT(type);
         break;
-    case 3:
+    }
+    case 3: {
+        char nb[64];
+        nb[0] = 0;
         if (len > 0) {
-            memcpy(buf, info, len >= sizeof(buf) ? sizeof(buf) - 1 : len);
-            log_debug("bt music album : %s", buf);
-            bt_text_to_utf8(bt_music_album, sizeof(bt_music_album), info,
-                            (len > 256) ? 256 : len);
-        } else {
-            bt_music_album[0] = 0;
+            bt_text_to_utf8(nb, sizeof(nb), info, (len > 256) ? 256 : len);
+        }
+        if (strcmp(nb, bt_music_album) != 0) {
+            strcpy(bt_music_album, nb);
+            log_debug("bt music album : %s", nb);
         }
         deal_type |= BIT(type);
         break;
+    }
     case 4:
         if (len > 0) {
             memcpy(buf, info, 1);
@@ -1094,8 +1100,10 @@ static void user_get_bt_music_info(u8 type, u32 time, u8 *info, u16 len)
             total = (u32)atoi(tbuf);
         }
         if (total != 0xFFFFFFFFu && total <= 24u * 3600u * 1000u) {
+            if (total != bt_music_total_ms) {
+                log_debug("bt music total time : %u ms", total);
+            }
             bt_music_total_ms = total;
-            log_debug("bt music total time : %u ms", total);
         }
         deal_type |= BIT(type);
         deal_type = 0;
@@ -1535,6 +1543,12 @@ static void bt_connection_enable_internal(u8 wake_restore)
 #ifdef CONFIG_LOW_POWER_ENABLE
     low_power_hw_unsleep_lock();
     btctrler_task_init_bredr();
+#if (TCFG_BT_SNIFF_ENABLE == 0)
+    {
+        void lmp_set_sniff_disable(void);
+        lmp_set_sniff_disable();    /* 重新 init_bredr 后再禁用 sniff，防手机侧请求 sniff */
+    }
+#endif
     low_power_hw_unsleep_unlock();
 #endif
     __this->enable = 1;
@@ -1552,13 +1566,17 @@ static void bt_connection_enable_internal(u8 wake_restore)
 
         /* 息屏唤醒回连：先主动 page 已配对手机（之前只开 scan 等手机自己连，
            很多手机不会主动连回来，表现为唤醒后蓝牙一直断开）；page 不成功再
-           开可发现+可连接等手机连。6s 后常开 scan，不再重置 18s 轮次。 */
+           开可发现+可连接等手机连。
+           注意：一次 page 只有 4s，手机偶发不在 page scan（锁屏/忙碌/时序）
+           就会错过后直接变被动等待，iPhone 等手机不会主动连回来。这里按
+           4s page + 2s scan 轮询 5 轮（30s），期间持续主动 page，仍失败才常开
+           scan 等手机连。 */
         bt_init_ok_search_index();
         if (!__this->auto_connection_counter && bt_last_remote_addr_ok) {
             memcpy(__this->auto_connection_addr, bt_last_remote_addr, 6);
         }
         if (__this->auto_connection_counter || bt_last_remote_addr_ok) {
-            __this->auto_connection_counter = 6000;   /* 4s page + 2s scan */
+            __this->auto_connection_counter = 30000;  /* 5 轮：4s page + 2s scan */
             __this->auto_connection_no_rearm = 1;
             bt_wait_connect_and_phone_connect_switch(0);
         } else {
@@ -2346,6 +2364,13 @@ static int bt_hci_event_handler(struct bt_event *bt)
             __this->auto_connection_counter = 0;
             __this->auto_connection_no_rearm = 0;
             bt_wait_phone_connect_control(0);
+#ifdef CONFIG_WIFI_ENABLE
+            /* 回连 page 阶段会把共存表切到 7（给 WiFi 让带宽）；若手机 4s 内
+               快速回连成功，原来的 4s 定时器被取消，table7 会一直残留。
+               WiFi PSM 活跃时 BT 收包会被饿死，约 8s 后 supervision timeout 断链
+               并反复重连。连接建立后恢复均衡模式 0（A2DP 打开解码时再切 6）。 */
+            switch_rf_coexistence_config_table(0);
+#endif
             user_send_cmd_prepare(USER_CTRL_ALL_SNIFF_EXIT, 0, NULL);
             break;
 

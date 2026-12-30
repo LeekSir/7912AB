@@ -730,6 +730,7 @@ int ai_bg_set_gif_data(uint8_t *data, uint32_t size, const char *sd_key)
     }
 
     /* 先校验新 GIF，成功后再替换旧资源，失败不破坏当前背景 */
+    gd_set_bg_color(0, 0, 0);   /* 透明区域按页面黑底合成，避免局部调色板 index0 残影 */
     gd_GIF *gif = gd_open_gif_data(data);
     if (!gif) {
         printf("AI_BG: gif open fail\n");

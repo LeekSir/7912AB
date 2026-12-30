@@ -7705,9 +7705,19 @@ static void mus_bt_sync(void)
         }
     }
 
+    const char * song_title = bt_music_title[0] ? bt_music_title : "蓝牙音乐";
+    static char mus_last_song[64];
+    bool song_changed = (strcmp(mus_last_song, song_title) != 0);
+    if(song_changed) {
+        snprintf(mus_last_song, sizeof(mus_last_song), "%s", song_title);
+        /* 换歌/断开：作废上一首的位置和滑动窗口 */
+        mus_bt_pos_valid = 0;
+        mus_bt_pos_raw = 0;
+        mus_bt_pos_tick = now;
+        mus_bt_disp_pos = -1;
+    }
     if(mus_song_lbl) {
-        label_set_text_if_changed(mus_song_lbl,
-                                  bt_music_title[0] ? bt_music_title : "蓝牙音乐");
+        label_set_text_if_changed(mus_song_lbl, song_title);
     }
     if(mus_artist) {
         char abuf[64];
@@ -7723,16 +7733,41 @@ static void mus_bt_sync(void)
 
     int32_t total_s = (bt_music_total_ms >= 1000) ? (int32_t)(bt_music_total_ms / 1000) : 0;
     if(total_s != mus_total) {
-        mus_total = total_s;
-        mus_bt_disp_pos = -1;
+        /* 连接期间偶发拿到 0（属性未就绪）不把总时长清 0，否则进度条会瞬间归零 */
+        if(total_s > 0 || get_total_connect_dev() == 0) {
+            mus_total = total_s;
+            mus_bt_disp_pos = -1;
+        }
     }
 
     /* AVRCP 上报的位置 + 两次上报间隔本地外推，进度条/时间每秒平滑推进，
        不再等 800ms 轮询 + 500ms UI 轮询叠加造成的 1~2 秒跳变 */
     bool accept_pos = true;
-    if(mus_total > 0 && bt_music_pos_ms > (uint32_t)mus_total * 1000U + 2000U) {
+    uint32_t total_ms = (mus_total > 0) ? (uint32_t)mus_total * 1000U : 0;
+    if(total_ms > 0 && bt_music_pos_ms > total_ms + 2000U) {
         /* 手机偶尔回 0xFFFFFFFF/旧曲目位置等异常值：不要把它钳到满格，直接忽略本次上报 */
         accept_pos = false;
+    }
+    if(accept_pos && mus_bt_pos_valid && playing && !song_changed &&
+       bt_music_pos_ms != mus_bt_pos_raw) {
+        /* 正常播放时新上报应接近本地外推；跳变过大（偶发回总时长/0/旧位置）
+           需要连续两次一致才接受，避免进度条闪到末尾或跳回开头 */
+        static uint32_t jump_val;
+        static uint8_t  jump_cnt;
+        uint32_t expect = mus_bt_pos_raw + (uint32_t)(now - mus_bt_pos_tick);
+        int32_t  diff = (int32_t)(bt_music_pos_ms - expect);
+        if(diff > 5000 || diff < -5000) {
+            int32_t jd = (int32_t)(bt_music_pos_ms - jump_val);
+            if(jump_cnt > 0 && jd > -3000 && jd < 3000) {
+                if(jump_cnt < 2) jump_cnt++;
+            } else {
+                jump_val = bt_music_pos_ms;
+                jump_cnt = 1;
+            }
+            if(jump_cnt < 2) accept_pos = false;
+        } else {
+            jump_cnt = 0;
+        }
     }
     if(accept_pos && (!mus_bt_pos_valid || bt_music_pos_ms != mus_bt_pos_raw)) {
         mus_bt_pos_raw = bt_music_pos_ms;
@@ -7743,7 +7778,7 @@ static void mus_bt_sync(void)
     if(playing && mus_bt_pos_valid) {
         pos_ms += (uint32_t)(now - mus_bt_pos_tick);
     }
-    if(mus_total > 0 && pos_ms > (uint32_t)mus_total * 1000U) {
+    if(total_ms > 0 && pos_ms > total_ms) {
         if(!accept_pos) {
             /* 位置上报仍停留在旧曲目/异常值：先归零等手机回报新曲目位置，
                不要钳到满格，避免切歌/暂停瞬间进度条闪满 */
@@ -7753,7 +7788,7 @@ static void mus_bt_sync(void)
             pos_ms = 0;
         } else {
             /* 正常播放到曲尾：停在末尾 */
-            pos_ms = (uint32_t)mus_total * 1000U;
+            pos_ms = total_ms;
         }
     }
     int32_t pos_s = (int32_t)(pos_ms / 1000);

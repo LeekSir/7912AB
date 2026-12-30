@@ -38,6 +38,18 @@ static void draw_letter_subpx(lv_draw_ctx_t *draw_ctx, const lv_draw_label_dsc_t
 /**********************
  *  STATIC VARIABLES
  **********************/
+/* 缺失字形告警去重：滚动歌名等每帧重绘时，同一个缺字只报一次，避免刷爆串口 */
+static uint32_t glyph_warn_seen[16];
+static uint8_t glyph_warn_idx;
+
+static int glyph_warn_should_print(uint32_t letter)
+{
+    for(int i = 0; i < 16; i++) {
+        if(glyph_warn_seen[i] == letter) return 0;
+    }
+    glyph_warn_seen[glyph_warn_idx++ & 0x0F] = letter;
+    return 1;
+}
 
 /**********************
  *  GLOBAL VARIABLES
@@ -102,7 +114,9 @@ void lv_draw_sw_letter(lv_draw_ctx_t *draw_ctx, const lv_draw_label_dsc_t *dsc, 
         if (letter >= 0x20 &&
             letter != 0xf8ff && /*LV_SYMBOL_DUMMY*/
             letter != 0x200c) { /*ZERO WIDTH NON-JOINER*/
-            LV_LOG_WARN("lv_draw_letter: glyph dsc. not found for U+%" LV_PRIX32, letter);
+            if(glyph_warn_should_print(letter)) {
+                LV_LOG_WARN("lv_draw_letter: glyph dsc. not found for U+%" LV_PRIX32, letter);
+            }
 
 #if LV_USE_FONT_PLACEHOLDER
             /* draw placeholder */

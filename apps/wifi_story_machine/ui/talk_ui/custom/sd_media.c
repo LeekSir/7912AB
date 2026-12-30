@@ -1299,6 +1299,7 @@ static int decode_gif_fp(FILE *fp, const u8 *pre, int pre_len, lv_color_t *dst, 
         return -3;
     }
 
+    gd_set_bg_color(0, 0, 0);   /* 透明区域按页面黑底合成（与背景播放一致） */
     gd_GIF *gif = gd_open_gif_data(in);
     if (!gif) {
         printf("[SD_IMG] gif open fail\n");

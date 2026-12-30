@@ -23,6 +23,17 @@ typedef struct Table {
     Entry *entries;
 } Table;
 
+static uint8_t gif_fixed_bg[3] = {0, 0, 0};
+static bool gif_fixed_bg_en;
+
+void gd_set_bg_color(uint8_t r, uint8_t g, uint8_t b)
+{
+    gif_fixed_bg[0] = r;
+    gif_fixed_bg[1] = g;
+    gif_fixed_bg[2] = b;
+    gif_fixed_bg_en = true;
+}
+
 static gd_GIF   *gif_open(gd_GIF *gif);
 static bool f_gif_open(gd_GIF *gif, const void *path, bool is_file);
 static void f_gif_read(gd_GIF *gif, void *buf, size_t len);
@@ -146,7 +157,7 @@ static gd_GIF *gif_open(gd_GIF *gif_base)
     if (gif->bgindex) {
         memset(gif->frame, gif->bgindex, gif->width * gif->height);
     }
-    bgcolor = &gif->palette->colors[gif->bgindex * 3];
+    bgcolor = gif_fixed_bg_en ? gif_fixed_bg : &gif->palette->colors[gif->bgindex * 3];
 
     for (i = 0; i < gif->width * gif->height; i++) {
 #if LV_COLOR_DEPTH == 32
@@ -527,13 +538,58 @@ read_image(gd_GIF *gif)
     return read_image_data(gif, interlace);
 }
 
+#if LV_COLOR_DEPTH == 16
+/* 4x4 Bayer 有序抖动：GIF 8bit 调色板里的平滑渐变直接截断到 RGB565
+ * 会出现一圈一圈的色带/涟漪（尤其暗部背景渐变 + 屏幕 60% 亮度遮罩），
+ * 按屏幕坐标做固定图案抖动，把相邻 565 色阶打散。图案固定不随帧变，
+ * 动画时不会闪烁。 */
+static const uint8_t gd_bayer4[16] = {
+    0,  8,  2,  10,
+    12, 4,  14, 6,
+    3,  11, 1,  9,
+    15, 7,  13, 5,
+};
+static uint16_t gd_dither_lut[256 * 16];
+
+static void gd_build_dither_lut(gd_Palette *pal)
+{
+    int psz = pal->size;
+    if (psz <= 0 || psz > 256) psz = 256;
+    for (int pi = 0; pi < 256; pi++) {
+        int sp = (pi < psz) ? pi : 0;
+        uint8_t r = pal->colors[sp * 3 + 0];
+        uint8_t g = pal->colors[sp * 3 + 1];
+        uint8_t b = pal->colors[sp * 3 + 2];
+        for (int t = 0; t < 16; t++) {
+            int bv = gd_bayer4[t];
+            int ro = bv >> 1;       /* 5bit 步长 8：抖动偏移 0..7 */
+            int go = bv >> 2;       /* 6bit 步长 4：抖动偏移 0..3 */
+            int r5 = (r + ro) >> 3;
+            int g6 = (g + go) >> 2;
+            int b5 = (b + ro) >> 3;
+            if (r5 > 31) r5 = 31;
+            if (g6 > 63) g6 = 63;
+            if (b5 > 31) b5 = 31;
+            lv_color_t c = lv_color_make((uint8_t)(r5 << 3),
+                                         (uint8_t)(g6 << 2),
+                                         (uint8_t)(b5 << 3));
+            gd_dither_lut[(pi << 4) | t] = c.full;
+        }
+    }
+}
+#endif
+
 static void
 render_frame_rect(gd_GIF *gif, uint8_t *buffer)
 {
     int i, j, k;
     uint8_t index, *color;
+#if LV_COLOR_DEPTH == 16
+    gd_build_dither_lut(gif->palette);
+#endif
     i = gif->fy * gif->width + gif->fx;
     for (j = 0; j < gif->fh; j++) {
+        int y = gif->fy + j;
         for (k = 0; k < gif->fw; k++) {
             index = gif->frame[(gif->fy + j) * gif->width + gif->fx + k];
             color = &gif->palette->colors[index * 3];
@@ -544,9 +600,11 @@ render_frame_rect(gd_GIF *gif, uint8_t *buffer)
                 buffer[(i + k) * 4 + 2] = *(color + 0);
                 buffer[(i + k) * 4 + 3] = 0xFF;
 #elif LV_COLOR_DEPTH == 16
-                lv_color_t c = lv_color_make(*(color + 0), *(color + 1), *(color + 2));
-                buffer[(i + k) * 3 + 0] = c.full & 0xff;
-                buffer[(i + k) * 3 + 1] = (c.full >> 8) & 0xff;
+                int x = gif->fx + k;
+                uint8_t t = (uint8_t)(((y & 3) << 2) | (x & 3));
+                uint16_t full = gd_dither_lut[((uint16_t)index << 4) | t];
+                buffer[(i + k) * 3 + 0] = full & 0xff;
+                buffer[(i + k) * 3 + 1] = (full >> 8) & 0xff;
                 buffer[(i + k) * 3 + 2] = 0xff;
 #elif LV_COLOR_DEPTH == 8
                 lv_color_t c = lv_color_make(*(color + 0), *(color + 1), *(color + 2));
@@ -570,7 +628,15 @@ dispose(gd_GIF *gif)
     uint8_t *bgcolor;
     switch (gif->gce.disposal) {
     case 2: /* Restore to background color. */
-        bgcolor = &gif->palette->colors[gif->bgindex * 3];
+        if (gif_fixed_bg_en && gif->gce.transparency) {
+            /* 透明帧的 disposal=2 应恢复成透明（显示页面背景）；
+               局部调色板的 index0 不一定是背景色，不能拿来填矩形，
+               否则会留下彩色方块/条纹。 */
+            bgcolor = gif_fixed_bg;
+        } else {
+            bgcolor = gif_fixed_bg_en ? gif_fixed_bg
+                                      : &gif->palette->colors[gif->bgindex * 3];
+        }
 
         uint8_t opa = 0xff;
         if (gif->gce.transparency) {

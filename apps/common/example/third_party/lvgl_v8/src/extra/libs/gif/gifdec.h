@@ -51,6 +51,10 @@ gd_GIF *gd_open_gif_data(const void *data);
 
 void gd_render_frame(gd_GIF *gif, uint8_t *buffer);
 
+/* 透明像素(disposal=2 / 透明背景)统一填充成指定颜色。
+   不设置时沿用 GIF 头里的 background color index（用局部调色板时不可靠）。 */
+void gd_set_bg_color(uint8_t r, uint8_t g, uint8_t b);
+
 int gd_get_frame(gd_GIF *gif);
 void gd_rewind(gd_GIF *gif);
 void gd_close_gif(gd_GIF *gif);

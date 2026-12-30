@@ -1636,6 +1636,53 @@ static int utf16_to_utf8_buf(u8 *dst, int cap, const u8 *src, int len, int be)
     return n;
 }
 
+/* 去掉 LVGL 字体画不出来的字符：非 BMP（emoji 等 4 字节 UTF-8）、
+ * 变体选择符 FE0F/FE0E、零宽连接符 200D/200C/200B。
+ * 手机歌名里经常带 emoji（如《转弯》...🌾），保留会让 LVGL 每帧重绘都
+ * 报 glyph not found 并画占位框，还会刷爆串口。 */
+static void utf8_strip_unsupported(char *s)
+{
+    if (s == NULL) return;
+    u8 *r = (u8 *)s;
+    u8 *w = (u8 *)s;
+    while (*r) {
+        u8 c = *r;
+        if (c < 0x80) {
+            *w++ = *r++;
+            continue;
+        }
+        int len;
+        if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        else { r++; continue; }     /* 非法首字节：丢弃 */
+
+        int ok = 1;
+        for (int i = 1; i < len; i++) {
+            if ((r[i] & 0xC0) != 0x80) { ok = 0; break; }
+        }
+        if (!ok) { r++; continue; }
+
+        int drop = 0;
+        if (len == 4) {
+            drop = 1;               /* U+10000 以上（emoji）：字体不含 */
+        } else if (len == 3) {
+            u32 cp = ((u32)(r[0] & 0x0F) << 12) |
+                     ((u32)(r[1] & 0x3F) << 6) |
+                     (u32)(r[2] & 0x3F);
+            if (cp == 0xFE0F || cp == 0xFE0E ||
+                cp == 0x200D || cp == 0x200C || cp == 0x200B) {
+                drop = 1;
+            }
+        }
+        if (!drop) {
+            for (int i = 0; i < len; i++) *w++ = r[i];
+        }
+        r += len;
+    }
+    *w = 0;
+}
+
 /* Normalize BT metadata bytes into a NUL-terminated UTF-8 string.
  * Some phones report AVRCP text in GBK/CP936 or UTF-16 instead of UTF-8;
  * LVGL only understands UTF-8, so convert before handing strings to the UI. */
@@ -1660,12 +1707,14 @@ void bt_text_to_utf8(char *dst, int dst_size, const u8 *src, int src_len)
         }
         memcpy(dst, src, n);
         dst[n] = 0;
+        utf8_strip_unsupported(dst);
         return;
     }
 
     int utf16 = utf16_detect(src, len);
     if (utf16) {
         utf16_to_utf8_buf((u8 *)dst, dst_size - 1, src, len, utf16);
+        utf8_strip_unsupported(dst);
         return;
     }
 
@@ -1703,4 +1752,5 @@ void bt_gbk_to_utf8(char *dst, int dst_size, const u8 *src, int src_len)
         }
     }
     dst[n] = 0;
+    utf8_strip_unsupported(dst);
 }
