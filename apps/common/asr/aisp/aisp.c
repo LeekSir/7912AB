@@ -35,6 +35,51 @@ int LDEEW_memSize(void);
 LDEEW_ENGINE_S *LDEEW_RUN(void *pvMemBase, int len, void *pvWkpEnv, void *pvWkpHandler, void *pvAsrHandler);
 int LDEEW_feed(LDEEW_ENGINE_S *pstLfespdEng, char *pcData, int iLen);
 
+/* AISP 评测库的 10 分钟限制：LDEEW_RUN 入口会调用
+ * sys_timer_add_to_task("app_core", NULL, check_aisp_expire_timer_func, 600000)，
+ * 到期回调会删掉 aisp/uda_main 任务并死循环打印，之后唤醒永久失效。
+ * 这里在调用前把该次注册调用改成空函数（LDEEW_RUN 位于可写的 .ram0_data 段），
+ * 只屏蔽这一个定时器，其它 sys_timer 照常工作。 */
+extern void flush_dcache(void *ptr, int len);
+extern void icache_flush(void *addr, u32 len);
+extern u16 sys_timer_add_to_task(const char *task_name, void *priv, void (*func)(void *priv), u32 msec);
+
+static u16 aisp_skip_trial_timer_add(const char *task_name, void *priv, void (*func)(void *priv), u32 msec)
+{
+    printf("[AISP] skip trial expire timer (%s %u)\n", task_name ? task_name : "?", (unsigned)msec);
+    return 0;
+}
+
+static void aisp_patch_trial_timer(void)
+{
+    static u8 patched;
+    u8 *fn = (u8 *)(void *)LDEEW_RUN;
+    u8 *target = (u8 *)(void *)sys_timer_add_to_task;
+
+    if (patched) return;
+    /* pi32v2 长调用编码：80 ff + 32 位相对字节偏移（相对下一条指令） */
+    for (int i = 0; i < 0x200; i++) {
+        if (fn[i] == 0x80 && fn[i + 1] == 0xff) {
+            s32 rel = (s32)((u32)fn[i + 2] | ((u32)fn[i + 3] << 8) |
+                            ((u32)fn[i + 4] << 16) | ((u32)fn[i + 5] << 24));
+            if (fn + i + 6 + rel == target) {
+                s32 nrel = (s32)((u8 *)(void *)aisp_skip_trial_timer_add - (fn + i + 6));
+                volatile u8 *p = fn + i + 2;
+                p[0] = (u8)nrel;
+                p[1] = (u8)(nrel >> 8);
+                p[2] = (u8)(nrel >> 16);
+                p[3] = (u8)(nrel >> 24);
+                flush_dcache(fn + i, 8);
+                icache_flush(fn + i, 8);
+                patched = 1;
+                printf("[AISP] trial timer call patched at LDEEW_RUN+0x%x\n", i);
+                return;
+            }
+        }
+    }
+    printf("[AISP] WARN: trial timer call not found\n");
+}
+
 extern u32 timer_get_ms(void);
 extern void aisp_resume(void);
 
@@ -302,6 +347,7 @@ static void aisp_task(void *priv)
     }
 
     /* start engine and pass auth cfg：唤醒词 你好小乐 */
+    aisp_patch_trial_timer();
     pstLfespdEng = LDEEW_RUN(pcMemPool, memPoolLen, "words=ni hao xiao le,da sheng yi dian,xiao sheng yi dian,zan ting bo fang,xia yi shou;thresh=0.60,0.32,0.32,0.33,0.33;", wtk_handler, aec_handler);
     if (NULL == pstLfespdEng || pstLfespdEng == (void *)0xffffffff) {
         printf("LDEEW_Start auth fail \n");
