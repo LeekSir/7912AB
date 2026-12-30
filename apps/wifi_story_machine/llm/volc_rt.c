@@ -442,9 +442,12 @@ static int vr_mic_fwrite(void *file, void *data, u32 len)
     }
 
     if (vr_monitor) {
+        /* 只在“思考中”（无播放、无回声）允许语音打断；
+           回答播放中不做能量打断：没有 AEC 时喇叭回声会把 TTS 自己判成用户说话，
+           触发 response.cancel → 重新收音 → 再次提问的死循环（表现为思考/在听反复切换）。
+           播放中打断统一走点屏（story_voice_interrupt）。 */
         if (sv_barge_mon_feed(&vr_mon, peak, vr_play_peak,
-                              vr_state == VOLC_RT_STATE_THINKING ||
-                              vr_state == VOLC_RT_STATE_SPEAKING,
+                              vr_state == VOLC_RT_STATE_THINKING,
                               VR_MIC_FRAME_MS)) {
             vr_barge = 1;
         }
@@ -1155,8 +1158,8 @@ static void vr_run_loop(void)
 
         if (vr_state == VOLC_RT_STATE_LISTEN) {
             vr_mic_pump();
-        } else if (vr_state == VOLC_RT_STATE_THINKING || vr_state == VOLC_RT_STATE_SPEAKING) {
-            /* 思考/回答期间：麦克风编码器保持打开做打断监听；PCM 按需打开 */
+        } else if (vr_state == VOLC_RT_STATE_THINKING) {
+            /* 思考期间：麦克风保持打开做语音打断监听（此时无播放、无回声）；PCM 按需打开 */
             if (vr_enc_server && !vr_monitor) {
                 vr_monitor = 1;
                 vr_mon_reset();
@@ -1165,6 +1168,15 @@ static void vr_run_loop(void)
             }
             if (!vr_pcm) {
                 vr_pcm = vr_pcm_open();
+            }
+        } else if (vr_state == VOLC_RT_STATE_SPEAKING) {
+            /* 回答播放中：关闭监听麦克风，避免喇叭回声误触发打断（打断用点屏） */
+            if (!vr_pcm) {
+                vr_pcm = vr_pcm_open();
+            }
+            if (vr_enc_server && !vr_beeping) {
+                vr_monitor = 0;
+                vr_mic_close();
             }
         } else if (vr_enc_server && !vr_beeping) {
             /* 空闲（READY 等）：关掉监听麦克风，把 MIC0 让给本地 KWS */

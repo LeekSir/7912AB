@@ -443,9 +443,12 @@ static int qw_mic_fwrite(void *file, void *data, u32 len)
     }
 
     if (qw_monitor) {
+        /* 只在“思考中”（无播放、无回声）允许语音打断；
+           回答播放中不做能量打断：没有 AEC 时喇叭回声会把 TTS 自己判成用户说话，
+           触发 response.cancel → 重新收音 → 再次提问的死循环（表现为思考/在听反复切换）。
+           播放中打断统一走点屏（story_voice_interrupt）。 */
         if (sv_barge_mon_feed(&qw_mon, peak, qw_play_peak,
-                              qw_state == QWEN_RT_STATE_THINKING ||
-                              qw_state == QWEN_RT_STATE_SPEAKING,
+                              qw_state == QWEN_RT_STATE_THINKING,
                               QW_MIC_FRAME_MS)) {
             qw_barge = 1;
         }
@@ -1167,8 +1170,8 @@ static void qw_run_loop(void)
 
         if (qw_state == QWEN_RT_STATE_LISTEN) {
             qw_mic_pump();
-        } else if (qw_state == QWEN_RT_STATE_THINKING || qw_state == QWEN_RT_STATE_SPEAKING) {
-            /* 思考/回答期间：麦克风编码器保持打开做打断监听；PCM 按需打开 */
+        } else if (qw_state == QWEN_RT_STATE_THINKING) {
+            /* 思考期间：麦克风保持打开做语音打断监听（此时无播放、无回声）；PCM 按需打开 */
             if (qw_enc_server && !qw_monitor) {
                 qw_monitor = 1;
                 qw_mon_reset();
@@ -1177,6 +1180,15 @@ static void qw_run_loop(void)
             }
             if (!qw_pcm) {
                 qw_pcm = qw_pcm_open();
+            }
+        } else if (qw_state == QWEN_RT_STATE_SPEAKING) {
+            /* 回答播放中：关闭监听麦克风，避免喇叭回声误触发打断（打断用点屏） */
+            if (!qw_pcm) {
+                qw_pcm = qw_pcm_open();
+            }
+            if (qw_enc_server && !qw_beeping) {
+                qw_monitor = 0;
+                qw_mic_close();
             }
         } else if (qw_enc_server && !qw_beeping) {
             /* 空闲（READY 等）：关掉监听麦克风，把 MIC0 让给本地 KWS */
