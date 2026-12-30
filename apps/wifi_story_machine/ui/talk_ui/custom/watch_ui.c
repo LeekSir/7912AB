@@ -857,6 +857,7 @@ void watch_ui_ai_open(void);
 static void bright_apply(void);
 static uint8_t bright_pct(void);
 static void cc_sync_state(void);
+static void cc_bright_refresh(void);
 void watch_ui_volume_changed(void);
 #if WATCH_SHOT
 static void wshot_cb(lv_timer_t * t);
@@ -1243,6 +1244,163 @@ static void bright_apply(void)
 
     /* 让 GIF 背景的反向抖动适配当前遮罩 alpha，避免 60% 调光后出现色带 */
     ai_bg_set_dim_opa((uint8_t)opa);
+}
+
+/* ---------- 亮度浮层（进度条 + 步进按钮） ---------- */
+static lv_obj_t *  bri_ovl;
+static lv_obj_t *  bri_slider;
+static lv_obj_t *  bri_val_lbl;
+static lv_timer_t *bri_ovl_tmr;
+static uint8_t     bri_ovl_syncing;
+static uint8_t     bri_ovl_pressing;
+
+static void bright_set_level(uint8_t level)
+{
+    if(level >= BRIGHT_LEVEL_CNT) level = BRIGHT_LEVEL_CNT - 1;
+    if(bright_level == level) return;
+    bright_level = level;
+    bright_apply();
+    settings_value_refresh();
+    cc_bright_refresh();
+}
+
+static void bri_ovl_hide_cb(lv_timer_t * t)
+{
+    lv_timer_del(t);
+    bri_ovl_tmr = NULL;
+    if(bri_ovl && !bri_ovl_pressing) {
+        lv_obj_add_flag(bri_ovl, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void bri_ovl_restart_timer(void)
+{
+    if(bri_ovl_tmr) lv_timer_del(bri_ovl_tmr);
+    bri_ovl_tmr = lv_timer_create(bri_ovl_hide_cb, 2500, NULL);
+}
+
+static void bri_ovl_sync_label(void)
+{
+    if(bri_val_lbl) {
+        lv_label_set_text_fmt(bri_val_lbl, "亮度 %u%%", (unsigned)bright_pct());
+    }
+    if(bri_slider) {
+        bri_ovl_syncing = 1;
+        lv_slider_set_value(bri_slider, bright_level, LV_ANIM_OFF);
+        bri_ovl_syncing = 0;
+    }
+}
+
+static void bri_slider_cb(lv_event_t * e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+
+    if(code == LV_EVENT_PRESSED) {
+        bri_ovl_pressing = 1;
+        if(bri_ovl_tmr) { lv_timer_del(bri_ovl_tmr); bri_ovl_tmr = NULL; }
+        return;
+    }
+    if(code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        bri_ovl_pressing = 0;
+        bri_ovl_restart_timer();
+        return;
+    }
+    if(code == LV_EVENT_VALUE_CHANGED) {
+        if(bri_ovl_syncing) return;
+        bright_set_level((uint8_t)lv_slider_get_value(bri_slider));
+        if(bri_val_lbl) {
+            lv_label_set_text_fmt(bri_val_lbl, "亮度 %u%%", (unsigned)bright_pct());
+        }
+        bri_ovl_restart_timer();
+    }
+}
+
+static void bri_btn_cb(lv_event_t * e)
+{
+    int delta = (int)(intptr_t)lv_event_get_user_data(e);
+    int32_t lv = (int32_t)bright_level + delta;
+
+    if(lv < 0) lv = 0;
+    if(lv >= BRIGHT_LEVEL_CNT) lv = BRIGHT_LEVEL_CNT - 1;
+    bright_set_level((uint8_t)lv);
+    bri_ovl_sync_label();
+    bri_ovl_restart_timer();
+}
+
+static lv_obj_t * bri_btn_create(lv_obj_t * parent, lv_coord_t x, const char * sym, int delta)
+{
+    lv_obj_t * b = lv_obj_create(parent);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_size(b, 28, 28);
+    lv_obj_set_pos(b, x, 30);
+    lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(b, UI_HL, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(b, UI_ACCENT, LV_STATE_PRESSED);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(b, 6);
+    lv_obj_add_event_cb(b, bri_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)delta);
+
+    lv_obj_t * l = lv_label_create(b);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(l, UI_TEXT, 0);
+    lv_label_set_text(l, sym);
+    lv_obj_center(l);
+    return b;
+}
+
+/* 亮度调节浮层：进度条 + 步进按钮，替代原来的单键循环档位 */
+static void brightness_overlay_show(void)
+{
+    if(bri_ovl == NULL) {
+        bri_ovl = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(bri_ovl);
+        lv_obj_set_size(bri_ovl, 208, 64);
+        lv_obj_align(bri_ovl, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_style_bg_color(bri_ovl, UI_CARD, 0);
+        lv_obj_set_style_bg_opa(bri_ovl, LV_OPA_80, 0);
+        lv_obj_set_style_radius(bri_ovl, 20, 0);
+        lv_obj_set_style_border_width(bri_ovl, 1, 0);
+        lv_obj_set_style_border_color(bri_ovl, UI_HL, 0);
+        lv_obj_set_style_border_opa(bri_ovl, 255, 0);
+        lv_obj_clear_flag(bri_ovl, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(bri_ovl, LV_OBJ_FLAG_CLICKABLE);
+
+        bri_val_lbl = lv_label_create(bri_ovl);
+        lv_obj_set_style_text_font(bri_val_lbl, &lv_font_watch_14, 0);
+        lv_obj_set_style_text_color(bri_val_lbl, UI_TEXT, 0);
+        lv_label_set_text(bri_val_lbl, "亮度 60%");
+        lv_obj_align(bri_val_lbl, LV_ALIGN_TOP_MID, 0, 5);
+
+        bri_btn_create(bri_ovl, 8, LV_SYMBOL_MINUS, -1);
+
+        bri_slider = lv_slider_create(bri_ovl);
+        lv_obj_set_size(bri_slider, 120, 12);
+        lv_obj_set_pos(bri_slider, 44, 38);
+        lv_slider_set_range(bri_slider, 0, BRIGHT_LEVEL_CNT - 1);
+        lv_obj_set_style_bg_color(bri_slider, UI_HL, LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(bri_slider, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_radius(bri_slider, 6, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(bri_slider, UI_TEXT, LV_PART_INDICATOR);
+        lv_obj_set_style_bg_opa(bri_slider, LV_OPA_COVER, LV_PART_INDICATOR);
+        lv_obj_set_style_radius(bri_slider, 6, LV_PART_INDICATOR);
+        lv_obj_set_style_bg_color(bri_slider, UI_TEXT, LV_PART_KNOB);
+        lv_obj_set_style_bg_opa(bri_slider, LV_OPA_COVER, LV_PART_KNOB);
+        lv_obj_set_style_pad_all(bri_slider, 0, LV_PART_KNOB);
+        lv_obj_set_ext_click_area(bri_slider, 10);
+        lv_obj_add_event_cb(bri_slider, bri_slider_cb, LV_EVENT_ALL, NULL);
+
+        bri_btn_create(bri_ovl, 172, LV_SYMBOL_PLUS, 1);
+        lv_obj_add_flag(bri_ovl, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    bri_ovl_sync_label();
+    lv_obj_clear_flag(bri_ovl, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(bri_ovl);
+    if(!bri_ovl_pressing) {
+        bri_ovl_restart_timer();
+    }
 }
 
 /**********************
@@ -3493,15 +3651,8 @@ static void setting_item_cb(lv_event_t * e)
         speaker_statusbar_refresh();
         toast_show(ui_st.mic_muted ? "麦克风已关闭" : "麦克风已开启");
         break;
-    case 6:      /* 亮度：10%~100% 共 10 挡循环，软件遮罩真实生效 */
-        bright_level = (uint8_t)((bright_level + 1) % BRIGHT_LEVEL_CNT);
-        bright_apply();
-        settings_value_refresh();
-        {
-            char tbuf[24];
-            lv_snprintf(tbuf, sizeof(tbuf), "亮度 %u%%", (unsigned)bright_pct());
-            toast_show(tbuf);
-        }
+    case 6:      /* 亮度：弹出进度条浮层调光（10%~100% 共 10 挡） */
+        brightness_overlay_show();
         break;
     case 7:      /* 关于本机 */
         lv_scr_load_anim(scr_about, LV_SCR_LOAD_ANIM_OVER_LEFT, 220, 0, false);
@@ -5076,6 +5227,49 @@ static void music_pause_for_focus(void)
     }
 }
 
+/* AI 抢占：直接停掉全部音乐（蓝牙 / SD），不能与 AI 共存。
+   蓝牙同时关掉 A2DP 通道并暂停手机，防止退出 AI 前又自动续播；
+   SD 直接释放 dec server，避免占用 DAC/音路影响 MIC 收音；
+   退出 AI 后不自动恢复播放，由用户重新点播放。 */
+static void music_stop_for_ai(void)
+{
+    int active = sd_music_active() || sd_music_is_playing() ||
+                 bt_music_channel_enabled() || mus_playing ||
+                 music_focus_held || mus_ducking;
+
+    if(!active) {
+        return;
+    }
+
+    if(sd_music_active()) {
+        int idx = sd_music_current_index();
+        if(idx >= 0) sd_last_music_idx = idx;
+    }
+    sd_music_release();
+
+    if(bt_music_channel_enabled() || (ui_st.src == UI_SRC_BT && mus_playing)) {
+        if(get_total_connect_dev() > 0) {
+            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
+            mus_cmd_pending = 1;
+            mus_cmd_target  = 0;
+            mus_cmd_tick    = lv_tick_get();
+        }
+        bt_music_set_channel(0);
+    }
+
+    if(mus_ducking) {
+        watch_ui_music_duck(false);
+    }
+    mus_playing = false;
+    music_focus_paused = 0;
+    if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
+    if(music_focus_held) {
+        music_focus_held = 0;
+        audio_focus_release(AUDIO_FOCUS_MUSIC);
+    }
+    printf("[AUDIO_FOCUS] stop music for AI\n");
+}
+
 /* 高优先级释放后恢复被暂停的音乐；若此时还有 AI 焦点，随后会被压低音量 */
 static void music_resume_from_focus(void)
 {
@@ -5131,7 +5325,7 @@ static void music_resume_from_focus(void)
     }
 }
 
-/* 根据当前是否在播同步 MUSIC 焦点；AI 占用焦点时新开始的音乐自动压低 */
+/* 根据当前是否在播同步 MUSIC 焦点；AI 占用焦点时音乐必须停止 */
 static void music_focus_sync(void)
 {
     audio_focus_owner_t top = audio_focus_top();
@@ -5142,6 +5336,10 @@ static void music_focus_sync(void)
         }
         return;
     }
+    if(top == AUDIO_FOCUS_AI) {
+        music_stop_for_ai();
+        return;
+    }
     if(music_focus_paused) {
         return;
     }
@@ -5150,10 +5348,6 @@ static void music_focus_sync(void)
         if(!music_focus_held) {
             music_focus_held = 1;
             audio_focus_request(AUDIO_FOCUS_MUSIC);
-            top = audio_focus_top();
-        }
-        if(top == AUDIO_FOCUS_AI && !mus_ducking) {
-            watch_ui_music_duck(true);
         }
     } else if(music_focus_held) {
         if((int32_t)(music_focus_grace_until - lv_tick_get()) < 0) {
@@ -5182,6 +5376,7 @@ static void watch_ui_audio_focus_cb(audio_focus_owner_t top,
         return;
     }
     if((old == AUDIO_FOCUS_ALARM || old == AUDIO_FOCUS_CALL) &&
+       top != AUDIO_FOCUS_AI &&
        !(old == AUDIO_FOCUS_CALL && alarm_pending_after_call >= 0)) {
         music_resume_from_focus();
     }
@@ -5189,9 +5384,7 @@ static void watch_ui_audio_focus_cb(audio_focus_owner_t top,
         ai_kws_resume();
     }
     if(top == AUDIO_FOCUS_AI) {
-        if(music_focus_active()) {
-            watch_ui_music_duck(true);
-        }
+        music_stop_for_ai();
     } else if(mus_ducking) {
         watch_ui_music_duck(false);
     }
@@ -8003,16 +8196,23 @@ static void cc_sync_state(void)
     cc_battery_refresh();
 }
 
+/* 亮度变化时同步控制中心亮度按钮上的百分比 */
+static void cc_bright_refresh(void)
+{
+    if(cc_btns[3].btn == NULL) return;
+    cc_btns[3].idx = bright_level;
+    if(cc_btns[3].txt) {
+        lv_label_set_text_fmt(cc_btns[3].txt, "%u%%", (unsigned)bright_pct());
+    }
+}
+
 static void cc_btn_cb(lv_event_t * e)
 {
     cc_btn_t * b = (cc_btn_t *)lv_event_get_user_data(e);
     if(b == NULL) return;
 
     if(b->is_level != 0) {
-        bright_level = (uint8_t)((bright_level + 1) % BRIGHT_LEVEL_CNT);
-        bright_apply();
-        settings_value_refresh();
-        lv_label_set_text_fmt(b->txt, "%u%%", (unsigned)bright_pct());
+        brightness_overlay_show();
     }
     else if(b == &cc_btns[0]) {                     /* Wi-Fi 总开关 */
         const bool on = !((wifi_is_on() != 0) || wifi_on_pending);
@@ -12253,6 +12453,9 @@ static void ai_request_listen(uint8_t with_beep)
     if(ai_state_lbl) label_set_text_if_changed(ai_state_lbl, "连接中...");
 
     /* 云端收音和本地 KWS 抢 MIC0：先停 KWS 再连接/开麦 */
+    if(audio_focus_top() == AUDIO_FOCUS_AI) {
+        music_stop_for_ai();    /* 进入收音前再兜底停掉任何残留音乐 */
+    }
     ai_kws_suspend();
 
     ai_voice_ensure_active();
@@ -12275,6 +12478,9 @@ static int ai_start_talk_now(void)
     }
 
     ai_kws_suspend();
+    if(audio_focus_top() == AUDIO_FOCUS_AI) {
+        music_stop_for_ai();
+    }
 #if CONFIG_STORY_KWS_LEVEL_LOG
     printf("WATCH_UI: start talk (kws=%d suspended=%d beep=%d)\n",
            (int)app_kws_running, (int)ai_kws_suspended, (int)ai_listen_beep);
@@ -12428,15 +12634,15 @@ void watch_ui_ai_open(void)
     ai_prev = lv_scr_act();
     if(ai_prev == scr_ai) ai_prev = scr_clock;
 
-    /* 请求 AI 音频焦点：无论从哪页唤醒、哪种音乐源在播，都统一压低/接管 */
+    /* 请求 AI 音频焦点：无论从哪页唤醒、哪种音乐源在播，都统一接管并停掉音乐 */
     music_focus_sync();
     audio_focus_request(AUDIO_FOCUS_AI);
     ai_preempted = 0;
 
     lv_scr_load(scr_ai);
 
-    /* 进入对话页立即建立云端连接（静止等待只跑 KWS，不打开 PCM/DAC 播放器）；
-       唤醒词/轻触再开始收音，退出页面时由 ai_voice_release() 断开云端。 */
+    /* 进入对话页立即建立云端连接；无论是唤醒词还是主动点进对话页，都直接进入收音
+       （主动切换过来就是想对话，不能停在等待态）。退出页面由 ai_voice_release() 断开云端。 */
     ai_real = 1;
     ai_talking = 0;
     ai_session = 0;
@@ -12451,8 +12657,8 @@ void watch_ui_ai_open(void)
 #endif
         ai_request_listen(1);
     } else {
-        printf("WATCH_UI: open by touch -> idle\n");
-        ai_kws_resume();
+        printf("WATCH_UI: open by touch -> listen\n");
+        ai_request_listen(0);
     }
     speaker_statusbar_refresh();
 }
