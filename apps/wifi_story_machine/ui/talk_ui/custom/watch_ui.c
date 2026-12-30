@@ -408,7 +408,7 @@ static uint8_t     mus_cmd_pending;                  /* 1=刚发播放/暂停命
 static uint8_t     mus_cmd_target;                   /* 期望的播放态 */
 static uint32_t    mus_cmd_tick;
 static bool        mus_ducking;                      /* AI 唤醒压低音量中 */
-static uint8_t     mus_vol_save = 62;                /* ducking 前的音量 */
+static uint8_t     mus_vol_save = 45;                /* ducking 前的音量 */
 static bool        mus_playing = true;
 /* 音频焦点：音乐（蓝牙/在线/后续 SD）的焦点持有与暂停恢复状态 */
 static uint8_t     music_focus_held;                 /* 1=已请求 AUDIO_FOCUS_MUSIC */
@@ -3563,7 +3563,7 @@ static void factory_reset_task(void *priv)
     msleep(500);                 /* 等协议栈把配对表删除写入 VM */
 
     /* 4. 其它用户配置复位 */
-    uint8_t vol = 62;
+    uint8_t vol = 45;
     syscfg_write(CFG_MUSIC_VOL, &vol, sizeof(vol));
 
     uint8_t bot_zero = 0;
@@ -5176,7 +5176,7 @@ void watch_ui_music_duck(bool on)
     if(on) {
         if(bt_call_active()) return;    /* 通话中不压低/改动音乐音量 */
         if(!mus_ducking) {
-            mus_vol_save = ui_st.vol ? ui_st.vol : 62;
+            mus_vol_save = ui_st.vol ? ui_st.vol : 45;
             mus_ducking = true;
         }
         uint8_t v = (uint8_t)((uint32_t)mus_vol_save * 30U / 100U);

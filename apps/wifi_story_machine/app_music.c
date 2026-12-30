@@ -82,7 +82,7 @@ struct __wechat_url {
 #define VOLUME_STEP 5
 #define MIN_VOLUME_VALUE	0
 #define MAX_VOLUME_VALUE	80   /* 最大音量下调到 80%，避免满音量破音 */
-#define INIT_VOLUME_VALUE   60
+#define INIT_VOLUME_VALUE   45
 
 #if defined CONFIG_NO_SDRAM_ENABLE
 #define DEC_BUF_LEN      6 * 1024

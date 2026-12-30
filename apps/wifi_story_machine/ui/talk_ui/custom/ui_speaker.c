@@ -22,7 +22,7 @@
  *      全局状态
  **********************/
 ui_state_t ui_st = {
-    .vol       = 62,
+    .vol       = 45,
     .mic_muted = false,
     .wifi_ok   = false,     /* 由 wifi_status_poll_cb 同步真实状态 */
     .bt_ok     = false,     /* 蓝牙功能尚未接入 */
