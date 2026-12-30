@@ -12593,6 +12593,64 @@ static int ai_utf8_w(const char *p)
     return ((unsigned char)*p < 0x80) ? 9 : 16;
 }
 
+/* 字幕文本清洗：跳过非法 UTF-8 字节；字库没有的字符（emoji 等）替换为空格，
+   避免显示成方块/乱码。lv_font_music_16 覆盖 ASCII + GB2312 全字库，
+   fallback 覆盖日文假名/JIS 汉字/韩文/常用符号。 */
+static void ai_text_sanitize(const char *src, char *dst, int dst_size)
+{
+    const char *p = src;
+    lv_font_glyph_dsc_t g;
+    int o = 0;
+
+    if (!dst || dst_size <= 0) return;
+    dst[0] = 0;
+    if (!src) return;
+
+    while (*p && o + 8 < dst_size) {
+        unsigned char c = (unsigned char)*p;
+        u32 cp;
+        int n, i;
+
+        if (c < 0x80) {
+            cp = c; n = 1;
+        } else if ((c >> 5) == 0x6) {
+            cp = c & 0x1F; n = 2;
+        } else if ((c >> 4) == 0xE) {
+            cp = c & 0x0F; n = 3;
+        } else if ((c >> 3) == 0x1E) {
+            cp = c & 0x07; n = 4;
+        } else {
+            p++;
+            continue;
+        }
+        for (i = 1; i < n; i++) {
+            unsigned char cc = (unsigned char)p[i];
+            if ((cc & 0xC0) != 0x80) break;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (i < n) {
+            p++;        /* 非法序列：跳过这个字节 */
+            continue;
+        }
+        p += n;
+        if (cp == '\n' || cp == '\r' || cp == '\t' || cp == 0x3000) {
+            dst[o++] = ' ';
+            continue;
+        }
+        if (cp < 0x20) continue;
+        if (cp != ' ') {
+            if (!lv_font_get_glyph_dsc(&lv_font_music_16, &g, cp, 0) || g.is_placeholder) {
+                dst[o++] = ' ';
+                continue;
+            }
+        }
+        if (o + n >= dst_size) break;
+        memcpy(dst + o, p - n, (size_t)n);
+        o += n;
+    }
+    dst[o] = 0;
+}
+
 /* 文本超过一行/两行宽度时只保留末尾（实时字幕滚动效果，保证看到的是最新内容） */
 static void ai_fit_tail(const char *src, char *dst, int dst_size, int max_w)
 {
@@ -12625,11 +12683,26 @@ static void ai_fit_tail(const char *src, char *dst, int dst_size, int max_w)
     snprintf(dst, (size_t)dst_size, "…%s", p);
 }
 
+static int ai_text_has_visible(const char *s)
+{
+    while (*s) {
+        if (*s != ' ') return 1;
+        s++;
+    }
+    return 0;
+}
+
 static void ai_subtitle_refresh(void)
 {
-    char user[STORY_VOICE_SUB_USER_MAX];
-    char reply[STORY_VOICE_SUB_REPLY_MAX];
+    /* LVGL 线程专用静态缓冲，避免占用 8KB LVGL 任务栈 */
+    static char user[STORY_VOICE_SUB_USER_MAX];
+    static char reply[STORY_VOICE_SUB_REPLY_MAX];
+    static char san[STORY_VOICE_SUB_REPLY_MAX + 16];
+    static char body[STORY_VOICE_SUB_REPLY_MAX + 16];
+    static char uline[STORY_VOICE_SUB_USER_MAX + 32];
+    static char rline[STORY_VOICE_SUB_REPLY_MAX + 48];
     uint32_t ver;
+    int show_user = 0, show_reply = 0;
 
     if(!ai_sub_box) return;
     ver = story_voice_subtitle_version();
@@ -12638,10 +12711,29 @@ static void ai_subtitle_refresh(void)
 
     user[0] = 0;
     reply[0] = 0;
+    uline[0] = 0;
+    rline[0] = 0;
     story_voice_subtitle_snapshot(user, sizeof(user), reply, sizeof(reply));
 
-    if(!user[0] && !reply[0]) {
-        /* 没有对话内容：回到唤醒提示空态 */
+    if(user[0]) {
+        ai_text_sanitize(user, san, sizeof(san));
+        if(ai_text_has_visible(san)) {
+            ai_fit_tail(san, body, sizeof(body), 262 - 40);   /* 预留“你：” */
+            snprintf(uline, sizeof(uline), "你：%s", body);
+            show_user = 1;
+        }
+    }
+    if(reply[0]) {
+        ai_text_sanitize(reply, san, sizeof(san));
+        if(ai_text_has_visible(san)) {
+            ai_fit_tail(san, body, sizeof(body), 262 * 2 - 56);  /* 预留“豆包：” */
+            snprintf(rline, sizeof(rline), "%s：%s", ai_plat_name(), body);
+            show_reply = 1;
+        }
+    }
+
+    if(!show_user && !show_reply) {
+        /* 没有可显示的对话内容：回到唤醒提示空态 */
         ai_vis(ai_sub_user, false);
         ai_vis(ai_sub_reply, false);
         ai_vis(ai_wake_hint, true);
@@ -12651,29 +12743,17 @@ static void ai_subtitle_refresh(void)
     ai_vis(ai_wake_hint, false);
     lv_obj_set_style_bg_opa(ai_sub_box, LV_OPA_60, 0);
 
-    if(user[0]) {
-        char body[STORY_VOICE_SUB_USER_MAX];
-        char line[STORY_VOICE_SUB_USER_MAX + 16];
-
-        ai_fit_tail(user, body, sizeof(body), 262 - 40);   /* 预留“你：” */
-        snprintf(line, sizeof(line), "你：%s", body);
-        label_set_text_if_changed(ai_sub_user, line);
+    if(show_user) {
+        label_set_text_if_changed(ai_sub_user, uline);
         ai_vis(ai_sub_user, true);
         lv_obj_set_pos(ai_sub_user, 6, 1);
     } else {
         ai_vis(ai_sub_user, false);
     }
-
-    if(reply[0]) {
-        char body[STORY_VOICE_SUB_REPLY_MAX];
-        char line[STORY_VOICE_SUB_REPLY_MAX + 32];
-
-        ai_fit_tail(reply, body, sizeof(body), 262 * 2 - 56);  /* 预留“豆包：” */
-        snprintf(line, sizeof(line), "%s：%s", ai_plat_name(), body);
-        label_set_text_if_changed(ai_sub_reply, line);
+    if(show_reply) {
+        label_set_text_if_changed(ai_sub_reply, rline);
         ai_vis(ai_sub_reply, true);
-        /* 有用户行时回答占下面两行，否则从面板顶部开始 */
-        lv_obj_set_pos(ai_sub_reply, 6, user[0] ? 24 : 2);
+        lv_obj_set_pos(ai_sub_reply, 6, show_user ? 24 : 2);
     } else {
         ai_vis(ai_sub_reply, false);
     }

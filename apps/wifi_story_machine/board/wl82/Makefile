@@ -1010,6 +1010,11 @@ ota_version_force:
 	@:
 
 $(BUILD_DIR)/apps/wifi_story_machine/ota/net_ota_update.c.o: ota_version_force
+# 语音 agent/字幕公共代码：体积优先（flash 双备份分区只剩几 KB 余量），单文件 -Os
+$(BUILD_DIR)/apps/wifi_story_machine/llm/volc_rt.c.o: CFLAGS += -Os
+$(BUILD_DIR)/apps/wifi_story_machine/llm/qwen_rt.c.o: CFLAGS += -Os
+$(BUILD_DIR)/apps/wifi_story_machine/llm/story_voice.c.o: CFLAGS += -Os
+$(BUILD_DIR)/apps/wifi_story_machine/ui/talk_ui/custom/watch_ui.c.o: CFLAGS += -Os
 $(BUILD_DIR)/apps/wifi_story_machine/ui/ui_wifi_cfg.c.o: ota_version_force
 
 all: pre_build $(OUT_ELF)

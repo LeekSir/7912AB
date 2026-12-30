@@ -62,4 +62,34 @@ uint32_t story_voice_subtitle_version(void);
 int  story_voice_subtitle_snapshot(char *user, int user_size,
                                    char *reply, int reply_size);
 
+/* ---- agent 共用工具（豆包/千问 WS 事件解析与播放中打断检测） ---- */
+/* 从 JSON 中提取字符串字段（支持 \" \\ \/ \n \r \t \uXXXX 反转义）；
+   key_quoted 形如 "\"delta\""。成功返回 0。 */
+int  story_voice_json_get_str(const char *json, const char *key_quoted,
+                              char *out, int out_size);
+/* 云端转写事件 -> 字幕；返回 1 表示本事件已消费 */
+int  story_voice_handle_text_event(const char *text, int ignore_reply);
+
+/* 播放中打断（barge-in）自适应检测：回声基底平滑 + 连续帧确认 */
+#define SV_BARGE_FLOOR          900     /* 绝对门限：近场说话峰值 */
+#define SV_BARGE_ECHO_RATIO     190     /* 相对回声基底 1.9x */
+#define SV_BARGE_FRAMES         6       /* 连续 6 帧（20ms/帧 ≈ 120ms） */
+#define SV_BARGE_CALIB_MS       350     /* 开始监听后先校准回声基底 */
+
+typedef struct {
+    const char *tag;
+    uint32_t start_ms;
+    uint32_t base;
+    uint32_t zero_ms;
+    uint8_t  cnt;
+    uint8_t  zero_logged;
+    uint8_t  dbg_logged;
+} sv_barge_mon_t;
+
+void sv_barge_mon_reset(sv_barge_mon_t *m);
+/* 喂一帧麦克风峰值；active=1 表示处于思考/回答（允许触发打断）；
+   返回 1 表示判定用户说话（打断）。 */
+int  sv_barge_mon_feed(sv_barge_mon_t *m, uint32_t peak, uint32_t play_peak,
+                       int active, uint32_t frame_ms);
+
 #endif /* __STORY_VOICE_H__ */

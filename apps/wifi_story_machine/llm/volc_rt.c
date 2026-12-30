@@ -65,12 +65,7 @@ static volatile int vr_ignore_audio;    /* 1=刚 response.cancel，忽略旧响�
 static volatile int vr_monitor;         /* 1=思考/回答期间麦克风做打断监听 */
 static volatile int vr_barge;           /* 1=监听检测到用户说话，run loop 处理打断 */
 static volatile u32 vr_play_peak;       /* 最近一帧播放 PCM 峰值（回声门限参考） */
-static u8  vr_mon_cnt;
-static u32 vr_mon_start_ms;
-static u32 vr_mon_base;                 /* 回声基底（麦克风峰值平滑） */
-static u32 vr_mon_zero_ms;              /* 监听中连续全零时长（诊断） */
-static u8  vr_mon_zero_logged;
-static u8  vr_mon_dbg_logged;
+static sv_barge_mon_t vr_mon;           /* 打断检测状态（story_voice 共用算法） */
 static u32 vr_idle_pcm_ms;              /* 空闲关解码器前的尾音等待起点 */
 static int vr_rx_audio_pkts;
 static int vr_tx_frames;
@@ -420,89 +415,14 @@ static u32 vr_talk_start_ms;
 static u32 vr_last_voice_ms;
 static u8 vr_voice_seen;
 
-/* 播放中打断（barge-in）门限：
-   回答播放时麦克风也能听到 AI 自己的声音（回声），所以不能只用一个固定峰值门限。
-   vr_mon_base 跟踪回声基底（慢升慢降），要求麦克风峰值连续多帧明显超过基底
-   （或绝对门限，思考阶段无播放时生效）才判定用户说话了。 */
-#define VR_BARGE_FLOOR              900
-#define VR_BARGE_ECHO_RATIO         190     /* 相对回声基底 1.9x */
-#define VR_BARGE_FRAMES             6       /* 连续 6 帧（20ms/帧 ≈ 120ms） */
-#define VR_BARGE_CALIB_MS           350     /* 开始监听后先校准回声基底 */
-
+/* 播放中打断（barge-in）检测：自适应回声基底 + 连续帧确认，
+   算法与状态机在 story_voice.c 共用（sv_barge_mon_*）。 */
 static void vr_mon_reset(void)
 {
-    vr_mon_cnt = 0;
-    vr_mon_start_ms = 0;
-    vr_mon_base = 0;
-    vr_mon_zero_ms = 0;
-    vr_mon_zero_logged = 0;
-    vr_mon_dbg_logged = 0;
+    vr_mon.tag = VR_TAG;
+    sv_barge_mon_reset(&vr_mon);
     vr_barge = 0;
     vr_play_peak = 0;
-}
-
-static void vr_mon_handle(u32 peak)
-{
-    u32 now = timer_get_ms();
-    u32 thr;
-
-    if (!vr_mon_start_ms) {
-        vr_mon_start_ms = now;
-    }
-    if (!vr_mon_base) {
-        vr_mon_base = peak;
-    }
-    thr = vr_mon_base * VR_BARGE_ECHO_RATIO / 100;
-    if (thr < VR_BARGE_FLOOR) {
-        thr = VR_BARGE_FLOOR;
-    }
-
-    /* 诊断：播放中麦克风连续全零（DAC 解码器把 MIC 压静音时会这样） */
-    if (vr_play_peak > 0 && peak == 0) {
-        vr_mon_zero_ms += VR_MIC_FRAME_MS;
-        if (!vr_mon_zero_logged && vr_mon_zero_ms >= 600) {
-            vr_mon_zero_logged = 1;
-            printf("%s warn: mic silent during playback\n", VR_TAG);
-        }
-    } else {
-        vr_mon_zero_ms = 0;
-    }
-
-    /* 开始阶段先校准回声基底，不判定打断 */
-    if (now - vr_mon_start_ms < VR_BARGE_CALIB_MS) {
-        if (peak > vr_mon_base) {
-            vr_mon_base += (peak - vr_mon_base) / 16;
-        } else {
-            vr_mon_base -= (vr_mon_base - peak) / 32;
-        }
-        vr_mon_cnt = 0;
-        return;
-    }
-    if (!vr_mon_dbg_logged && now - vr_mon_start_ms >= 1000) {
-        vr_mon_dbg_logged = 1;
-        printf("%s mon: peak=%u base=%u play=%u\n", VR_TAG,
-               (unsigned)peak, (unsigned)vr_mon_base, (unsigned)vr_play_peak);
-    }
-
-    if (peak > thr) {
-        /* 打断候选：期间不抬高基底，避免阈值被用户语音带高 */
-        if (++vr_mon_cnt >= VR_BARGE_FRAMES) {
-            vr_mon_cnt = 0;
-            if (vr_state == VOLC_RT_STATE_THINKING ||
-                vr_state == VOLC_RT_STATE_SPEAKING) {
-                vr_barge = 1;
-                printf("%s barge-in: peak=%u base=%u thr=%u\n", VR_TAG,
-                       (unsigned)peak, (unsigned)vr_mon_base, (unsigned)thr);
-            }
-        }
-        return;
-    }
-    vr_mon_cnt = 0;
-    if (peak > vr_mon_base) {
-        vr_mon_base += (peak - vr_mon_base) / 16;   /* 慢升 */
-    } else {
-        vr_mon_base -= (vr_mon_base - peak) / 32;   /* 慢降 */
-    }
 }
 
 static int vr_mic_fwrite(void *file, void *data, u32 len)
@@ -522,7 +442,12 @@ static int vr_mic_fwrite(void *file, void *data, u32 len)
     }
 
     if (vr_monitor) {
-        vr_mon_handle(peak);
+        if (sv_barge_mon_feed(&vr_mon, peak, vr_play_peak,
+                              vr_state == VOLC_RT_STATE_THINKING ||
+                              vr_state == VOLC_RT_STATE_SPEAKING,
+                              VR_MIC_FRAME_MS)) {
+            vr_barge = 1;
+        }
         return len;
     }
 
@@ -739,140 +664,6 @@ static void vr_on_audio_delta(const char *text)
     free(pcm);
 }
 
-/* 从 JSON 文本中提取字符串字段（支持 \" \\ \/ \n \r \t \uXXXX 反转义）；
-   key_quoted 形如 "\"delta\""。成功返回 0。 */
-static int vr_json_get_str(const char *json, const char *key_quoted, char *out, int out_size)
-{
-    const char *p = strstr(json, key_quoted);
-    int o = 0;
-
-    if (!p || out_size <= 0) {
-        return -1;
-    }
-    p += strlen(key_quoted);
-    while (*p == ' ' || *p == '\t') {
-        p++;
-    }
-    if (*p != ':') {
-        return -1;
-    }
-    p++;
-    while (*p == ' ' || *p == '\t') {
-        p++;
-    }
-    if (*p != '"') {
-        return -1;
-    }
-    p++;
-    while (*p && *p != '"') {
-        char c = *p++;
-
-        if (c == '\\' && *p) {
-            char e = *p++;
-
-            switch (e) {
-            case 'n': c = '\n'; break;
-            case 'r': c = '\r'; break;
-            case 't': c = '\t'; break;
-            case 'b': c = '\b'; break;
-            case 'f': c = '\f'; break;
-            case '"': c = '"'; break;
-            case '\\': c = '\\'; break;
-            case '/': c = '/'; break;
-            case 'u': {
-                u32 cp = 0;
-                for (int i = 0; i < 4 && *p; i++) {
-                    char h = *p++;
-                    cp <<= 4;
-                    if (h >= '0' && h <= '9') {
-                        cp |= (u32)(h - '0');
-                    } else if (h >= 'a' && h <= 'f') {
-                        cp |= (u32)(h - 'a' + 10);
-                    } else if (h >= 'A' && h <= 'F') {
-                        cp |= (u32)(h - 'A' + 10);
-                    }
-                }
-                if (cp < 0x80) {
-                    c = (char)cp;
-                } else if (cp < 0x800) {
-                    if (o + 1 < out_size) {
-                        out[o++] = (char)(0xC0 | (cp >> 6));
-                        out[o++] = (char)(0x80 | (cp & 0x3F));
-                    }
-                    continue;
-                } else {
-                    if (o + 2 < out_size) {
-                        out[o++] = (char)(0xE0 | (cp >> 12));
-                        out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                        out[o++] = (char)(0x80 | (cp & 0x3F));
-                    }
-                    continue;
-                }
-                break;
-            }
-            default: c = e; break;
-            }
-        }
-        if (o + 1 >= out_size) {
-            break;
-        }
-        out[o++] = c;
-    }
-    out[o] = 0;
-    return 0;
-}
-
-/* 云端转写事件 -> 实时字幕；返回 1 表示已消费。
-   豆包 realtime agent 只有助手转写(response.audio_transcript.*)；
-   用户输入转写标准协议里是 conversation.item.input_audio_transcription.*，
-   网关下发就展示，不下发则忽略。 */
-static int vr_handle_text_event(const char *text)
-{
-    char buf[384];
-
-    /* 已取消的旧响应残余转写，丢弃 */
-    if (vr_ignore_audio &&
-        (strstr(text, "\"type\":\"response.audio_transcript") ||
-         strstr(text, "\"type\":\"response.text."))) {
-        return 1;
-    }
-    if (strstr(text, "\"type\":\"response.audio_transcript.delta\"") ||
-        strstr(text, "\"type\":\"response.text.delta\"")) {
-        if (vr_json_get_str(text, "\"delta\"", buf, sizeof(buf)) == 0 && buf[0]) {
-            story_voice_subtitle_reply_append(buf);
-        }
-        return 1;
-    }
-    if (strstr(text, "\"type\":\"response.audio_transcript.done\"")) {
-        if (vr_json_get_str(text, "\"transcript\"", buf, sizeof(buf)) == 0 && buf[0]) {
-            story_voice_subtitle_reply_set(buf);
-        }
-        return 1;
-    }
-    if (strstr(text, "\"type\":\"response.text.done\"")) {
-        if (vr_json_get_str(text, "\"text\"", buf, sizeof(buf)) == 0 && buf[0]) {
-            story_voice_subtitle_reply_set(buf);
-        }
-        return 1;
-    }
-    if (strstr(text, "\"type\":\"conversation.item.input_audio_transcription.delta\"")) {
-        if (vr_json_get_str(text, "\"delta\"", buf, sizeof(buf)) == 0 && buf[0]) {
-            story_voice_subtitle_user_append(buf);
-        } else if (vr_json_get_str(text, "\"transcript\"", buf, sizeof(buf)) == 0 && buf[0]) {
-            story_voice_subtitle_user_set(buf);
-        }
-        return 1;
-    }
-    if (strstr(text, "\"type\":\"conversation.item.input_audio_transcription.completed\"") ||
-        strstr(text, "\"type\":\"conversation.item.input_audio_transcription.result\"")) {
-        if (vr_json_get_str(text, "\"transcript\"", buf, sizeof(buf)) == 0 && buf[0]) {
-            story_voice_subtitle_user_set(buf);
-        }
-        return 1;
-    }
-    return 0;
-}
-
 /* 运行在 websocket recv 线程 */
 static void vr_ws_recv_cb(u8 *buf, u32 len, u8 type)
 {
@@ -901,7 +692,7 @@ static void vr_ws_recv_cb(u8 *buf, u32 len, u8 type)
     }
 
     /* 字幕文本事件（回答文本流式/完成、用户输入转写）先于普通日志处理 */
-    if (vr_handle_text_event(vr_rx_text)) {
+    if (story_voice_handle_text_event(vr_rx_text, vr_ignore_audio)) {
         return;
     }
 

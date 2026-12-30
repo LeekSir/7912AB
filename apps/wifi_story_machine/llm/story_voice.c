@@ -172,19 +172,98 @@ static void sv_sub_unlock(void)
     sv_sub_seq++;
 }
 
+/* UTF-8 字符长度（不合法字节按 1 返回，交由 UI 侧清洗时跳过） */
+static int sv_utf8_len(const char *p)
+{
+    unsigned char c = (unsigned char)p[0];
+
+    if (c < 0x80) {
+        return 1;
+    }
+    if ((c >> 5) == 0x6) {
+        return 2;
+    }
+    if ((c >> 4) == 0xE) {
+        return 3;
+    }
+    if ((c >> 3) == 0x1E) {
+        return 4;
+    }
+    return 1;
+}
+
+/* 截到 UTF-8 字符边界：返回不超过 max 的完整字符字节数 */
+static int sv_utf8_boundary(const char *s, int max)
+{
+    int i = 0;
+
+    while (i < max && s[i]) {
+        int n = sv_utf8_len(s + i);
+        if (i + n > max) {
+            break;
+        }
+        i += n;
+    }
+    return i;
+}
+
+/* 追加（保 UTF-8 边界；缓冲满时从头部按整字符丢弃，保留最新内容） */
 static void sv_str_append(char *dst, int size, const char *src)
 {
-    int len;
+    int dlen, slen, over, cut;
 
-    if (!dst || size <= 0 || !src) {
+    if (!dst || size <= 1 || !src) {
         return;
     }
-    len = strlen(dst);
-    if (len >= size - 1) {
+    dlen = strlen(dst);
+    slen = sv_utf8_boundary(src, size - 1);
+    if (dlen + slen > size - 1) {
+        over = dlen + slen - (size - 1);
+        cut = sv_utf8_boundary(dst, over);
+        if (cut < over && dst[cut]) {
+            cut += sv_utf8_len(dst + cut);      /* 保证至少丢掉覆盖 over 的整字符 */
+        }
+        if (cut > dlen) {
+            cut = dlen;
+        }
+        memmove(dst, dst + cut, (size_t)(dlen - cut + 1));
+        dlen -= cut;
+    }
+    if (slen > size - 1 - dlen) {
+        slen = sv_utf8_boundary(src, size - 1 - dlen);
+    }
+    if (slen > 0) {
+        memcpy(dst + dlen, src, (size_t)slen);
+        dlen += slen;
+    }
+    dst[dlen] = 0;
+}
+
+/* 覆盖写入（保 UTF-8 边界；超长时保留末尾最新内容） */
+static void sv_str_set(char *dst, int size, const char *src)
+{
+    int slen;
+
+    if (!dst || size <= 0) {
         return;
     }
-    strncpy(dst + len, src, (size_t)(size - 1 - len));
-    dst[size - 1] = 0;
+    if (!src) {
+        dst[0] = 0;
+        return;
+    }
+    slen = strlen(src);
+    if (slen > size - 1) {
+        int start = slen - (size - 1);
+        while (start < slen && ((unsigned char)src[start] & 0xC0) == 0x80) {
+            start++;        /* 起点不能落在续字节上 */
+        }
+        src += start;
+        slen -= start;
+    }
+    if (slen > 0) {
+        memcpy(dst, src, (size_t)slen);
+    }
+    dst[slen] = 0;
 }
 
 void story_voice_subtitle_user_append(const char *delta)
@@ -203,7 +282,7 @@ void story_voice_subtitle_user_set(const char *text)
         return;
     }
     sv_sub_lock();
-    snprintf(sv_sub_user, sizeof(sv_sub_user), "%s", text);
+    sv_str_set(sv_sub_user, sizeof(sv_sub_user), text);
     sv_sub_unlock();
 }
 
@@ -230,7 +309,7 @@ void story_voice_subtitle_reply_set(const char *text)
         return;
     }
     sv_sub_lock();
-    snprintf(sv_sub_reply, sizeof(sv_sub_reply), "%s", text);
+    sv_str_set(sv_sub_reply, sizeof(sv_sub_reply), text);
     sv_sub_unlock();
 }
 
@@ -268,6 +347,264 @@ int story_voice_subtitle_snapshot(char *user, int user_size, char *reply, int re
         }
     }
     return -1;
+}
+
+/* ---------------- agent 共用：JSON 字段提取 / 转写事件解析 / 打断检测 ---------------- */
+
+int story_voice_json_get_str(const char *json, const char *key_quoted, char *out, int out_size)
+{
+    const char *p;
+
+    if (!json || !key_quoted || !out || out_size <= 0) {
+        return -1;
+    }
+    p = strstr(json, key_quoted);
+    if (!p) {
+        return -1;
+    }
+    p += strlen(key_quoted);
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != ':') {
+        return -1;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != '"') {
+        return -1;
+    }
+    p++;
+
+    {
+        int o = 0;
+
+        out[0] = 0;
+        while (*p && *p != '"') {
+            unsigned char uc = (unsigned char)*p;
+
+            if (uc < 0x80) {
+                char c = *p++;
+
+                if (c == '\\' && *p) {
+                    char e = *p++;
+
+                    switch (e) {
+                    case 'n': c = '\n'; break;
+                    case 'r': c = '\r'; break;
+                    case 't': c = '\t'; break;
+                    case 'b': c = '\b'; break;
+                    case 'f': c = '\f'; break;
+                    case '"': c = '"'; break;
+                    case '\\': c = '\\'; break;
+                    case '/': c = '/'; break;
+                    case 'u': {
+                        u32 cp = 0;
+
+                        for (int i = 0; i < 4 && *p; i++) {
+                            char h = *p++;
+                            cp <<= 4;
+                            if (h >= '0' && h <= '9') {
+                                cp |= (u32)(h - '0');
+                            } else if (h >= 'a' && h <= 'f') {
+                                cp |= (u32)(h - 'a' + 10);
+                            } else if (h >= 'A' && h <= 'F') {
+                                cp |= (u32)(h - 'A' + 10);
+                            }
+                        }
+                        if (cp >= 0xD800 && cp <= 0xDFFF) {
+                            continue;   /* 代理项（emoji 等，字库不支持）：直接跳过 */
+                        }
+                        if (cp < 0x80) {
+                            c = (char)cp;
+                        } else if (cp < 0x800) {
+                            if (o + 3 > out_size) {
+                                goto done;
+                            }
+                            out[o++] = (char)(0xC0 | (cp >> 6));
+                            out[o++] = (char)(0x80 | (cp & 0x3F));
+                            continue;
+                        } else {
+                            if (o + 4 > out_size) {
+                                goto done;
+                            }
+                            out[o++] = (char)(0xE0 | (cp >> 12));
+                            out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                            out[o++] = (char)(0x80 | (cp & 0x3F));
+                            continue;
+                        }
+                        break;
+                    }
+                    default: c = e; break;
+                    }
+                }
+                if (o + 2 > out_size) {
+                    break;
+                }
+                out[o++] = c;
+            } else {
+                /* 原始 UTF-8 多字节：整个字符一起拷，避免截断成半个汉字乱码 */
+                int n = sv_utf8_len(p);
+                int avail = 0;
+
+                if (n == 1 || o + n + 1 > out_size) {
+                    break;
+                }
+                while (avail < n && p[avail] && p[avail] != '"') {
+                    avail++;
+                }
+                if (avail < n) {
+                    break;
+                }
+                memcpy(out + o, p, (size_t)n);
+                o += n;
+                p += n;
+                continue;
+            }
+        }
+done:
+        out[o] = 0;
+    }
+    return 0;
+}
+
+/* 云端转写事件 -> 实时字幕；返回 1 表示已消费。
+   豆包 realtime agent 只有助手转写(response.audio_transcript.*)；
+   用户输入转写标准协议里是 conversation.item.input_audio_transcription.*，
+   网关下发就展示，不下发则忽略。 */
+static char sv_evt_buf[STORY_VOICE_SUB_REPLY_MAX];   /* 静态缓冲：recv 线程栈只有 2KB */
+
+int story_voice_handle_text_event(const char *text, int ignore_reply)
+{
+    /* 已取消的旧响应残余转写，丢弃 */
+    if (ignore_reply &&
+        (strstr(text, "\"type\":\"response.audio_transcript") ||
+         strstr(text, "\"type\":\"response.text."))) {
+        return 1;
+    }
+    if (strstr(text, "\"type\":\"response.audio_transcript.delta\"") ||
+        strstr(text, "\"type\":\"response.text.delta\"")) {
+        if (story_voice_json_get_str(text, "\"delta\"", sv_evt_buf, sizeof(sv_evt_buf)) == 0 &&
+            sv_evt_buf[0]) {
+            story_voice_subtitle_reply_append(sv_evt_buf);
+        }
+        return 1;
+    }
+    if (strstr(text, "\"type\":\"response.audio_transcript.done\"")) {
+        if (story_voice_json_get_str(text, "\"transcript\"", sv_evt_buf, sizeof(sv_evt_buf)) == 0 &&
+            sv_evt_buf[0]) {
+            story_voice_subtitle_reply_set(sv_evt_buf);
+        }
+        return 1;
+    }
+    if (strstr(text, "\"type\":\"response.text.done\"")) {
+        if (story_voice_json_get_str(text, "\"text\"", sv_evt_buf, sizeof(sv_evt_buf)) == 0 &&
+            sv_evt_buf[0]) {
+            story_voice_subtitle_reply_set(sv_evt_buf);
+        }
+        return 1;
+    }
+    if (strstr(text, "\"type\":\"conversation.item.input_audio_transcription.delta\"")) {
+        if (story_voice_json_get_str(text, "\"delta\"", sv_evt_buf, sizeof(sv_evt_buf)) == 0 &&
+            sv_evt_buf[0]) {
+            story_voice_subtitle_user_append(sv_evt_buf);
+        } else if (story_voice_json_get_str(text, "\"transcript\"", sv_evt_buf, sizeof(sv_evt_buf)) == 0 &&
+                   sv_evt_buf[0]) {
+            story_voice_subtitle_user_set(sv_evt_buf);
+        }
+        return 1;
+    }
+    if (strstr(text, "\"type\":\"conversation.item.input_audio_transcription.completed\"") ||
+        strstr(text, "\"type\":\"conversation.item.input_audio_transcription.result\"")) {
+        if (story_voice_json_get_str(text, "\"transcript\"", sv_evt_buf, sizeof(sv_evt_buf)) == 0 &&
+            sv_evt_buf[0]) {
+            story_voice_subtitle_user_set(sv_evt_buf);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void sv_barge_mon_reset(sv_barge_mon_t *m)
+{
+    if (!m) {
+        return;
+    }
+    m->start_ms = 0;
+    m->base = 0;
+    m->zero_ms = 0;
+    m->cnt = 0;
+    m->zero_logged = 0;
+    m->dbg_logged = 0;
+}
+
+int sv_barge_mon_feed(sv_barge_mon_t *m, u32 peak, u32 play_peak, int active, u32 frame_ms)
+{
+    u32 now, thr;
+
+    if (!m) {
+        return 0;
+    }
+    now = timer_get_ms();
+    if (!m->start_ms) {
+        m->start_ms = now;
+    }
+    if (!m->base) {
+        m->base = peak;
+    }
+    thr = m->base * SV_BARGE_ECHO_RATIO / 100;
+    if (thr < SV_BARGE_FLOOR) {
+        thr = SV_BARGE_FLOOR;
+    }
+
+    /* 诊断：播放中麦克风连续全零（DAC 解码器把 MIC 压静音时会这样） */
+    if (play_peak > 0 && peak == 0) {
+        m->zero_ms += frame_ms;
+        if (!m->zero_logged && m->zero_ms >= 600) {
+            m->zero_logged = 1;
+            printf("%s warn: mic silent during playback\n", m->tag ? m->tag : "[SV]");
+        }
+    } else {
+        m->zero_ms = 0;
+    }
+
+    /* 开始阶段先校准回声基底，不判定打断 */
+    if (now - m->start_ms < SV_BARGE_CALIB_MS) {
+        if (peak > m->base) {
+            m->base += (peak - m->base) / 16;
+        } else {
+            m->base -= (m->base - peak) / 32;
+        }
+        m->cnt = 0;
+        return 0;
+    }
+    if (!m->dbg_logged && now - m->start_ms >= 1000) {
+        m->dbg_logged = 1;
+        printf("%s mon: peak=%u base=%u play=%u\n", m->tag ? m->tag : "[SV]",
+               (unsigned)peak, (unsigned)m->base, (unsigned)play_peak);
+    }
+
+    if (peak > thr) {
+        /* 打断候选：期间不抬高基底，避免阈值被用户语音带高 */
+        if (++m->cnt >= SV_BARGE_FRAMES) {
+            m->cnt = 0;
+            if (active) {
+                printf("%s barge-in: peak=%u base=%u thr=%u\n", m->tag ? m->tag : "[SV]",
+                       (unsigned)peak, (unsigned)m->base, (unsigned)thr);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    m->cnt = 0;
+    if (peak > m->base) {
+        m->base += (peak - m->base) / 16;   /* 慢升 */
+    } else {
+        m->base -= (m->base - peak) / 32;   /* 慢降 */
+    }
+    return 0;
 }
 
 /* ---------------- 切换任务 ---------------- */
