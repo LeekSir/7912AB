@@ -333,7 +333,7 @@ static const setting_def_t settings[] = {
     { LV_SYMBOL_BLUETOOTH,  "蓝牙",       "未连接",   0x0A84FF, 3 },
     { LV_SYMBOL_WIFI,       "无线网络",   "已连接",   0x0A84FF, 4 },
     { LV_SYMBOL_MUTE,       "麦克风",     "开启",     0xFF9F0A, 5 },
-    { LV_SYMBOL_EYE_OPEN,   "亮度",       "60%",      0xBF5AF2, 6 },
+    { LV_SYMBOL_EYE_OPEN,   "亮度",       "40%",      0xBF5AF2, 6 },
     { LV_SYMBOL_LIST,       "日期与时间", "12月12日", 0x64D2FF, 9 },
     { LV_SYMBOL_REFRESH,    "系统更新",   "v1.0.0",   0x5E5CE6, 10 },
     { LV_SYMBOL_SETTINGS,   "关于本机",   "v1.0.0",   0x8E8E93, 7 },
@@ -465,6 +465,8 @@ static uint8_t screen_user_off_seen;    /* 1=检测到用户关机（USB 供电�
 static uint8_t screen_modules_off;      /* 1=息屏已执行外设/业务关停（OTA 期间跳过） */
 static uint8_t bt_off_by_screen;        /* 1=息屏时关了蓝牙，唤醒时恢复 */
 static uint8_t screen_ai_was_active;    /* 1=息屏时停在 AI 页，唤醒需恢复云端连接 */
+static uint8_t screen_music_kept;       /* 1=息屏时正在播放音乐（SD/蓝牙），保持播放不断开 */
+static uint8_t screen_call_kept;        /* 1=息屏时有蓝牙来电/通话，保持蓝牙连接不断开 */
 /* 息屏/唤醒时暂停/恢复的 LVGL 定时器句柄（wifi_status_tmr 在上方已声明） */
 static lv_timer_t *photo_poll_tmr;
 static lv_timer_t *bt_status_tmr;
@@ -555,10 +557,10 @@ static uint8_t     wifi_kb_caps;                     /* 1=下一位大写 */
 static uint8_t     wifi_st;                          /* 0=连接中 1=成功 2=失败 */
 static bool        bt_switch_on = true;              /* 蓝牙总开关状态 */
 
-/* 屏幕亮度：10 挡（10%~100%，每挡 10%），默认 60%（index 5）。
+/* 屏幕亮度：10 挡（10%~100%，每挡 10%），默认 40%（index 3）。
  * 硬件背光只有开/关，这里用顶层黑色遮罩的透明度做真实可见的软件调光。 */
 #define BRIGHT_LEVEL_CNT      10
-#define BRIGHT_LEVEL_DEFAULT  5
+#define BRIGHT_LEVEL_DEFAULT  3
 static uint8_t     bright_level = BRIGHT_LEVEL_DEFAULT;
 static lv_obj_t *  bright_ovl;
 
@@ -854,6 +856,8 @@ static void toast_show(const char * txt);
 static void build_ai_screen(void);
 static void ai_close(void);
 static void screen_enter_off(void);
+static void screen_music_stop(void);
+static void screen_off_worker_task(void *p);
 void watch_ui_ai_open(void);
 
 /* 亮度 / 音量联动 */
@@ -1245,7 +1249,7 @@ static void bright_apply(void)
     if(opa == 0) lv_obj_add_flag(bright_ovl, LV_OBJ_FLAG_HIDDEN);
     else         lv_obj_clear_flag(bright_ovl, LV_OBJ_FLAG_HIDDEN);
 
-    /* 让 GIF 背景的反向抖动适配当前遮罩 alpha，避免 60% 调光后出现色带 */
+    /* 让 GIF 背景的反向抖动适配当前遮罩 alpha，避免调光后出现色带 */
     ai_bg_set_dim_opa((uint8_t)opa);
 }
 
@@ -1373,7 +1377,7 @@ static void brightness_overlay_show(void)
         bri_val_lbl = lv_label_create(bri_ovl);
         lv_obj_set_style_text_font(bri_val_lbl, &lv_font_watch_14, 0);
         lv_obj_set_style_text_color(bri_val_lbl, UI_TEXT, 0);
-        lv_label_set_text(bri_val_lbl, "亮度 60%");
+        lv_label_set_text(bri_val_lbl, "亮度 40%");
         lv_obj_align(bri_val_lbl, LV_ALIGN_TOP_MID, 0, 5);
 
         bri_btn_create(bri_ovl, 8, LV_SYMBOL_MINUS, -1);
@@ -13492,7 +13496,22 @@ static void wake_poll_cb(lv_timer_t * t)
             /* 关机时若正在闹钟响铃：停铃声、退掉响铃页，重新开机回原页面 */
             if(lv_scr_act() == scr_alarm_ring) alarm_ring_leave();
             else                                alarm_sound_stop();
-            screen_enter_off();
+            if(screen_off && (screen_music_kept || screen_call_kept)) {
+                /* 已息屏且在后台播放音乐/通话：主动关机需要把外设一并关停 */
+                screen_music_stop();
+                screen_music_kept = 0;
+                screen_call_kept = 0;
+                if(!ota_step_busy()) {
+                    if(bt_switch_on && get_call_status() == BT_CALL_HANGUP) {
+                        bt_connection_disable();
+                        bt_off_by_screen = 1;
+                    }
+                    screen_modules_off = 1;
+                    thread_fork("scr_off", 12, 4096, 0, NULL, screen_off_worker_task, NULL);
+                }
+            } else {
+                screen_enter_off();
+            }
         }
     } else if(screen_user_off_seen) {
         screen_user_off_seen = 0;
@@ -13564,13 +13583,34 @@ static void screen_invalidate_all(void)
     lv_obj_invalidate(scr);
 }
 
+/* 当前是否有真实音乐在播放（SD 本地 / 蓝牙 A2DP）；暂停态不算，允许息屏正常断开 */
+static int screen_music_is_playing(void)
+{
+    if(ui_st.src == UI_SRC_SD) {
+        return sd_music_is_playing() ? 1 : 0;
+    }
+    if(ui_st.src == UI_SRC_BT) {
+        return (mus_playing && get_total_connect_dev() > 0 &&
+                bt_music_channel_enabled()) ? 1 : 0;
+    }
+    return 0;
+}
+
+/* 当前是否有蓝牙来电/通话：息屏时不能断开蓝牙连接，否则正在打的电话会掉 */
+static int screen_bt_call_active(void)
+{
+    return (get_call_status() != BT_CALL_HANGUP) ||
+           call_ringing ||
+           audio_focus_has(AUDIO_FOCUS_CALL);
+}
+
 /* 息屏暂停的非必需 LVGL 定时器（保留 wake_poll_cb 唤醒检测 / clock_tick_cb 闹钟与低电保护 /
-   call_poll_cb 通话状态） */
+   call_poll_cb 通话状态；息屏保持播放音乐或通话时保留 bt_status_tmr 同步业务状态） */
 static void screen_timers_pause(void)
 {
     if(photo_poll_tmr)  lv_timer_pause(photo_poll_tmr);
     if(wifi_status_tmr) lv_timer_pause(wifi_status_tmr);
-    if(bt_status_tmr)   lv_timer_pause(bt_status_tmr);
+    if(bt_status_tmr && !screen_music_kept && !screen_call_kept) lv_timer_pause(bt_status_tmr);
     if(sd_status_tmr)   lv_timer_pause(sd_status_tmr);
     if(idle_check_tmr)  lv_timer_pause(idle_check_tmr);
     if(mus_tick_tmr)    lv_timer_pause(mus_tick_tmr);
@@ -13694,6 +13734,10 @@ static void screen_enter_off(void)
     screen_off = 1;
     screen_wake_bl_pending = 0;
     screen_ai_was_active = (ai_real && lv_scr_act() == scr_ai) ? 1 : 0;
+    /* 客户要求：息屏时如果正在播放音乐（SD/蓝牙）或有蓝牙通话，不能打断，
+       只有无播放/无通话时才做外设关停；用户主动长按关机时仍然停音乐/关外设 */
+    screen_music_kept = (uint8_t)(!power_key_is_user_off() && screen_music_is_playing());
+    screen_call_kept  = (uint8_t)(!power_key_is_user_off() && screen_bt_call_active());
 
     lv_disp_t * d = lv_disp_get_default();
     if(d != NULL) {
@@ -13711,10 +13755,12 @@ static void screen_enter_off(void)
     lv_anim_pause_all(true);    /* 暂停全部 LVGL 动画（含隐藏页面的无限动画） */
     screen_timers_pause();
 
-    screen_music_stop();
+    if(!screen_music_kept && !screen_call_kept) {
+        screen_music_stop();
+    }
     screen_ai_quiesce();
 
-    if(!ota_step_busy()) {
+    if(!ota_step_busy() && !screen_music_kept && !screen_call_kept) {
         if(bt_switch_on && get_call_status() == BT_CALL_HANGUP) {
             bt_connection_disable();
             bt_off_by_screen = 1;
@@ -13722,8 +13768,14 @@ static void screen_enter_off(void)
         screen_modules_off = 1;
         thread_fork("scr_off", 12, 4096, 0, NULL, screen_off_worker_task, NULL);
     } else {
-        /* OTA/升级进行中：只息屏显示，不断网络/蓝牙/SD */
+        /* OTA/升级进行中，或息屏时正在播放音乐/通话：只息屏显示，不断网络/蓝牙/SD */
         screen_modules_off = 0;
+        if(screen_call_kept) {
+            printf("WATCH_UI: screen off, keep bt call\n");
+        }
+        if(screen_music_kept) {
+            printf("WATCH_UI: screen off, keep music playing\n");
+        }
     }
     printf("WATCH_UI: screen off\n");
 }
@@ -13770,6 +13822,8 @@ void watch_ui_screen_wake(void)
             thread_fork("scr_sd_on", 10, 4096, 0, NULL, screen_sd_wake_task, NULL);
         }
         screen_ai_was_active = 0;
+        screen_music_kept = 0;
+        screen_call_kept = 0;
 
         wifi_status_poll_cb(NULL);
         bt_status_poll_cb(NULL);
@@ -13952,7 +14006,7 @@ void watch_ui_init(lv_ui * ui)
 
     lv_obj_clear_flag(lv_layer_top(), LV_OBJ_FLAG_CLICKABLE);
 
-    /* 默认亮度（60%）在开机就生效；先于 toast/音量浮层创建，保证它们不被遮罩压暗 */
+    /* 默认亮度（40%）在开机就生效；先于 toast/音量浮层创建，保证它们不被遮罩压暗 */
     bright_apply();
 
     /* 全局组件（状态栏 / 浮条 / 音量 / 确认弹窗）初始化 */
