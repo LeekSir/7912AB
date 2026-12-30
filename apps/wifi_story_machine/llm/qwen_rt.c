@@ -20,6 +20,7 @@
 
 #include "qwen_rt.h"
 #include "qwen_rt_config.h"
+#include "story_voice.h"
 
 #if CONFIG_STORY_QWEN_RT_ENABLE
 
@@ -55,11 +56,21 @@ static volatile int qw_state = QWEN_RT_STATE_IDLE;
 static volatile int qw_active;
 static volatile int qw_quiesced = 1;
 static volatile int qw_inited;
-static volatile int qw_talk_req;        /* 1=开始说话，-1=结束说话 */
+static volatile int qw_talk_req;        /* 1=开始说话,-1=结束说话,-2=静音超时取消,3=打断回答 */
 static volatile int qw_session_ok;
 static volatile int qw_resp_started;    /* 本轮已收到 response.created / audio.delta */
 static volatile int qw_committed;       /* input_audio_buffer.committed 已收到 */
 static volatile int qw_beeping;         /* 正在播唤醒提示音 */
+static volatile int qw_ignore_audio;    /* 1=刚 response.cancel，忽略旧响应残余 audio.delta */
+static volatile int qw_monitor;         /* 1=思考/回答期间麦克风做打断监听 */
+static volatile int qw_barge;           /* 1=监听检测到用户说话，run loop 处理打断 */
+static volatile u32 qw_play_peak;       /* 最近一帧播放 PCM 峰值（回声门限参考） */
+static u8  qw_mon_cnt;
+static u32 qw_mon_start_ms;
+static u32 qw_mon_base;                 /* 回声基底（麦克风峰值平滑） */
+static u32 qw_mon_zero_ms;              /* 监听连续全零时长（诊断） */
+static u8  qw_mon_zero_logged;
+static u8  qw_mon_dbg_logged;
 static u32 qw_idle_pcm_ms;              /* 空闲关解码器前的尾音等待起点 */
 static int qw_rx_audio_pkts;
 static int qw_tx_frames;
@@ -99,6 +110,8 @@ typedef struct {
 } qw_pcm_t;
 
 static qw_pcm_t *qw_pcm;
+static qw_pcm_t *qw_pcm_reap;           /* 打断后延迟回收的播放器（避开 recv 线程正在写） */
+static u32 qw_pcm_reap_ms;
 
 /* ---------------- base64 ---------------- */
 
@@ -215,6 +228,22 @@ static int qw_pcm_fread(void *priv, void *data, u32 len)
     }
 
     rlen &= ~1u;
+    /* 记录本帧播放峰值：打断监听用它估计当前回声强度 */
+    {
+        const s16 *pm = (const s16 *)data;
+        u32 pk = 0;
+
+        for (u32 i = 0; i < rlen / 2; i++) {
+            s32 v = pm[i];
+            if (v < 0) {
+                v = -v;
+            }
+            if ((u32)v > pk) {
+                pk = (u32)v;
+            }
+        }
+        qw_play_peak = pk;
+    }
     qw_pcm_mono_to_stereo((s16 *)data, (int)rlen);
     return (int)(rlen << 1);
 }
@@ -392,6 +421,85 @@ static u32 qw_talk_start_ms;
 static u32 qw_last_voice_ms;
 static u8 qw_voice_seen;
 
+/* 播放中打断（barge-in）门限：与豆包侧一致（自适应回声基底 + 连续帧确认） */
+#define QW_BARGE_FLOOR              900
+#define QW_BARGE_ECHO_RATIO         190     /* 相对回声基底 1.9x */
+#define QW_BARGE_FRAMES             6       /* 连续 6 帧（20ms/帧 ≈ 120ms） */
+#define QW_BARGE_CALIB_MS           350     /* 开始监听后先校准回声基底 */
+
+static void qw_mon_reset(void)
+{
+    qw_mon_cnt = 0;
+    qw_mon_start_ms = 0;
+    qw_mon_base = 0;
+    qw_mon_zero_ms = 0;
+    qw_mon_zero_logged = 0;
+    qw_mon_dbg_logged = 0;
+    qw_barge = 0;
+    qw_play_peak = 0;
+}
+
+static void qw_mon_handle(u32 peak)
+{
+    u32 now = timer_get_ms();
+    u32 thr;
+
+    if (!qw_mon_start_ms) {
+        qw_mon_start_ms = now;
+    }
+    if (!qw_mon_base) {
+        qw_mon_base = peak;
+    }
+    thr = qw_mon_base * QW_BARGE_ECHO_RATIO / 100;
+    if (thr < QW_BARGE_FLOOR) {
+        thr = QW_BARGE_FLOOR;
+    }
+
+    if (qw_play_peak > 0 && peak == 0) {
+        qw_mon_zero_ms += QW_MIC_FRAME_MS;
+        if (!qw_mon_zero_logged && qw_mon_zero_ms >= 600) {
+            qw_mon_zero_logged = 1;
+            printf("%s warn: mic silent during playback\n", QW_TAG);
+        }
+    } else {
+        qw_mon_zero_ms = 0;
+    }
+
+    if (now - qw_mon_start_ms < QW_BARGE_CALIB_MS) {
+        if (peak > qw_mon_base) {
+            qw_mon_base += (peak - qw_mon_base) / 16;
+        } else {
+            qw_mon_base -= (qw_mon_base - peak) / 32;
+        }
+        qw_mon_cnt = 0;
+        return;
+    }
+    if (!qw_mon_dbg_logged && now - qw_mon_start_ms >= 1000) {
+        qw_mon_dbg_logged = 1;
+        printf("%s mon: peak=%u base=%u play=%u\n", QW_TAG,
+               (unsigned)peak, (unsigned)qw_mon_base, (unsigned)qw_play_peak);
+    }
+
+    if (peak > thr) {
+        if (++qw_mon_cnt >= QW_BARGE_FRAMES) {
+            qw_mon_cnt = 0;
+            if (qw_state == QWEN_RT_STATE_THINKING ||
+                qw_state == QWEN_RT_STATE_SPEAKING) {
+                qw_barge = 1;
+                printf("%s barge-in: peak=%u base=%u thr=%u\n", QW_TAG,
+                       (unsigned)peak, (unsigned)qw_mon_base, (unsigned)thr);
+            }
+        }
+        return;
+    }
+    qw_mon_cnt = 0;
+    if (peak > qw_mon_base) {
+        qw_mon_base += (peak - qw_mon_base) / 16;
+    } else {
+        qw_mon_base -= (qw_mon_base - peak) / 32;
+    }
+}
+
 static int qw_mic_fwrite(void *file, void *data, u32 len)
 {
     cbuffer_t *cbuf = (cbuffer_t *)file;
@@ -407,38 +515,46 @@ static int qw_mic_fwrite(void *file, void *data, u32 len)
             peak = v;
         }
     }
-    if (peak > qw_mic_peak) {
-        qw_mic_peak = peak;
+
+    if (qw_monitor) {
+        qw_mon_handle(peak);
+        return len;
     }
-    if (peak > QW_VAD_PEAK) {
-        qw_voice_seen = 1;
-        qw_last_voice_ms = timer_get_ms();
-    }
+
     if (qw_state == QWEN_RT_STATE_LISTEN) {
         u32 now = timer_get_ms();
 
+        if (peak > qw_mic_peak) {
+            qw_mic_peak = peak;
+        }
+        if (peak > QW_VAD_PEAK) {
+            qw_voice_seen = 1;
+            qw_last_voice_ms = now;
+        }
         if (qw_voice_seen && now - qw_last_voice_ms > QW_VAD_SILENCE_MS) {
             qw_talk_req = -1;
         } else if (!qw_voice_seen && now - qw_talk_start_ms > QW_VAD_NO_SPEECH_MS) {
-            qw_talk_req = -1;
+            qw_talk_req = -2;   /* 一直没人说话：取消本轮，不提交 */
         } else if (now - qw_talk_start_ms > QW_VAD_MAX_MS) {
             qw_talk_req = -1;
         }
+
+        qw_mic_cb_cnt++;
+        qw_mic_bytes += len;
+        if (qw_mic_cb_cnt == 1) {
+            printf("%s mic first frame: %u bytes, peak %u\n", QW_TAG, len, peak);
+        } else if ((qw_mic_cb_cnt % 50) == 0) {
+            printf("%s mic %u frames, %u bytes, peak %u\n",
+                   QW_TAG, qw_mic_cb_cnt, qw_mic_bytes, qw_mic_peak);
+            qw_mic_peak = 0;
+        }
+
+        if (cbuf_write(cbuf, data, len) == 0) {
+            cbuf_clear(cbuf);
+        }
+        return len;
     }
 
-    qw_mic_cb_cnt++;
-    qw_mic_bytes += len;
-    if (qw_mic_cb_cnt == 1) {
-        printf("%s mic first frame: %u bytes, peak %u\n", QW_TAG, len, peak);
-    } else if ((qw_mic_cb_cnt % 50) == 0) {
-        printf("%s mic %u frames, %u bytes, peak %u\n",
-               QW_TAG, qw_mic_cb_cnt, qw_mic_bytes, qw_mic_peak);
-        qw_mic_peak = 0;
-    }
-
-    if (cbuf_write(cbuf, data, len) == 0) {
-        cbuf_clear(cbuf);
-    }
     return len;
 }
 
@@ -570,6 +686,9 @@ static void qw_on_audio_delta(const char *text)
     int n;
     u8 *pcm;
 
+    if (qw_ignore_audio) {
+        return;     /* 已取消的旧响应残余音频，丢弃 */
+    }
     if (!p) {
         return;
     }
@@ -591,6 +710,137 @@ static void qw_on_audio_delta(const char *text)
         }
     }
     free(pcm);
+}
+
+/* 从 JSON 文本中提取字符串字段（支持 \" \\ \/ \n \r \t \uXXXX 反转义）；
+   key_quoted 形如 "\"delta\""。成功返回 0。 */
+static int qw_json_get_str(const char *json, const char *key_quoted, char *out, int out_size)
+{
+    const char *p = strstr(json, key_quoted);
+    int o = 0;
+
+    if (!p || out_size <= 0) {
+        return -1;
+    }
+    p += strlen(key_quoted);
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != ':') {
+        return -1;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != '"') {
+        return -1;
+    }
+    p++;
+    while (*p && *p != '"') {
+        char c = *p++;
+
+        if (c == '\\' && *p) {
+            char e = *p++;
+
+            switch (e) {
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case '"': c = '"'; break;
+            case '\\': c = '\\'; break;
+            case '/': c = '/'; break;
+            case 'u': {
+                u32 cp = 0;
+                for (int i = 0; i < 4 && *p; i++) {
+                    char h = *p++;
+                    cp <<= 4;
+                    if (h >= '0' && h <= '9') {
+                        cp |= (u32)(h - '0');
+                    } else if (h >= 'a' && h <= 'f') {
+                        cp |= (u32)(h - 'a' + 10);
+                    } else if (h >= 'A' && h <= 'F') {
+                        cp |= (u32)(h - 'A' + 10);
+                    }
+                }
+                if (cp < 0x80) {
+                    c = (char)cp;
+                } else if (cp < 0x800) {
+                    if (o + 1 < out_size) {
+                        out[o++] = (char)(0xC0 | (cp >> 6));
+                        out[o++] = (char)(0x80 | (cp & 0x3F));
+                    }
+                    continue;
+                } else {
+                    if (o + 2 < out_size) {
+                        out[o++] = (char)(0xE0 | (cp >> 12));
+                        out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                        out[o++] = (char)(0x80 | (cp & 0x3F));
+                    }
+                    continue;
+                }
+                break;
+            }
+            default: c = e; break;
+            }
+        }
+        if (o + 1 >= out_size) {
+            break;
+        }
+        out[o++] = c;
+    }
+    out[o] = 0;
+    return 0;
+}
+
+/* 云端转写事件 -> 实时字幕；返回 1 表示已消费 */
+static int qw_handle_text_event(const char *text)
+{
+    char buf[384];
+
+    /* 已取消的旧响应残余转写，丢弃 */
+    if (qw_ignore_audio &&
+        (strstr(text, "\"type\":\"response.audio_transcript") ||
+         strstr(text, "\"type\":\"response.text."))) {
+        return 1;
+    }
+    if (strstr(text, "\"type\":\"response.audio_transcript.delta\"") ||
+        strstr(text, "\"type\":\"response.text.delta\"")) {
+        if (qw_json_get_str(text, "\"delta\"", buf, sizeof(buf)) == 0 && buf[0]) {
+            story_voice_subtitle_reply_append(buf);
+        }
+        return 1;
+    }
+    if (strstr(text, "\"type\":\"response.audio_transcript.done\"")) {
+        if (qw_json_get_str(text, "\"transcript\"", buf, sizeof(buf)) == 0 && buf[0]) {
+            story_voice_subtitle_reply_set(buf);
+        }
+        return 1;
+    }
+    if (strstr(text, "\"type\":\"response.text.done\"")) {
+        if (qw_json_get_str(text, "\"text\"", buf, sizeof(buf)) == 0 && buf[0]) {
+            story_voice_subtitle_reply_set(buf);
+        }
+        return 1;
+    }
+    if (strstr(text, "\"type\":\"conversation.item.input_audio_transcription.delta\"")) {
+        if (qw_json_get_str(text, "\"delta\"", buf, sizeof(buf)) == 0 && buf[0]) {
+            story_voice_subtitle_user_append(buf);
+        } else if (qw_json_get_str(text, "\"transcript\"", buf, sizeof(buf)) == 0 && buf[0]) {
+            story_voice_subtitle_user_set(buf);
+        }
+        return 1;
+    }
+    if (strstr(text, "\"type\":\"conversation.item.input_audio_transcription.completed\"") ||
+        strstr(text, "\"type\":\"conversation.item.input_audio_transcription.result\"")) {
+        if (qw_json_get_str(text, "\"transcript\"", buf, sizeof(buf)) == 0 && buf[0]) {
+            story_voice_subtitle_user_set(buf);
+        }
+        return 1;
+    }
+    return 0;
 }
 
 /* 运行在 websocket recv 线程 */
@@ -622,6 +872,11 @@ static void qw_ws_recv_cb(u8 *buf, u32 len, u8 type)
         return;
     }
 
+    /* 字幕文本事件（回答文本流式/完成、用户输入转写）先于普通日志处理 */
+    if (qw_handle_text_event(qw_rx_text)) {
+        return;
+    }
+
     printf("%s rx: %.300s\n", QW_TAG, qw_rx_text);
 
     if (strstr(qw_rx_text, "\"type\":\"session.created\"")) {
@@ -634,7 +889,10 @@ static void qw_ws_recv_cb(u8 *buf, u32 len, u8 type)
     }
     if (strstr(qw_rx_text, "\"type\":\"response.created\"")) {
         qw_resp_started = 1;
-        qw_state = QWEN_RT_STATE_THINKING;
+        if (qw_state != QWEN_RT_STATE_LISTEN) {
+            qw_state = QWEN_RT_STATE_THINKING;
+        }
+        story_voice_subtitle_reply_clear();     /* 新一轮回答开始：清掉上一轮字幕 */
         return;
     }
     if (strstr(qw_rx_text, "\"type\":\"input_audio_buffer.committed\"")) {
@@ -652,7 +910,9 @@ static void qw_ws_recv_cb(u8 *buf, u32 len, u8 type)
     if (strstr(qw_rx_text, "\"type\":\"error\"") ||
         strstr(qw_rx_text, "server_error")) {
         printf("%s server error\n", QW_TAG);
-        qw_state = QWEN_RT_STATE_READY;
+        if (qw_state == QWEN_RT_STATE_THINKING) {
+            qw_state = QWEN_RT_STATE_READY;
+        }
         return;
     }
 }
@@ -924,6 +1184,55 @@ static void qw_mic_flush(void)
     }
 }
 
+/* 开始一轮收音：复用已打开的监听编码器（打断/连续对话），否则新开麦。返回 0 成功。 */
+static int qw_begin_listen(void)
+{
+    if (!(qw_enc_server ? qw_enc_opened : (qw_mic_open() == 0))) {
+        return -1;
+    }
+    qw_monitor = 0;
+    qw_mon_reset();
+    cbuf_clear(&qw_mic_cbuf);
+    qw_mic_frame_len = 0;
+    qw_mic_last_send = timer_get_ms();
+    qw_tx_frames = 0;
+    qw_tx_bytes = 0;
+    qw_tx_fail = 0;
+    qw_mic_cb_cnt = 0;
+    qw_mic_bytes = 0;
+    qw_mic_peak = 0;
+    qw_talk_start_ms = timer_get_ms();
+    qw_last_voice_ms = qw_talk_start_ms;
+    qw_voice_seen = 0;
+    qw_rx_audio_pkts = 0;
+    qw_resp_started = 0;
+    qw_ignore_audio = 0;
+    story_voice_subtitle_user_set("");      /* 新一轮用户字幕从空开始 */
+    qw_state = QWEN_RT_STATE_LISTEN;
+    return 0;
+}
+
+/* 打断当前回答：停本地播放 + 发 response.cancel，回 READY。 */
+static void qw_cancel_response(void)
+{
+    if (qw_pcm) {
+        qw_pcm_t *old = qw_pcm;
+
+        qw_pcm = NULL;
+        qw_pcm_abort(old);
+        if (qw_pcm_reap) {
+            qw_pcm_close(qw_pcm_reap);
+        }
+        qw_pcm_reap = old;
+        qw_pcm_reap_ms = timer_get_ms();
+    }
+    qw_ws_send_text("{\"type\":\"response.cancel\"}");
+    qw_ignore_audio = 1;
+    qw_resp_started = 0;
+    qw_state = QWEN_RT_STATE_READY;
+    qw_idle_pcm_ms = 0;
+}
+
 /* ---------------- 主循环 ---------------- */
 
 static void qw_run_loop(void)
@@ -940,13 +1249,20 @@ static void qw_run_loop(void)
             return;
         }
 
+        /* 延迟回收被打断的播放器句柄 */
+        if (qw_pcm_reap && timer_get_ms() - qw_pcm_reap_ms >= 50) {
+            qw_pcm_t *r = qw_pcm_reap;
+
+            qw_pcm_reap = NULL;
+            qw_pcm_close(r);
+        }
+
         if (qw_talk_req == 1 || qw_talk_req == 2) {
             int with_beep = (qw_talk_req == 2);
 
             qw_talk_req = 0;
             if (qw_state == QWEN_RT_STATE_READY) {
-                /* 唤醒路径先播提示音；播放器必须先于开麦关掉，
-                   所以等提示音播完（qw_play_beep 内部等待）再进收音流程 */
+                /* 唤醒路径先播提示音；提示音播完再关播放器/开麦 */
                 if (with_beep) {
                     if (!qw_pcm) {
                         qw_pcm = qw_pcm_open();
@@ -957,42 +1273,28 @@ static void qw_run_loop(void)
                         qw_beeping = 0;
                     }
                 }
-                /* 原厂录音流程会先停掉播放（app_music_ai_listen_start 先 dec_stop），
-                   这里如果 DAC 解码器还在跑，MIC ADC 会采到全零。收音期间先关解码器，
-                   停止说话后再重新打开。 */
+                /* 收音期间必须关掉播放器：DAC 解码器先打开时 MIC ADC 会采到全零 */
                 if (qw_pcm) {
                     qw_pcm_t *old = qw_pcm;
                     qw_pcm = NULL;      /* 先摘指针，避免 recv 线程写已关闭的句柄 */
                     qw_pcm_close(old);
                     printf("%s pcm out closed for mic\n", QW_TAG);
                 }
-                if (qw_mic_open() == 0) {
-                    qw_mic_frame_len = 0;
-                    qw_mic_last_send = timer_get_ms();
-                    qw_tx_frames = 0;
-                    qw_tx_bytes = 0;
-                    qw_tx_fail = 0;
-                    qw_mic_cb_cnt = 0;
-                    qw_mic_bytes = 0;
-                    qw_mic_peak = 0;
-                    qw_talk_start_ms = timer_get_ms();
-                    qw_last_voice_ms = qw_talk_start_ms;
-                    qw_voice_seen = 0;
-                    qw_rx_audio_pkts = 0;
-                    qw_resp_started = 0;
-                    qw_state = QWEN_RT_STATE_LISTEN;
+                if (qw_begin_listen() == 0) {
                     printf("%s listen start\n", QW_TAG);
                 }
             }
         } else if (qw_talk_req == -1) {
             qw_talk_req = 0;
             if (qw_state == QWEN_RT_STATE_LISTEN) {
-                /* 先停编码器（保留 cbuffer）→ flush 剩余 PCM → 再释放，
-                   不能在 qw_mic_close() 之后再 flush，那是 use-after-free */
-                qw_mic_stop();
+                /* 保留麦克风编码器做播放期间的打断监听：切 monitor（之后帧不再
+                   进 cbuf，只做峰值检测），把已采集的语音 flush 出去再 commit；
+                   不关编码器，保持“先开麦、后开播放器”的顺序 */
+                qw_monitor = 1;
+                qw_mon_reset();
                 qw_mic_flush();
-                qw_mic_free();
-                /* 收音结束，重新打开 PCM 播放器（必须在 response.audio.delta 之前就绪） */
+                cbuf_clear(&qw_mic_cbuf);
+                /* 重新打开 PCM 播放器（必须在 response.audio.delta 之前就绪） */
                 if (!qw_pcm) {
                     qw_pcm = qw_pcm_open();
                     if (!qw_pcm) {
@@ -1003,6 +1305,14 @@ static void qw_run_loop(void)
                        QW_TAG, qw_tx_frames, qw_tx_bytes,
                        qw_mic_cb_cnt, qw_mic_bytes, qw_mic_peak);
                 qw_committed = 0;
+                qw_ignore_audio = 0;
+                /* 先切 THINKING 再等 committed：等待期间麦克风走监听分支，
+                   不再把帧写进 cbuf 或触发 VAD 超时 */
+                qw_state = QWEN_RT_STATE_THINKING;
+                think_start = timer_get_ms();
+                resp_retries = 0;
+                qw_resp_started = 0;
+                qw_rx_audio_pkts = 0;
                 {
                     int commit_ret = qw_ws_send_text("{\"type\":\"input_audio_buffer.commit\"}");
                     int resp_ret = -1;
@@ -1020,24 +1330,58 @@ static void qw_run_loop(void)
                     printf("%s commit send=%d, response.create send=%d, committed=%d\n",
                            QW_TAG, commit_ret, resp_ret, qw_committed);
                 }
-                qw_state = QWEN_RT_STATE_THINKING;
-                think_start = timer_get_ms();
-                resp_retries = 0;
-                qw_resp_started = 0;
-                qw_rx_audio_pkts = 0;
                 printf("%s talk end, wait response\n", QW_TAG);
+            }
+        } else if (qw_talk_req == -2) {
+            /* 静音超时（一直没人说话）：不发 commit/response，清云端输入缓冲回空闲 */
+            qw_talk_req = 0;
+            if (qw_state == QWEN_RT_STATE_LISTEN) {
+                qw_monitor = 0;
+                qw_mic_close();
+                qw_ws_send_text("{\"type\":\"input_audio_buffer.clear\"}");
+                qw_resp_started = 0;
+                qw_state = QWEN_RT_STATE_READY;
+                printf("%s listen timeout -> ready\n", QW_TAG);
+            }
+        } else if (qw_talk_req == 3) {
+            /* 点屏打断当前回答 */
+            qw_talk_req = 0;
+            if (qw_state == QWEN_RT_STATE_THINKING || qw_state == QWEN_RT_STATE_SPEAKING ||
+                (qw_state == QWEN_RT_STATE_READY && qw_pcm)) {
+                printf("%s interrupt response\n", QW_TAG);
+                qw_cancel_response();
+            }
+        }
+
+        /* 播放中打断：取消当前回答并立即进入下一轮收音 */
+        if (qw_barge) {
+            qw_barge = 0;
+            if (qw_state == QWEN_RT_STATE_THINKING || qw_state == QWEN_RT_STATE_SPEAKING) {
+                printf("%s barge-in -> cancel response\n", QW_TAG);
+                qw_cancel_response();
+                if (qw_begin_listen() == 0) {
+                    printf("%s barge listen start\n", QW_TAG);
+                }
             }
         }
 
         if (qw_state == QWEN_RT_STATE_LISTEN) {
             qw_mic_pump();
-        } else if (qw_enc_server) {
-            /* 服务端 VAD 可能先起响应把状态改成 THINKING/SPEAKING，
-               此时必须把还开着的麦克风关掉，并恢复播放器 */
-            qw_mic_close();
+        } else if (qw_state == QWEN_RT_STATE_THINKING || qw_state == QWEN_RT_STATE_SPEAKING) {
+            /* 思考/回答期间：麦克风编码器保持打开做打断监听；PCM 按需打开 */
+            if (qw_enc_server && !qw_monitor) {
+                qw_monitor = 1;
+                qw_mon_reset();
+                cbuf_clear(&qw_mic_cbuf);
+                qw_mic_frame_len = 0;
+            }
             if (!qw_pcm) {
                 qw_pcm = qw_pcm_open();
             }
+        } else if (qw_enc_server && !qw_beeping) {
+            /* 空闲（READY 等）：关掉监听麦克风，把 MIC0 让给本地 KWS */
+            qw_monitor = 0;
+            qw_mic_close();
         }
 
         if (qw_state == QWEN_RT_STATE_THINKING) {
@@ -1090,6 +1434,9 @@ static void qw_task(void *p)
         if (!qw_active) {
             if (qw_ws) {
                 qw_state = QWEN_RT_STATE_IDLE;
+                qw_monitor = 0;
+                qw_barge = 0;
+                qw_ignore_audio = 0;
                 if (qw_pcm) {
                     qw_pcm_abort(qw_pcm);
                 }
@@ -1098,6 +1445,10 @@ static void qw_task(void *p)
                 if (qw_pcm) {
                     qw_pcm_close(qw_pcm);
                     qw_pcm = NULL;
+                }
+                if (qw_pcm_reap) {
+                    qw_pcm_close(qw_pcm_reap);
+                    qw_pcm_reap = NULL;
                 }
             }
             if (qw_state != QWEN_RT_STATE_IDLE) {
@@ -1144,6 +1495,9 @@ static void qw_task(void *p)
         /* 先置 IDLE：避免 UI 在下面的资源释放过程中调用 start_talk，
            访问即将被释放的 PCM 播放句柄 */
         qw_state = QWEN_RT_STATE_IDLE;
+        qw_monitor = 0;
+        qw_barge = 0;
+        qw_ignore_audio = 0;
 
         /* 先让可能阻塞在 pcm_write 的 recv 线程退出，再停 WS/释放播放器 */
         if (qw_pcm) {
@@ -1155,6 +1509,10 @@ static void qw_task(void *p)
         if (qw_pcm) {
             qw_pcm_close(qw_pcm);
             qw_pcm = NULL;
+        }
+        if (qw_pcm_reap) {
+            qw_pcm_close(qw_pcm_reap);
+            qw_pcm_reap = NULL;
         }
         qw_quiesced = 1;
         msleep(500);
@@ -1218,6 +1576,15 @@ int qwen_rt_stop_talk(void)
     /* 无条件置停止请求：即使 start 还没来得及被 worker 处理，
        也能把排队中的开始请求覆盖掉，不会出现"按下后一直收音" */
     qw_talk_req = -1;
+    return 0;
+}
+
+int qwen_rt_interrupt(void)
+{
+    if (!qw_inited) {
+        return -1;
+    }
+    qw_talk_req = 3;    /* 3 = 打断当前回答（停播放 + response.cancel） */
     return 0;
 }
 

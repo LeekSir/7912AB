@@ -426,16 +426,20 @@ static uint8_t     mus_bt_req_retry;                 /* 切歌后补拉次数 */
 static uint32_t    mus_meta_poll_tick;               /* UI 兜底拉取 AVRCP 元数据的时间 */
 
 /* ---- AI 语音助手 ---- */
-#define AI_CY        122                             /* 中心圆核纵向位置（下移避开平台按钮） */
-#define AI_CORE_D     58
+#define AI_CY        106                             /* 中心圆核纵向位置（给底部字幕面板留空间） */
+#define AI_CORE_D     54
 typedef enum { AI_IDLE = 0, AI_LISTEN, AI_THINK, AI_REPLY } ai_state_t;
 
 static lv_obj_t *  scr_ai;
 static lv_obj_t *  ai_ripple[3];                     /* 收音涟漪 */
 static lv_obj_t *  ai_core;                          /* 中心圆核 */
 static lv_obj_t *  ai_state_lbl;                     /* 「在听」 */
-static lv_obj_t *  ai_reply_lbl;                     /* 一句回复 */
-static lv_obj_t *  ai_wake_hint;                     /* 唤醒词提示 */
+static lv_obj_t *  ai_reply_lbl;                     /* 一句回复（旧布局，已隐藏） */
+static lv_obj_t *  ai_wake_hint;                     /* 唤醒词提示（字幕面板空态显示） */
+static lv_obj_t *  ai_sub_box;                       /* 底部对话字幕面板 */
+static lv_obj_t *  ai_sub_user;                      /* 用户识别文本（一行） */
+static lv_obj_t *  ai_sub_reply;                     /* AI 回答文本（两行，流式） */
+static uint32_t    ai_sub_ver;                       /* 已同步的字幕版本号 */
 static lv_obj_t *  ai_dot[3];                        /* 思考三点 */
 static lv_timer_t *ai_auto_tmr;                      /* 三态自动推进 */
 static lv_obj_t *  ai_prev;                          /* 唤醒前的页面 */
@@ -457,6 +461,7 @@ static uint8_t     ai_open_pending;                  /* 1=点对话缺网去配�
 static uint8_t     ai_wake_start;                    /* 1=本次打开由唤醒词触发，就绪后直接听 */
 static volatile uint8_t wake_word_req;               /* KWS 回调置位，LVGL 定时器消费 */
 static lv_timer_t *ai_poll_tmr;                      /* 轮询 agent 真实状态 */
+static const char *ai_plat_name(void);               /* 当前平台名（豆包/千问） */
 
 /* ---- 息屏省电状态 ---- */
 static volatile uint8_t screen_off;     /* 1=已息屏：背光关、LVGL 停止标脏/刷新（worker 线程也会读） */
@@ -12465,7 +12470,11 @@ static void ai_preempt_for_alarm(void)
         lv_timer_del(ai_auto_tmr);
         ai_auto_tmr = NULL;
     }
-    story_voice_stop_talk();
+    if(ai_talking) {
+        story_voice_stop_talk();        /* 录音中：结束采集 */
+    } else {
+        story_voice_interrupt();        /* 思考/回答中：停播放并取消云端响应 */
+    }
     ai_talking = 0;
     ai_listen_beep = 0;
     ai_preempted = 1;
@@ -12482,7 +12491,11 @@ static void ai_preempt_for_call(void)
             lv_timer_del(ai_auto_tmr);
             ai_auto_tmr = NULL;
         }
-        story_voice_stop_talk();
+        if(ai_talking) {
+            story_voice_stop_talk();
+        } else {
+            story_voice_interrupt();
+        }
         ai_talking = 0;
         ai_listen_beep = 0;
         ai_preempted = 1;
@@ -12562,9 +12575,131 @@ static void ai_voice_release(void)
     ai_real = 0;
 }
 
+/* ---------------- 底部对话字幕 ---------------- */
+
+static int ai_utf8_len(const char *p)
+{
+    unsigned char c = (unsigned char)*p;
+
+    if (c < 0x80) return 1;
+    if ((c >> 5) == 0x6) return 2;
+    if ((c >> 4) == 0xE) return 3;
+    if ((c >> 3) == 0x1E) return 4;
+    return 1;
+}
+
+static int ai_utf8_w(const char *p)
+{
+    return ((unsigned char)*p < 0x80) ? 9 : 16;
+}
+
+/* 文本超过一行/两行宽度时只保留末尾（实时字幕滚动效果，保证看到的是最新内容） */
+static void ai_fit_tail(const char *src, char *dst, int dst_size, int max_w)
+{
+    int total = 0;
+    int skip = 0, acc = 0;
+    const char *p = src;
+
+    if (dst_size <= 0) return;
+    if (!src || !src[0] || max_w <= 16) {
+        dst[0] = 0;
+        return;
+    }
+    while (*p) {
+        total += ai_utf8_w(p);
+        p += ai_utf8_len(p);
+    }
+    if (total <= max_w) {
+        snprintf(dst, (size_t)dst_size, "%s", src);
+        return;
+    }
+    skip = total - (max_w - 16);    /* 预留省略号宽度 */
+    p = src;
+    while (*p && acc < skip) {
+        acc += ai_utf8_w(p);
+        p += ai_utf8_len(p);
+    }
+    if (!*p) {
+        p = src;
+    }
+    snprintf(dst, (size_t)dst_size, "…%s", p);
+}
+
+static void ai_subtitle_refresh(void)
+{
+    char user[STORY_VOICE_SUB_USER_MAX];
+    char reply[STORY_VOICE_SUB_REPLY_MAX];
+    uint32_t ver;
+
+    if(!ai_sub_box) return;
+    ver = story_voice_subtitle_version();
+    if(ver == ai_sub_ver) return;
+    ai_sub_ver = ver;
+
+    user[0] = 0;
+    reply[0] = 0;
+    story_voice_subtitle_snapshot(user, sizeof(user), reply, sizeof(reply));
+
+    if(!user[0] && !reply[0]) {
+        /* 没有对话内容：回到唤醒提示空态 */
+        ai_vis(ai_sub_user, false);
+        ai_vis(ai_sub_reply, false);
+        ai_vis(ai_wake_hint, true);
+        lv_obj_set_style_bg_opa(ai_sub_box, LV_OPA_TRANSP, 0);
+        return;
+    }
+    ai_vis(ai_wake_hint, false);
+    lv_obj_set_style_bg_opa(ai_sub_box, LV_OPA_60, 0);
+
+    if(user[0]) {
+        char body[STORY_VOICE_SUB_USER_MAX];
+        char line[STORY_VOICE_SUB_USER_MAX + 16];
+
+        ai_fit_tail(user, body, sizeof(body), 262 - 40);   /* 预留“你：” */
+        snprintf(line, sizeof(line), "你：%s", body);
+        label_set_text_if_changed(ai_sub_user, line);
+        ai_vis(ai_sub_user, true);
+        lv_obj_set_pos(ai_sub_user, 6, 1);
+    } else {
+        ai_vis(ai_sub_user, false);
+    }
+
+    if(reply[0]) {
+        char body[STORY_VOICE_SUB_REPLY_MAX];
+        char line[STORY_VOICE_SUB_REPLY_MAX + 32];
+
+        ai_fit_tail(reply, body, sizeof(body), 262 * 2 - 56);  /* 预留“豆包：” */
+        snprintf(line, sizeof(line), "%s：%s", ai_plat_name(), body);
+        label_set_text_if_changed(ai_sub_reply, line);
+        ai_vis(ai_sub_reply, true);
+        /* 有用户行时回答占下面两行，否则从面板顶部开始 */
+        lv_obj_set_pos(ai_sub_reply, 6, user[0] ? 24 : 2);
+    } else {
+        ai_vis(ai_sub_reply, false);
+    }
+}
+
+/* 连续对话：回答结束/被 打断 后自动进入下一轮收音（无需再点屏幕/唤醒）。
+   若一直无人说话，agent 会在静音超时后取消本轮，poll 收到 READY 再回 AI_IDLE。 */
+static void ai_continue_listen(void)
+{
+    if(!ai_real || ai_state == AI_LISTEN) return;
+
+    ai_listen_beep = 0;
+    ai_set_state(AI_LISTEN);
+    if(ai_state_lbl) label_set_text_if_changed(ai_state_lbl, "连接中...");
+    ai_kws_suspend();
+    if(ai_start_talk_now() == 0) {
+#if CONFIG_STORY_KWS_LEVEL_LOG
+        printf("WATCH_UI: continue listen\n");
+#endif
+    }
+}
+
 static void ai_voice_poll_cb(lv_timer_t * t)
 {
     (void)t;
+    ai_subtitle_refresh();
     if (!ai_real) {
         return;
     }
@@ -12593,18 +12728,26 @@ static void ai_voice_poll_cb(lv_timer_t * t)
         break;
     case STORY_VOICE_STATE_READY:
         if (ai_state == AI_LISTEN) {
-            /* 已请求收音且 agent 就绪：自动开麦进入「在听」 */
-            if (!ai_talking && ai_start_talk_now() == 0) {
+            if (!ai_talking) {
+                /* 已请求收音且 agent 就绪：自动开麦进入「在听」 */
+                if (ai_start_talk_now() == 0) {
 #if CONFIG_STORY_KWS_LEVEL_LOG
-                printf("WATCH_UI: talk start (auto)\n");
+                    printf("WATCH_UI: talk start (auto)\n");
 #endif
+                }
+            } else {
+                /* 已经开麦但一直没人说话：agent 静音超时取消了本轮，回静止等待 */
+#if CONFIG_STORY_KWS_LEVEL_LOG
+                printf("WATCH_UI: listen timeout -> idle\n");
+#endif
+                ai_voice_back_to_idle();
             }
         } else if (ai_state == AI_THINK || ai_state == AI_REPLY) {
-            /* 回答播放结束（或本轮没有语音回答）：回到静止等待，云端连接保留 */
+            /* 回答结束 / 被用户打断：连续对话，自动进入下一轮收音 */
 #if CONFIG_STORY_KWS_LEVEL_LOG
-            printf("WATCH_UI: answer done -> idle\n");
+            printf("WATCH_UI: answer done -> continue listen\n");
 #endif
-            ai_voice_back_to_idle();
+            ai_continue_listen();
         }
         break;
     case STORY_VOICE_STATE_LISTEN:
@@ -12641,6 +12784,7 @@ static void ai_close(void)
 {
     if(ai_auto_tmr) { lv_timer_del(ai_auto_tmr); ai_auto_tmr = NULL; }
     ai_voice_release();
+    story_voice_subtitle_clear();
     ai_preempted = 0;
     audio_focus_release(AUDIO_FOCUS_AI);
 
@@ -12699,6 +12843,7 @@ void watch_ui_ai_open(void)
     ai_talking = 0;
     ai_session = 0;
     ai_listen_beep = 0;
+    story_voice_subtitle_clear();       /* 新一轮对话：字幕清空 */
     ai_set_state(AI_IDLE);
     ai_voice_ensure_active();
     ai_poll_start();
@@ -12728,6 +12873,13 @@ static void ai_tap_cb(lv_event_t * e)
             story_voice_stop_talk();
             ai_talking = 0;
             ai_set_state(AI_THINK);
+        } else if (ai_state == AI_THINK || ai_state == AI_REPLY) {
+            /* 思考/回答中轻触屏幕：打断当前回答并立即重新收音 */
+            ai_talking = 0;
+            ai_listen_beep = 0;
+            story_voice_interrupt();
+            ai_set_state(AI_LISTEN);
+            if(ai_state_lbl) label_set_text_if_changed(ai_state_lbl, "连接中...");
         }
         return;
     }
@@ -12786,6 +12938,11 @@ static const ai_plat_t ai_plats[AI_PLATFORM_CNT] = {
     { "豆包", "你好，我是豆包",  0x0A84FF, 0x0551D0 },
     { "千问", "我是千问，请讲",  0x7B61FF, 0x4C31C8 },
 };
+
+static const char *ai_plat_name(void)
+{
+    return ai_plats[ai_platform].name;
+}
 
 /* 刷新芯片选中态 + 圆核配色 + 欢迎语 */
 static void ai_plat_apply(void)
@@ -12964,7 +13121,7 @@ static void build_ai_screen(void)
     lv_obj_set_style_text_font(ai_state_lbl, &lv_font_music_16, 0);
     lv_obj_set_style_text_color(ai_state_lbl, C_SUB, 0);
     lv_label_set_text(ai_state_lbl, "等待唤醒");
-    lv_obj_align(ai_state_lbl, LV_ALIGN_TOP_MID, 0, AI_CY + 44);
+    lv_obj_align(ai_state_lbl, LV_ALIGN_TOP_MID, 0, AI_CY + 30);
 
     /* 思考三点 */
     for(uint8_t i = 0; i < 3; i++) {
@@ -12974,7 +13131,7 @@ static void build_ai_screen(void)
         lv_obj_set_style_radius(d, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_color(d, C_WHITE, 0);
         lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
-        lv_obj_align(d, LV_ALIGN_TOP_MID, (lv_coord_t)((int32_t)i * 20 - 20), AI_CY + 68);
+        lv_obj_align(d, LV_ALIGN_TOP_MID, (lv_coord_t)((int32_t)i * 20 - 20), AI_CY + 52);
         lv_obj_add_flag(d, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(d, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
         ai_dot[i] = d;
@@ -12992,12 +13149,45 @@ static void build_ai_screen(void)
     lv_obj_align(ai_reply_lbl, LV_ALIGN_TOP_MID, 0, AI_CY + 34);
     lv_obj_add_flag(ai_reply_lbl, LV_OBJ_FLAG_HIDDEN);
 
-    /* 唤醒词提示（原豆包页也有类似提示）；用 GB2312 字库，避免缺字乱码 */
-    ai_wake_hint = lv_label_create(scr_ai);
+    /* 底部对话字幕面板：用户识别 1 行 + AI 回答 2 行（流式）；空态显示唤醒提示 */
+    ai_sub_box = lv_obj_create(scr_ai);
+    lv_obj_remove_style_all(ai_sub_box);
+    lv_obj_set_size(ai_sub_box, 280, 66);
+    lv_obj_align(ai_sub_box, LV_ALIGN_BOTTOM_MID, 0, -4);
+    lv_obj_set_style_radius(ai_sub_box, 12, 0);
+    lv_obj_set_style_bg_color(ai_sub_box, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(ai_sub_box, LV_OPA_TRANSP, 0);
+    lv_obj_clear_flag(ai_sub_box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+    ai_sub_user = lv_label_create(ai_sub_box);
+    lv_obj_set_style_text_font(ai_sub_user, &lv_font_music_16, 0);
+    lv_obj_set_style_text_color(ai_sub_user, lv_color_hex(0x9AC8FF), 0);
+    lv_obj_set_width(ai_sub_user, 268);
+    lv_label_set_long_mode(ai_sub_user, LV_LABEL_LONG_DOT);
+    lv_label_set_text(ai_sub_user, "");
+    lv_obj_set_pos(ai_sub_user, 6, 1);
+    lv_obj_add_flag(ai_sub_user, LV_OBJ_FLAG_HIDDEN);
+
+    ai_sub_reply = lv_label_create(ai_sub_box);
+    lv_obj_set_style_text_font(ai_sub_reply, &lv_font_music_16, 0);
+    lv_obj_set_style_text_color(ai_sub_reply, C_WHITE, 0);
+    lv_obj_set_width(ai_sub_reply, 268);
+    lv_obj_set_height(ai_sub_reply, 42);
+    lv_label_set_long_mode(ai_sub_reply, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(ai_sub_reply, "");
+    lv_obj_set_pos(ai_sub_reply, 6, 2);
+    lv_obj_add_flag(ai_sub_reply, LV_OBJ_FLAG_HIDDEN);
+
+    /* 唤醒词提示（原豆包页也有类似提示）；用 GB2312 字库，避免缺字乱码。
+       放在字幕面板里：没有对话内容时居中显示 */
+    ai_wake_hint = lv_label_create(ai_sub_box);
     lv_obj_set_style_text_font(ai_wake_hint, &lv_font_music_16, 0);
     lv_obj_set_style_text_color(ai_wake_hint, C_SUB, 0);
     lv_label_set_text(ai_wake_hint, "说“小杰小杰”或轻触说话");
-    lv_obj_align(ai_wake_hint, LV_ALIGN_TOP_MID, 0, 64);
+    lv_obj_set_width(ai_wake_hint, 268);
+    lv_obj_set_style_text_align(ai_wake_hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(ai_wake_hint, LV_LABEL_LONG_WRAP);
+    lv_obj_align(ai_wake_hint, LV_ALIGN_CENTER, 0, 0);
 
     ai_plat_apply();
     ai_set_state(AI_IDLE);
@@ -13585,12 +13775,18 @@ static void wake_poll_cb(lv_timer_t * t)
     /* 已关机（USB 供电时 MCU 仍在跑）不响应唤醒；通话中不抢页面/麦克风 */
     if(power_key_is_user_off()) return;
     if(call_busy) return;
+    /* OTA 检查/下载/等待重启期间不响应唤醒（其余页面全部可唤醒：小助手随身） */
+    if(ota_step_busy()) return;
     watch_ui_screen_wake();
 
-    if(act == NULL || act == scr_boot || act == scr_alarm_ring || act == scr_ota) return;
-    /* 配网/密码输入中不抢页面 */
-    if(act == scr_wifi || act == scr_wifi_pass || act == scr_wifi_state) return;
-    if(ota_step_busy()) return;     /* OTA 检查/下载/等待重启期间不响应唤醒 */
+    if(act == NULL || act == scr_boot) return;
+    if(act == scr_alarm_ring) {
+        /* 闹钟响铃中唤醒：停铃声、退响铃页，直接进入 AI 对话 */
+        alarm_ring_leave();
+        ai_wake_start = 1;
+        watch_ui_ai_open();
+        return;
+    }
     if(ai_open_pending) return;
 
     if(act == scr_ai) {
@@ -13600,7 +13796,7 @@ static void wake_poll_cb(lv_timer_t * t)
     }
 
 #if CONFIG_STORY_KWS_LEVEL_LOG
-    printf("WATCH_UI: wake word -> ai open\n");
+    printf("WATCH_UI: wake word -> ai open (scr=%p)\n", (void *)act);
 #endif
     ai_wake_start = 1;
     watch_ui_ai_open();

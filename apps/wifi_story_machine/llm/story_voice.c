@@ -140,6 +140,136 @@ static const char *sv_agent_state_str(int platform)
     }
 }
 
+static int sv_agent_interrupt(int platform)
+{
+    switch (platform) {
+    case STORY_VOICE_PLATFORM_VOLC:
+        return volc_rt_interrupt();
+    case STORY_VOICE_PLATFORM_QWEN:
+        return qwen_rt_interrupt();
+    default:
+        return -1;
+    }
+}
+
+/* ---------------- 对话字幕 ---------------- */
+
+static char sv_sub_user[STORY_VOICE_SUB_USER_MAX];
+static char sv_sub_reply[STORY_VOICE_SUB_REPLY_MAX];
+static volatile u32 sv_sub_seq;     /* 写 seq：奇数=正在写，偶数=稳定 */
+static volatile u32 sv_sub_ver;     /* 文本版本号，UI 轮询判断是否变化 */
+
+static void sv_sub_lock(void)
+{
+    sv_sub_seq++;
+    __asm_csync();
+}
+
+static void sv_sub_unlock(void)
+{
+    sv_sub_ver++;
+    __asm_csync();
+    sv_sub_seq++;
+}
+
+static void sv_str_append(char *dst, int size, const char *src)
+{
+    int len;
+
+    if (!dst || size <= 0 || !src) {
+        return;
+    }
+    len = strlen(dst);
+    if (len >= size - 1) {
+        return;
+    }
+    strncpy(dst + len, src, (size_t)(size - 1 - len));
+    dst[size - 1] = 0;
+}
+
+void story_voice_subtitle_user_append(const char *delta)
+{
+    if (!delta || !delta[0]) {
+        return;
+    }
+    sv_sub_lock();
+    sv_str_append(sv_sub_user, sizeof(sv_sub_user), delta);
+    sv_sub_unlock();
+}
+
+void story_voice_subtitle_user_set(const char *text)
+{
+    if (!text) {
+        return;
+    }
+    sv_sub_lock();
+    snprintf(sv_sub_user, sizeof(sv_sub_user), "%s", text);
+    sv_sub_unlock();
+}
+
+void story_voice_subtitle_reply_clear(void)
+{
+    sv_sub_lock();
+    sv_sub_reply[0] = 0;
+    sv_sub_unlock();
+}
+
+void story_voice_subtitle_reply_append(const char *delta)
+{
+    if (!delta || !delta[0]) {
+        return;
+    }
+    sv_sub_lock();
+    sv_str_append(sv_sub_reply, sizeof(sv_sub_reply), delta);
+    sv_sub_unlock();
+}
+
+void story_voice_subtitle_reply_set(const char *text)
+{
+    if (!text) {
+        return;
+    }
+    sv_sub_lock();
+    snprintf(sv_sub_reply, sizeof(sv_sub_reply), "%s", text);
+    sv_sub_unlock();
+}
+
+void story_voice_subtitle_clear(void)
+{
+    sv_sub_lock();
+    sv_sub_user[0] = 0;
+    sv_sub_reply[0] = 0;
+    sv_sub_unlock();
+}
+
+u32 story_voice_subtitle_version(void)
+{
+    return sv_sub_ver;
+}
+
+int story_voice_subtitle_snapshot(char *user, int user_size, char *reply, int reply_size)
+{
+    for (int tries = 0; tries < 4; tries++) {
+        u32 seq = sv_sub_seq;
+
+        __asm_csync();
+        if (seq & 1) {
+            continue;   /* 正在写，重试 */
+        }
+        if (user && user_size > 0) {
+            snprintf(user, (size_t)user_size, "%s", sv_sub_user);
+        }
+        if (reply && reply_size > 0) {
+            snprintf(reply, (size_t)reply_size, "%s", sv_sub_reply);
+        }
+        __asm_csync();
+        if (seq == sv_sub_seq) {
+            return 0;
+        }
+    }
+    return -1;
+}
+
 /* ---------------- 切换任务 ---------------- */
 
 static void sv_task(void *p)
@@ -311,6 +441,14 @@ int story_voice_stop_talk(void)
         return -1;
     }
     return sv_agent_stop_talk(sv_selected);
+}
+
+int story_voice_interrupt(void)
+{
+    if (!sv_inited || sv_switching || sv_pending >= 0) {
+        return -1;
+    }
+    return sv_agent_interrupt(sv_selected);
 }
 
 int story_voice_get_state(void)

@@ -20,6 +20,8 @@ int qwen_rt_start_talk(void);
 /* 唤醒用：先播一声本地提示音，再开麦收音 */
 int qwen_rt_start_talk_beep(void);
 int qwen_rt_stop_talk(void);
+/* 打断当前回答：停本地播放并发送 response.cancel，回到 READY（随后可 start_talk） */
+int qwen_rt_interrupt(void);
 int qwen_rt_get_state(void);
 int qwen_rt_is_playing(void);
 const char *qwen_rt_state_str(void);
