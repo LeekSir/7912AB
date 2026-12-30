@@ -754,8 +754,9 @@ static uint8_t    ota_checked;                       /* 已检查到可升级版
 static uint8_t    ota_fail_stage;                    /* 0=检查失败 1=下载失败 */
 static int        ota_pct_shown;
 static uint8_t    ota_check_retry;                   /* 检查失败自动重试一次 */
-static uint8_t    ota_bt_paused;                     /* 1=升级前暂停了蓝牙音乐 */
-static uint8_t    ota_sd_paused;                     /* 1=升级前暂停了 SD 本地音乐 */
+static uint8_t    ota_bt_paused;                     /* 1=检查阶段暂停了蓝牙音乐 */
+static uint8_t    ota_sd_paused;                     /* 1=检查阶段暂停了 SD 本地音乐 */
+static uint8_t    ota_bt_off;                        /* 1=下载阶段关闭了蓝牙，退出/失败后恢复 */
 static uint8_t    ota_ui_only;                       /* 1=仅界面资源（UIPACKRES）更新 */
 static uint8_t    ota_auto_pending;                  /* 1=OTA 升级后自动检查/下载资源 */
 
@@ -813,6 +814,8 @@ static void ota_begin_check(void);
 static void ota_begin_download(void);
 static void ota_open(void);
 static void ota_auto_after_upgrade(void);
+static void music_stop_all(void);
+static void call_ringtone_stop(void);
 static void wifi_open_pass(const char * ssid);
 static void ai_voice_stop(void);
 static void wifi_clear_provision(void);
@@ -4633,13 +4636,16 @@ static void ota_poll_cb(lv_timer_t * t)
     }
 }
 
-/* 升级期间暂停其它占网络/射频的业务，避免抢带宽：
-   - 云端语音 agent（WS/PCM）
-   - 本地 KWS 编码器
+/* 升级期间暂停/关停其它占网络/射频/CPU/音频的业务，避免抢带宽：
+   - 云端语音 agent（WS/PCM）、本地 KWS 编码器
    - WiFi 扫描
    - 杰理服务器 MAC 分配任务（会重试 HTTPS，成功后还会重启 STA）
-   - 蓝牙 A2DP 播放（BT 与 WiFi 共射频） */
-static void ota_pause_background(void)
+   hard=0（检查更新阶段）：只暂停蓝牙 A2DP / SD 本地播放，退出升级页后恢复
+   hard=1（下载阶段）：其它功能全部关停，退出后不自动续播：
+   - 停掉全部音乐（蓝牙 / SD），释放音频解码器与音频焦点
+   - 停来电铃声
+   - 关闭蓝牙（断开手机连接 + 停寻呼/扫描/自动回连），释放与 WiFi 的共射频 */
+static void ota_pause_background(int hard)
 {
     wifi_lp_sleep_ota_lock();   /* 下载/检查期间禁止 WiFi PSM 休眠，防止断流 */
     story_voice_stop_talk();
@@ -4647,16 +4653,31 @@ static void ota_pause_background(void)
     ai_kws_suspend();
     wifi_scan_stop();
     server_assign_macaddr_pause(1);
-    if(ui_st.src == UI_SRC_BT && mus_playing && get_total_connect_dev() > 0) {
-        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
-        mus_playing = false;
-        if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
-        ota_bt_paused = 1;
-    } else if(ui_st.src == UI_SRC_SD && sd_music_is_playing()) {
-        sd_music_set_playing(0);
-        mus_playing = false;
-        if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
-        ota_sd_paused = 1;
+
+    if(!hard) {
+        if(ui_st.src == UI_SRC_BT && mus_playing && get_total_connect_dev() > 0) {
+            user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
+            mus_playing = false;
+            if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
+            ota_bt_paused = 1;
+        } else if(ui_st.src == UI_SRC_SD && sd_music_is_playing()) {
+            sd_music_set_playing(0);
+            mus_playing = false;
+            if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
+            ota_sd_paused = 1;
+        }
+        return;
+    }
+
+    /* 下载阶段：其它功能全部关停 */
+    call_ringtone_stop();
+    music_stop_all();           /* 停蓝牙/SD 音乐，关 A2DP 通道，释放解码器与音频焦点 */
+    ota_bt_paused = 0;
+    ota_sd_paused = 0;
+    if(bt_switch_on && bt_vm_ready && !ota_bt_off) {
+        ota_bt_off = 1;
+        bt_connection_disable();    /* 断开手机并关闭射频，避免 BT 与 WiFi 共射频抢带宽 */
+        printf("WATCH_UI: ota download, bt off\n");
     }
 }
 
@@ -4680,6 +4701,13 @@ static void ota_resume_background(void)
             if(mus_play_sym) lv_label_set_text(mus_play_sym, mus_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
         }
     }
+    if(ota_bt_off) {
+        ota_bt_off = 0;
+        if(bt_switch_on && bt_vm_ready) {
+            printf("WATCH_UI: ota resume, bt on\n");
+            bt_connection_enable();
+        }
+    }
 }
 
 static int ota_step_busy(void)
@@ -4692,7 +4720,7 @@ static void ota_begin_check(void)
 {
     int ret;
 
-    ota_pause_background();
+    ota_pause_background(0);
     ret = net_ota_check_latest();
     if(ret != 0) {
         ota_auto_pending = 0;
@@ -4713,7 +4741,7 @@ static void ota_begin_download(void)
 {
     int ret;
 
-    ota_pause_background();
+    ota_pause_background(1);
     ret = net_ota_update_download();
     if(ret != 0) {
         ota_set_fail_msg(ret, 1);
@@ -5158,8 +5186,8 @@ void watch_ui_bt_state(bool connected)
             lv_scr_load(scr_clock);
         }
     }
-    /* 解除配对过程中的断开不要弹“蓝牙已断开”，最终由完成提示统一告知 */
-    if(!bt_unpair_busy) {
+    /* 解除配对/OTA 下载关蓝牙导致的断开不要弹“蓝牙已断开” */
+    if(!bt_unpair_busy && !ota_bt_off) {
         speaker_toast(connected ? "蓝牙已连接" : "蓝牙已断开");
     }
 }
@@ -5244,11 +5272,11 @@ static void music_pause_for_focus(void)
     }
 }
 
-/* AI 抢占：直接停掉全部音乐（蓝牙 / SD），不能与 AI 共存。
+/* 强制停掉全部音乐（蓝牙 / SD），用于 AI 抢占 / OTA 下载等高优先级场景：
    蓝牙同时关掉 A2DP 通道并暂停手机，防止退出 AI 前又自动续播；
    SD 直接释放 dec server，避免占用 DAC/音路影响 MIC 收音；
-   退出 AI 后不自动恢复播放，由用户重新点播放。 */
-static void music_stop_for_ai(void)
+   停下后不自动恢复播放，由用户重新点播放。 */
+static void music_stop_all(void)
 {
     int active = sd_music_active() || sd_music_is_playing() ||
                  bt_music_channel_enabled() || mus_playing ||
@@ -5284,7 +5312,7 @@ static void music_stop_for_ai(void)
         music_focus_held = 0;
         audio_focus_release(AUDIO_FOCUS_MUSIC);
     }
-    printf("[AUDIO_FOCUS] stop music for AI\n");
+    printf("[AUDIO_FOCUS] stop all music\n");
 }
 
 /* 高优先级释放后恢复被暂停的音乐；若此时还有 AI 焦点，随后会被压低音量 */
@@ -5354,7 +5382,7 @@ static void music_focus_sync(void)
         return;
     }
     if(top == AUDIO_FOCUS_AI) {
-        music_stop_for_ai();
+        music_stop_all();
         return;
     }
     if(music_focus_paused) {
@@ -5401,7 +5429,7 @@ static void watch_ui_audio_focus_cb(audio_focus_owner_t top,
         ai_kws_resume();
     }
     if(top == AUDIO_FOCUS_AI) {
-        music_stop_for_ai();
+        music_stop_all();
     } else if(mus_ducking) {
         watch_ui_music_duck(false);
     }
@@ -5464,6 +5492,9 @@ static void bt_enable_cb(lv_timer_t * t)
     if(screen_off) {
         /* 息屏期间不打开蓝牙；唤醒时按 bt_off_by_screen 恢复 */
         if(bt_switch_on) bt_off_by_screen = 1;
+    } else if(ota_step_busy()) {
+        /* OTA 下载期间不打开蓝牙，避免和 WiFi 抢射频；退出升级页/失败后再恢复 */
+        if(bt_switch_on) ota_bt_off = 1;
     } else {
         bt_connection_enable();
     }
@@ -12374,6 +12405,8 @@ static void ai_kws_suspend(void)
 
 static void ai_kws_resume(void)
 {
+    /* OTA 检查/下载期间保持 KWS 挂起，不让焦点回调/轮询把它恢复出来 */
+    if(ota_step_busy()) return;
     if(!app_kws_running) return;
     if(ui_st.mic_muted) return;
 
@@ -12471,7 +12504,7 @@ static void ai_request_listen(uint8_t with_beep)
 
     /* 云端收音和本地 KWS 抢 MIC0：先停 KWS 再连接/开麦 */
     if(audio_focus_top() == AUDIO_FOCUS_AI) {
-        music_stop_for_ai();    /* 进入收音前再兜底停掉任何残留音乐 */
+        music_stop_all();    /* 进入收音前再兜底停掉任何残留音乐 */
     }
     ai_kws_suspend();
 
@@ -12496,7 +12529,7 @@ static int ai_start_talk_now(void)
 
     ai_kws_suspend();
     if(audio_focus_top() == AUDIO_FOCUS_AI) {
-        music_stop_for_ai();
+        music_stop_all();
     }
 #if CONFIG_STORY_KWS_LEVEL_LOG
     printf("WATCH_UI: start talk (kws=%d suspended=%d beep=%d)\n",
@@ -12619,6 +12652,8 @@ static void ai_close(void)
 /* 对外入口：唤醒词 / 长按表盘 / 环形菜单「对话」 */
 void watch_ui_ai_open(void)
 {
+    if(ota_step_busy()) return;     /* OTA 检查/下载期间不进入 AI 对话 */
+
     const uint8_t start_on_open = ai_wake_start;
     ai_wake_start = 0;
 
@@ -13555,7 +13590,7 @@ static void wake_poll_cb(lv_timer_t * t)
     if(act == NULL || act == scr_boot || act == scr_alarm_ring || act == scr_ota) return;
     /* 配网/密码输入中不抢页面 */
     if(act == scr_wifi || act == scr_wifi_pass || act == scr_wifi_state) return;
-    if(ota_step == 1 || ota_step == 3) return;
+    if(ota_step_busy()) return;     /* OTA 检查/下载/等待重启期间不响应唤醒 */
     if(ai_open_pending) return;
 
     if(act == scr_ai) {
