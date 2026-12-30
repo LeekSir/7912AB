@@ -335,8 +335,16 @@ static void ui_demo(void *priv)
 
 int ui_demo_task_init(void)
 {
+#if CONFIG_STORY_UI_LVGL_DEMO
+    /* LVGL 界面不需要旧的 ui_demo 线程（它只轮询旧 UI 消息、引用旧 UI 框架，
+       白白占 flash）；直接启动 LVGL 界面即可 */
+    extern void lvgl_story_demo_init(void);
+    lvgl_story_demo_init();
+    return 0;
+#else
     puts("ui_demo_task_init \n\n");
     return thread_fork("ui_demo", 11, 1024, 32, 0, ui_demo, NULL);
+#endif
 }
 #ifndef CONFIG_STORY_BRINGUP
 late_initcall(ui_demo_task_init);

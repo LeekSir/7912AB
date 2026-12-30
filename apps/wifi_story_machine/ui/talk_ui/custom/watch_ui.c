@@ -463,6 +463,7 @@ static uint8_t     ai_listen_beep;                   /* 1=本次开麦前先播�
 static uint8_t     ai_open_pending;                  /* 1=点对话缺网去配网，连上后回对话页 */
 static uint8_t     ai_wake_start;                    /* 1=本次打开由唤醒词触发，就绪后直接听 */
 static volatile uint8_t wake_word_req;               /* KWS 回调置位，LVGL 定时器消费 */
+static uint8_t     local_wake_media_paused;          /* 1=SD,2=BT：唤醒小杰时暂停的音乐源，交互结束恢复 */
 static lv_timer_t *ai_poll_tmr;                      /* 轮询 agent 真实状态 */
 static const char *ai_plat_name(void);               /* 当前平台名（豆包/千问） */
 
@@ -866,7 +867,9 @@ static void grid_tick_cb(lv_timer_t * t);
 static void toast_show(const char * txt);
 static void build_ai_screen(void);
 static void watch_ui_local_bubble_show(const char *txt, uint32_t ms);
-static void watch_ui_local_bubble_hide(void);static void ai_close(void);
+static void watch_ui_local_bubble_hide(void);
+static void local_media_pause_for_wake(void);
+static void local_media_resume_after_wake(void);static void ai_close(void);
 static void screen_enter_off(void);
 static void screen_music_stop(void);
 static void screen_off_worker_task(void *p);
@@ -12976,8 +12979,8 @@ void watch_ui_ai_open(void)
 {
     if(ota_step_busy()) return;     /* OTA 检查/下载期间不进入 AI 对话 */
     watch_ui_local_bubble_hide();
+    local_wake_media_paused = 0;    /* 进 AI 对话不再恢复唤醒时暂停的音乐（AI 焦点会停掉音乐） */
 
-    const uint8_t start_on_open = ai_wake_start;
     ai_wake_start = 0;
 
     if(get_call_status() != BT_CALL_HANGUP) {
@@ -12992,7 +12995,6 @@ void watch_ui_ai_open(void)
         /* 用户点开对话但没连 WiFi：先弹配网页，连上后自动回到对话 */
         speaker_toast("请先连接网络");
         ai_open_pending = 1;
-        ai_wake_start = start_on_open;     /* 配网成功后若是唤醒触发则直接听 */
         wifi_from_settings = 0;
         if(!wifi_is_on() && !wifi_on_pending) {
             wifi_on_pending = 1;
@@ -13016,26 +13018,17 @@ void watch_ui_ai_open(void)
 
     lv_scr_load(scr_ai);
 
-    /* 进入对话页立即建立云端连接；无论是唤醒词还是主动点进对话页，都直接进入收音
-       （主动切换过来就是想对话，不能停在等待态）。退出页面由 ai_voice_release() 断开云端。 */
+    /* 进入对话页只建立云端连接，停在“等待唤醒”，不自动开麦收音：
+       轻触屏幕或喊“小杰小杰”才开始一轮对话。退出页面由 ai_voice_release() 断开云端。 */
     ai_real = 1;
     ai_talking = 0;
     ai_session = 0;
     ai_listen_beep = 0;
+    ai_wake_start = 0;
     story_voice_subtitle_clear();       /* 新一轮对话：字幕清空 */
     ai_set_state(AI_IDLE);
     ai_voice_ensure_active();
     ai_poll_start();
-
-    if(start_on_open) {
-#if CONFIG_STORY_KWS_LEVEL_LOG
-        printf("WATCH_UI: open by wake word -> listen\n");
-#endif
-        ai_request_listen(1);
-    } else {
-        printf("WATCH_UI: open by touch -> listen\n");
-        ai_request_listen(0);
-    }
     speaker_statusbar_refresh();
 }
 
@@ -13884,6 +13877,8 @@ static void local_bubble_hide_cb(lv_timer_t * t)
     if(t) lv_timer_del(t);
     local_bubble_tmr = NULL;
     if(local_bubble) lv_obj_add_flag(local_bubble, LV_OBJ_FLAG_HIDDEN);
+    /* 气泡超时结束：恢复唤醒时暂停的音乐 */
+    local_media_resume_after_wake();
 }
 
 static void watch_ui_local_bubble_hide(void)
@@ -13898,6 +13893,7 @@ static void watch_ui_local_bubble_hide(void)
 static void local_bubble_click_cb(lv_event_t * e)
 {
     lv_event_stop_bubbling(e);
+    local_wake_media_paused = 0;    /* 进入 AI 对话：不恢复暂停的音乐 */
     watch_ui_local_bubble_hide();
     if(ota_step_busy() || power_key_is_user_off()) return;
     ai_wake_start = 1;
@@ -13941,6 +13937,56 @@ static void watch_ui_local_bubble_show(const char *txt, uint32_t ms)
 
     if(local_bubble_tmr) lv_timer_del(local_bubble_tmr);
     local_bubble_tmr = lv_timer_create(local_bubble_hide_cb, ms, NULL);
+}
+
+/* 唤醒小杰时先把正在播放的音乐（SD/蓝牙）暂停，避免喇叭声音影响本地语音交互；
+   气泡超时消失或执行了非“暂停播放”的指令后自动恢复播放 */
+static void local_media_pause_for_wake(void)
+{
+    if(local_wake_media_paused) return;
+    if(bt_call_active()) return;
+    if(ui_st.src == UI_SRC_SD && sd_music_active() && sd_music_is_playing()) {
+        sd_music_set_playing(0);
+        mus_playing = false;
+        if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
+        music_focus_sync();
+        local_wake_media_paused = 1;
+    } else if(ui_st.src == UI_SRC_BT && bt_switch_on && get_total_connect_dev() > 0 && mus_playing) {
+        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PAUSE, 0, NULL);
+        mus_cmd_pending = 1;
+        mus_cmd_target  = 0;
+        mus_cmd_tick    = lv_tick_get();
+        mus_playing = false;
+        if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PLAY);
+        music_focus_sync();
+        local_wake_media_paused = 2;
+    }
+}
+
+static void local_media_resume_after_wake(void)
+{
+    uint8_t src = local_wake_media_paused;
+
+    local_wake_media_paused = 0;
+    if(!src) return;
+    if(bt_call_active()) return;
+    if(src == 1 && ui_st.src == UI_SRC_SD && sd_music_active()) {
+        sd_music_set_playing(1);
+        mus_playing = sd_music_is_playing() ? true : false;
+        if(mus_play_sym) lv_label_set_text(mus_play_sym, mus_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+        music_focus_sync();
+    } else if(src == 2 && ui_st.src == UI_SRC_BT && bt_switch_on && get_total_connect_dev() > 0) {
+        if(!bt_music_channel_enabled()) bt_music_set_channel(1);
+        user_send_cmd_prepare(USER_CTRL_AVCTP_OPID_PLAY, 0, NULL);
+        mus_cmd_pending = 1;
+        mus_cmd_target  = 1;
+        mus_cmd_tick    = lv_tick_get();
+        mus_bt_pos_tick = lv_tick_get();
+        mus_bt_req_schedule(350);
+        mus_playing = true;
+        if(mus_play_sym) lv_label_set_text(mus_play_sym, LV_SYMBOL_PAUSE);
+        music_focus_sync();
+    }
 }
 
 static void watch_ui_local_cmd(uint8_t ret)
@@ -14044,6 +14090,14 @@ static void watch_ui_local_cmd(uint8_t ret)
 
     default:
         break;
+    }
+
+    /* 唤醒时暂停的音乐：除“暂停播放”外，执行完指令后恢复播放（音量调整能立刻听到，
+       切歌后继续放）；“暂停播放”则保持暂停 */
+    if(ret == 5) {
+        local_wake_media_paused = 0;
+    } else if(local_wake_media_paused) {
+        local_media_resume_after_wake();
     }
 }
 
@@ -14158,6 +14212,7 @@ static void wake_poll_cb(lv_timer_t * t)
     if(act == scr_alarm_ring) {
         /* 闹钟响铃中唤醒：先停铃声、退响铃页，再弹本地气泡 */
         alarm_ring_leave();
+        local_media_pause_for_wake();
         watch_ui_local_bubble_show("我在，请说\n说指令或点我对话", 4000);
         return;
     }
@@ -14174,6 +14229,7 @@ static void wake_poll_cb(lv_timer_t * t)
 #if CONFIG_STORY_KWS_LEVEL_LOG
     printf("WATCH_UI: wake word -> local bubble (scr=%p)\n", (void *)act);
 #endif
+    local_media_pause_for_wake();
     watch_ui_local_bubble_show("我在，请说\n说指令或点我对话", 4000);
 }
 

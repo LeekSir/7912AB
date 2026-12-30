@@ -457,7 +457,7 @@
 // #define CONFIG_ADPCM_ENC_ENABLE
 #define CONFIG_OPUS_DEC_ENABLE
 // #define CONFIG_AMR_ENC_ENABLE
-// #define CONFIG_AEC_ENC_ENABLE
+#define CONFIG_AEC_ENC_ENABLE                1   //打开AEC回声消除（软件 DAC 参考回采）
 // #define CONFIG_DNS_ENC_ENABLE
 // #define CONFIG_OGG_DEC_ENABLE
 
@@ -471,7 +471,9 @@
 #ifdef CONFIG_AEC_ENC_ENABLE
 #define CONFIG_USB_AUDIO_AEC_ENABLE          //usb mic使能回声消除功能
 // #define CONFIG_AEC_LINEIN_CHANNEL_ENABLE     //AEC回采使用硬件通道数据
-// #define CONFIG_AEC_USE_PLAY_MUSIC_ENABLE       //播歌时需要使用AEC
+/* 播歌时使用 AEC（DAC 软件回采 48k）：播放音乐/回答期间 KWS 和本地语音指令
+   需要消掉喇叭回声后才能听清唤醒词 */
+#define CONFIG_AEC_USE_PLAY_MUSIC_ENABLE     1
 
 // #define CONFIG_AEC_USE_SMS_TDE   //使用tde算法, 编码参数req.enc.aec_enable设置为2
 #endif

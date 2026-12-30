@@ -826,14 +826,23 @@ void aisp_resume(void)
 #endif
     {
         int err = server_request(__this->mic_enc, AUDIO_REQ_ENC, &req);
+#ifdef CONFIG_AEC_ENC_ENABLE
+        if (err && req.enc.aec_enable) {
+            /* AEC 打开失败（内存/参数问题）时退回无 AEC 重试一次，保证唤醒至少可用 */
+            printf("[KWS] enc open fail %d with aec, retry without aec\n", err);
+            req.enc.aec_enable = 0;
+            req.enc.aec_attr = NULL;
+            err = server_request(__this->mic_enc, AUDIO_REQ_ENC, &req);
+        }
+#endif
         if (err) {
             aisp_enc_open = 0;
             printf("[KWS] enc open fail %d\n", err);
             __this->run_flag = 0;       /* 允许下次 aisp_resume() 重试 */
         } else {
             aisp_enc_open = 1;
-#if CONFIG_STORY_KWS_LEVEL_LOG
-            printf("[KWS] mic open ok vol=%d\n", req.enc.volume);
+#if CONFIG_AEC_ENC_ENABLE
+            printf("[KWS] mic open ok vol=%d aec=%d\n", req.enc.volume, (int)req.enc.aec_enable);
 #endif
         }
     }

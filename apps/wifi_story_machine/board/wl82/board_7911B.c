@@ -342,6 +342,9 @@ static const struct dac_platform_data dac_data = {
     .fade_enable = 1,
     .fade_delay_ms = 10,
 #endif
+#ifdef CONFIG_AEC_USE_PLAY_MUSIC_ENABLE
+    .sr_points = 960,       /* 播歌 AEC 软件回采：一次中断取 960 点(48k 下 20ms) */
+#endif
 };
 static const struct adc_platform_data adc_data = {
     .sr_points = 256,
