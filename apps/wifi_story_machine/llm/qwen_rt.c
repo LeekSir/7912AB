@@ -412,9 +412,8 @@ static u32 qw_mic_peak;
 /* 静音自动收麦（VAD）：需要持续/累积的有效语音才算开口（过滤环境噪音、瞬时响声）；
    说完后静音 1s 自动提交；唤醒后 5s 没说话取消本轮；单次最长 10s */
 #define QW_VAD_PEAK                 800     /* 语音绝对门限（0~32767） */
-#define QW_VAD_FLOOR_RATIO          3       /* 需超过底噪的 3 倍 */
-#define QW_VAD_MIN_VOICE_MS         250     /* 累积有效语音 >=250ms 才算开口 */
-#define QW_VAD_GAP_MS               200     /* 字间/换气允许的间隙 */
+#define QW_VAD_MIN_VOICE_MS         180     /* 累积有效语音 >=180ms 才算开口（过滤瞬时噪音） */
+#define QW_VAD_GAP_MS               250     /* 字间/换气允许的间隙 */
 #define QW_VAD_SILENCE_MS           1000
 #define QW_VAD_NO_SPEECH_MS         5000
 #define QW_VAD_MAX_MS               10000
@@ -475,8 +474,9 @@ static int qw_mic_fwrite(void *file, void *data, u32 len)
         if (!qw_noise_floor) {
             qw_noise_floor = 150;
         }
-        /* 自适应语音门限：底噪的 3 倍，且不低于绝对门限 */
-        vthr = qw_noise_floor * QW_VAD_FLOOR_RATIO;
+        /* 自适应语音门限：底噪的 1.5 倍，且不低于绝对门限
+           （倍率不能太大：环境底噪抬升后再乘 3 会把正常距离说话也过滤掉） */
+        vthr = qw_noise_floor + qw_noise_floor / 2;
         if (vthr < QW_VAD_PEAK) {
             vthr = QW_VAD_PEAK;
         }

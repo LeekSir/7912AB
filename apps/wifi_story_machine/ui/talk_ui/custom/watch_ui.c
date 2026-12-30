@@ -441,6 +441,7 @@ static lv_obj_t *  ai_sub_user;                      /* 用户识别文本（一
 static lv_obj_t *  ai_sub_reply;                     /* AI 回答文本（两行，流式） */
 static uint32_t    ai_sub_ver;                       /* 已同步的字幕版本号 */
 static int         ai_sub_prog = 1000;               /* 上次显示时的回答播放进度 0..1000 */
+static uint32_t    ai_ready_talking_since;           /* AI_LISTEN 且开麦状态下持续 READY 的起点 */
 static lv_obj_t *  ai_dot[3];                        /* 思考三点 */
 static lv_timer_t *ai_auto_tmr;                      /* 三态自动推进 */
 static lv_obj_t *  ai_prev;                          /* 唤醒前的页面 */
@@ -12808,6 +12809,7 @@ static void ai_voice_poll_cb(lv_timer_t * t)
     switch (story_voice_get_state()) {
     case STORY_VOICE_STATE_CONNECTING:
     case STORY_VOICE_STATE_IDLE:
+        ai_ready_talking_since = 0;
         if (ai_state == AI_LISTEN && !ai_talking && ai_state_lbl) {
             label_set_text_if_changed(ai_state_lbl, "连接中...");
         }
@@ -12815,6 +12817,7 @@ static void ai_voice_poll_cb(lv_timer_t * t)
     case STORY_VOICE_STATE_READY:
         if (ai_state == AI_LISTEN) {
             if (!ai_talking) {
+                ai_ready_talking_since = 0;
                 /* 已请求收音且 agent 就绪：自动开麦进入「在听」 */
                 if (ai_start_talk_now() == 0) {
 #if CONFIG_STORY_KWS_LEVEL_LOG
@@ -12822,31 +12825,45 @@ static void ai_voice_poll_cb(lv_timer_t * t)
 #endif
                 }
             } else {
-                /* 已经开麦但一直没人说话：agent 静音超时取消了本轮，回静止等待 */
+                /* 已经开麦但一直没人说话：agent 静音超时取消了本轮，回静止等待。
+                   注意：刚请求开麦（播提示音/关播放器/打开麦克风）期间 agent 也可能
+                   短暂处于 READY，必须持续 READY >=400ms 才认定是真正的超时取消，
+                   否则会把刚唤醒的会话立刻打回待机并和 KWS 抢麦克风。 */
+                if (!ai_ready_talking_since) {
+                    ai_ready_talking_since = lv_tick_get();
+                } else if (lv_tick_get() - ai_ready_talking_since >= 400) {
+                    ai_ready_talking_since = 0;
 #if CONFIG_STORY_KWS_LEVEL_LOG
-                printf("WATCH_UI: listen timeout -> idle\n");
+                    printf("WATCH_UI: listen timeout -> idle\n");
 #endif
-                ai_voice_back_to_idle();
+                    ai_voice_back_to_idle();
+                }
             }
         } else if (ai_state == AI_THINK || ai_state == AI_REPLY) {
+            ai_ready_talking_since = 0;
             /* 回答结束（或被打断）：回到静止等待，云端连接保留。
                不做自动连续收音（持续开麦会把环境噪音当成对话），改为一句一唤醒/点屏 */
 #if CONFIG_STORY_KWS_LEVEL_LOG
             printf("WATCH_UI: answer done -> idle\n");
 #endif
             ai_voice_back_to_idle();
+        } else {
+            ai_ready_talking_since = 0;
         }
         break;
     case STORY_VOICE_STATE_LISTEN:
+        ai_ready_talking_since = 0;
         if (ai_state != AI_LISTEN) ai_set_state(AI_LISTEN);
         if (ai_state_lbl) label_set_text_if_changed(ai_state_lbl, "在听");
         if (!ai_talking) ai_talking = 1;
         break;
     case STORY_VOICE_STATE_THINKING:
+        ai_ready_talking_since = 0;
         ai_talking = 0;
         if (ai_state != AI_THINK) ai_set_state(AI_THINK);
         break;
     case STORY_VOICE_STATE_SPEAKING:
+        ai_ready_talking_since = 0;
         /* 唤醒提示音阶段对外也算 SPEAKING，但此时还在 LISTEN 等待开麦，
            不要切成“正在回答” */
         if (ai_state == AI_LISTEN && ai_talking) {
@@ -12856,6 +12873,7 @@ static void ai_voice_poll_cb(lv_timer_t * t)
         if (ai_state != AI_REPLY) ai_set_state(AI_REPLY);
         break;
     case STORY_VOICE_STATE_ERROR:
+        ai_ready_talking_since = 0;
         ai_talking = 0;
         if (ai_state != AI_IDLE) {
             speaker_toast("语音连接失败");
