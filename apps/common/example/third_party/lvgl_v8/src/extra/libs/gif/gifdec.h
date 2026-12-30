@@ -55,6 +55,10 @@ void gd_render_frame(gd_GIF *gif, uint8_t *buffer);
    不设置时沿用 GIF 头里的 background color index（用局部调色板时不可靠）。 */
 void gd_set_bg_color(uint8_t r, uint8_t g, uint8_t b);
 
+/* 上层亮度遮罩的黑色不透明度（0=不遮罩）。RGB565 渲染时据此做反向
+   有序抖动，抵消遮罩二次量化造成的渐变环带。 */
+void gd_set_dim_opa(uint8_t opa);
+
 int gd_get_frame(gd_GIF *gif);
 void gd_rewind(gd_GIF *gif);
 void gd_close_gif(gd_GIF *gif);

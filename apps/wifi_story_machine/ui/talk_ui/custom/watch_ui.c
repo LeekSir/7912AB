@@ -1240,6 +1240,9 @@ static void bright_apply(void)
     lv_obj_set_style_bg_opa(bright_ovl, opa, 0);
     if(opa == 0) lv_obj_add_flag(bright_ovl, LV_OBJ_FLAG_HIDDEN);
     else         lv_obj_clear_flag(bright_ovl, LV_OBJ_FLAG_HIDDEN);
+
+    /* 让 GIF 背景的反向抖动适配当前遮罩 alpha，避免 60% 调光后出现色带 */
+    ai_bg_set_dim_opa((uint8_t)opa);
 }
 
 /**********************

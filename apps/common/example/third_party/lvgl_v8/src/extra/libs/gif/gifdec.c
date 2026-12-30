@@ -25,6 +25,7 @@ typedef struct Table {
 
 static uint8_t gif_fixed_bg[3] = {0, 0, 0};
 static bool gif_fixed_bg_en;
+static uint8_t gd_dim_opa;
 
 void gd_set_bg_color(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -32,6 +33,11 @@ void gd_set_bg_color(uint8_t r, uint8_t g, uint8_t b)
     gif_fixed_bg[1] = g;
     gif_fixed_bg[2] = b;
     gif_fixed_bg_en = true;
+}
+
+void gd_set_dim_opa(uint8_t opa)
+{
+    gd_dim_opa = opa;
 }
 
 static gd_GIF   *gif_open(gd_GIF *gif);
@@ -551,28 +557,77 @@ static const uint8_t gd_bayer4[16] = {
 };
 static uint16_t gd_dither_lut[256 * 16];
 
+static inline uint32_t gd_udiv255(uint32_t x)
+{
+    return (x * 0x8081U) >> 23;
+}
+
+/* 遮罩后码值 k -> 反查能得到该显示码的最小预量化码 q */
+static uint8_t gd_inv_lookup(const uint8_t *inv, int levels, uint8_t *k)
+{
+    while (*k > 0 && inv[*k] == 0xFF) (*k)--;
+    while (*k < levels - 1 && inv[*k] == 0xFF) (*k)++;
+    return (inv[*k] == 0xFF) ? 0 : inv[*k];
+}
+
 static void gd_build_dither_lut(gd_Palette *pal)
 {
     int psz = pal->size;
     if (psz <= 0 || psz > 256) psz = 256;
+
+    /* 上层 bright_ovl 用 fill_normal 的尽快路径：opa 先对齐到 8 的倍数，
+       再按 lv_color_mix_premult(black, pix, 255-opa) 混合：
+       out = LV_UDIV255(code * mix)。这里把最终期望显示颜色反推回预量化码，
+       并在相邻显示码之间做有序抖动，避免遮罩二次量化产生色带。 */
+    uint32_t opa_adj = (((uint32_t)gd_dim_opa + 4) >> 3) << 3;
+    uint32_t mix = 255 - opa_adj;
+    if (mix > 255) mix = 255;
+
+    uint8_t inv_r[32], inv_g[64];
+    uint8_t max_r = 0, max_g = 0;
+    for (int i = 0; i < 32; i++) inv_r[i] = 0xFF;
+    for (int i = 0; i < 64; i++) inv_g[i] = 0xFF;
+    for (int q = 0; q < 32; q++) {
+        uint8_t k = (uint8_t)gd_udiv255((uint32_t)q * mix);
+        if (inv_r[k] == 0xFF) inv_r[k] = (uint8_t)q;
+        if (k > max_r) max_r = k;
+    }
+    for (int q = 0; q < 64; q++) {
+        uint8_t k = (uint8_t)gd_udiv255((uint32_t)q * mix);
+        if (inv_g[k] == 0xFF) inv_g[k] = (uint8_t)q;
+        if (k > max_g) max_g = k;
+    }
+
+    const uint32_t den = 255U * 255U;
     for (int pi = 0; pi < 256; pi++) {
         int sp = (pi < psz) ? pi : 0;
-        uint8_t r = pal->colors[sp * 3 + 0];
-        uint8_t g = pal->colors[sp * 3 + 1];
-        uint8_t b = pal->colors[sp * 3 + 2];
+        uint32_t r8 = pal->colors[sp * 3 + 0];
+        uint32_t g8 = pal->colors[sp * 3 + 1];
+        uint32_t b8 = pal->colors[sp * 3 + 2];
+
+        /* 期望显示颜色 = c8 * mix / 255（8bit），换成显示码单位 */
+        uint32_t r_num = r8 * mix * 31U;
+        uint32_t g_num = g8 * mix * 63U;
+        uint32_t b_num = b8 * mix * 31U;
+        uint32_t r0 = r_num / den, r_rem = r_num % den;
+        uint32_t g0 = g_num / den, g_rem = g_num % den;
+        uint32_t b0 = b_num / den, b_rem = b_num % den;
+
         for (int t = 0; t < 16; t++) {
-            int bv = gd_bayer4[t];
-            int ro = bv >> 1;       /* 5bit 步长 8：抖动偏移 0..7 */
-            int go = bv >> 2;       /* 6bit 步长 4：抖动偏移 0..3 */
-            int r5 = (r + ro) >> 3;
-            int g6 = (g + go) >> 2;
-            int b5 = (b + ro) >> 3;
-            if (r5 > 31) r5 = 31;
-            if (g6 > 63) g6 = 63;
-            if (b5 > 31) b5 = 31;
-            lv_color_t c = lv_color_make((uint8_t)(r5 << 3),
-                                         (uint8_t)(g6 << 2),
-                                         (uint8_t)(b5 << 3));
+            uint32_t bv = gd_bayer4[t];
+            uint32_t th = (2U * bv + 1U) * den;     /* 阈值 (bv+0.5)/16 */
+            uint8_t rk = (uint8_t)(r0 + ((r_rem * 32U) > th ? 1U : 0U));
+            uint8_t gk = (uint8_t)(g0 + ((g_rem * 32U) > th ? 1U : 0U));
+            uint8_t bk = (uint8_t)(b0 + ((b_rem * 32U) > th ? 1U : 0U));
+            if (rk > max_r) rk = max_r;
+            if (gk > max_g) gk = max_g;
+            if (bk > max_r) bk = max_r;
+            uint8_t rq = gd_inv_lookup(inv_r, 32, &rk);
+            uint8_t gq = gd_inv_lookup(inv_g, 64, &gk);
+            uint8_t bq = gd_inv_lookup(inv_r, 32, &bk);
+            lv_color_t c = lv_color_make((uint8_t)(rq << 3),
+                                         (uint8_t)(gq << 2),
+                                         (uint8_t)(bq << 3));
             gd_dither_lut[(pi << 4) | t] = c.full;
         }
     }

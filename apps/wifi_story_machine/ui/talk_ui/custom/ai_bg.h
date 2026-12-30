@@ -50,6 +50,7 @@ int  ai_bg_set_static_image(const lv_color_t *pixels, const char *sd_key);
 int  ai_bg_set_gif_data(uint8_t *data, uint32_t size, const char *sd_key);
 int  ai_bg_sd_pending(void);    /* 1=开机待恢复 SD 背景 */
 void ai_bg_sd_fail(void);       /* 恢复失败 -> 退回原表盘 */
+void ai_bg_set_dim_opa(uint8_t opa);    /* 亮度遮罩 alpha（0~255）变化时同步给 GIF 抖动 */
 
 #ifdef __cplusplus
 }

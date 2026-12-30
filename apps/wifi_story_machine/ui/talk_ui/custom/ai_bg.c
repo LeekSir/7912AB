@@ -808,6 +808,23 @@ int ai_bg_sd_pending(void)
     return (g_bg.inited && g_bg.sd_pending) ? 1 : 0;
 }
 
+/* UI 亮度遮罩变化时通知 GIF 渲染器：RGB565 反向抖动需要知道遮罩 alpha，
+   并重绘当前帧让新亮度下立即生效。 */
+void ai_bg_set_dim_opa(uint8_t opa)
+{
+#if LV_USE_GIF
+    gd_set_dim_opa(opa);
+    ai_bg_ctx_t *b = &g_bg;
+    if (b->inited && b->gif && b->img) {
+        gd_render_frame(b->gif, (u8 *)b->gif->canvas);
+        gif_scale_to_fb(b, (const u8 *)b->gif->canvas, b->gif->width, b->gif->height);
+        lv_obj_invalidate(b->img);
+    }
+#else
+    (void)opa;
+#endif
+}
+
 void ai_bg_sd_fail(void)
 {
     ai_bg_ctx_t *b = &g_bg;
