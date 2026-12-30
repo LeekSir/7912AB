@@ -441,6 +441,7 @@ static lv_obj_t *  ai_sub_user;                      /* 用户识别文本（一
 static lv_obj_t *  ai_sub_reply;                     /* AI 回答文本（两行，流式） */
 static uint32_t    ai_sub_ver;                       /* 已同步的字幕版本号 */
 static int         ai_sub_prog = 1000;               /* 上次显示时的回答播放进度 0..1000 */
+static int         ai_reveal_bytes;                  /* 回答字幕已露出的 UTF-8 字节数（只增不减） */
 static uint32_t    ai_ready_talking_since;           /* AI_LISTEN 且开麦状态下持续 READY 的起点 */
 static lv_obj_t *  ai_dot[3];                        /* 思考三点 */
 static lv_timer_t *ai_auto_tmr;                      /* 三态自动推进 */
@@ -12707,6 +12708,26 @@ static int ai_utf8_prefix_bytes(const char *s, int target)
     return i;
 }
 
+static uint32_t ai_utf8_cp(const char *p, int n)
+{
+    uint32_t cp;
+    unsigned char c = (unsigned char)p[0];
+
+    if (n <= 1) return c;
+    cp = c & ((n == 2) ? 0x1F : (n == 3) ? 0x0F : 0x07);
+    for (int i = 1; i < n; i++) {
+        cp = (cp << 6) | ((unsigned char)p[i] & 0x3F);
+    }
+    return cp;
+}
+
+static int ai_is_clause_sep(uint32_t cp)
+{
+    return cp == '!' || cp == '?' || cp == ',' || cp == ';' || cp == '\n' ||
+           cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0xFF0C ||
+           cp == 0xFF1B || cp == 0x3001;   /* 。！？，；、 */
+}
+
 static void ai_subtitle_refresh(void)
 {
     /* LVGL 线程专用静态缓冲，避免占用 8KB LVGL 任务栈 */
@@ -12744,17 +12765,68 @@ static void ai_subtitle_refresh(void)
     }
     if(reply[0]) {
         ai_text_sanitize(reply, san, sizeof(san));
-        if(prog < 1000 && san[0]) {
-            /* 云端转写比 TTS 播报快：按语音播放进度逐步露出文字，做到文字与语音对应 */
+        {
             int total = (int)strlen(san);
-            int cut = ai_utf8_prefix_bytes(san, total * prog / 1000);
-            san[cut] = 0;
+
+            if(total <= 0) {
+                ai_reveal_bytes = 0;
+            } else {
+                int target;
+
+                if(ai_reveal_bytes > total) ai_reveal_bytes = total;
+                if(prog >= 1000) {
+                    target = total;
+                } else {
+                    target = total * prog / 1000;
+                }
+                if(target > total) target = total;
+                /* 只前进不后退：流式阶段音频总时长在变，播放百分比可能短暂回落，
+                   旧实现会跟着倒退导致字幕反复闪烁 */
+                if(target > ai_reveal_bytes) {
+                    int cut = ai_utf8_prefix_bytes(san, target);
+                    if(cut > ai_reveal_bytes) ai_reveal_bytes = cut;
+                }
+                if(prog >= 1000) ai_reveal_bytes = total;   /* 播完显示全文 */
+                if(ai_reveal_bytes > total) ai_reveal_bytes = total;
+            }
+
+            if(ai_reveal_bytes > 0) {
+                if(prog >= 1000 || ai_reveal_bytes >= total) {
+                    /* 播完/空闲：显示完整回答的末尾两行 */
+                    ai_fit_tail(san, body, sizeof(body), 262 * 2 - 56);
+                    snprintf(rline, sizeof(rline), "%s：%s", ai_plat_name(), body);
+                    show_reply = 1;
+                } else {
+                    /* 播报中：按分句只显示当前这一句（已露出的前缀），文字从左到右匀速增长，
+                       说完整句后换下一句，不再整段左移/重排闪烁 */
+                    int i = 0, seg_start = 0, prev_start = 0;
+                    int cut_start;
+
+                    san[ai_reveal_bytes] = 0;
+                    while(i < ai_reveal_bytes) {
+                        int n = ai_utf8_len(san + i);
+                        uint32_t cp;
+
+                        if(n <= 0 || i + n > ai_reveal_bytes) break;
+                        cp = ai_utf8_cp(san + i, n);
+                        i += n;
+                        if(ai_is_clause_sep(cp)) {
+                            prev_start = seg_start;
+                            seg_start = i;
+                        }
+                    }
+                    cut_start = (seg_start >= ai_reveal_bytes) ? prev_start : seg_start;
+                    if(cut_start < 0 || cut_start > ai_reveal_bytes) cut_start = 0;
+                    if(ai_text_has_visible(san + cut_start)) {
+                        ai_fit_tail(san + cut_start, body, sizeof(body), 262 * 2 - 56);
+                        snprintf(rline, sizeof(rline), "%s：%s", ai_plat_name(), body);
+                        show_reply = 1;
+                    }
+                }
+            }
         }
-        if(ai_text_has_visible(san)) {
-            ai_fit_tail(san, body, sizeof(body), 262 * 2 - 56);  /* 预留“豆包：” */
-            snprintf(rline, sizeof(rline), "%s：%s", ai_plat_name(), body);
-            show_reply = 1;
-        }
+    } else {
+        ai_reveal_bytes = 0;
     }
 
     if(!show_user && !show_reply) {
@@ -13975,15 +14047,14 @@ static void watch_ui_local_cmd(uint8_t ret)
     }
 }
 
-/* jlkws 唤醒词回调（运行在 KWS 任务里）：只置位，不直接碰 LVGL
-   ret=2 小杰小杰 / ret=3 小杰同学 */
-static volatile uint8_t wake_word_ret;
+/* jlkws 唤醒词回调（运行在 KWS 任务里）：只置位，不直接碰 LVGL */
 void app_wake_word_detected(int ret)
 {
 #if CONFIG_STORY_KWS_LEVEL_LOG
     printf("WATCH_UI: wake callback ret=%d\n", ret);
+#else
+    (void)ret;
 #endif
-    wake_word_ret = (uint8_t)ret;
     wake_word_req = 1;
 }
 
@@ -14085,41 +14156,25 @@ static void wake_poll_cb(lv_timer_t * t)
 
     if(act == NULL || act == scr_boot) return;
     if(act == scr_alarm_ring) {
-        /* 闹钟响铃中唤醒：先停铃声、退响铃页 */
+        /* 闹钟响铃中唤醒：先停铃声、退响铃页，再弹本地气泡 */
         alarm_ring_leave();
-        if(wake_word_ret == 2) {
-            watch_ui_local_bubble_show("我在，请说\n说指令或点我对话", 4000);
-            return;
-        }
-        ai_wake_start = 1;
-        watch_ui_ai_open();
+        watch_ui_local_bubble_show("我在，请说\n说指令或点我对话", 4000);
         return;
     }
 
     if(act == scr_ai) {
-        /* 静止等待时唤醒词触发一轮收音（播提示音）；听/思考/回答中忽略 */
+        /* AI 页内唤醒：静止等待时直接开始一轮云端收音（播提示音）；听/思考/回答中忽略 */
         if(ai_real && ai_state == AI_IDLE) ai_request_listen(1);
         return;
     }
 
-    /* 非 AI 页面：
-       - “小杰小杰”(ret=2)：不跳 AI 对话，弹端侧语音气泡；KWS 继续监听本地指令词，
-         可接着说“播放音乐/暂停播放/增大音量/下一首”等；点气泡才进入云端对话
-       - “小杰同学”(ret=3)：直接进入云端 AI 对话 */
-    if(wake_word_ret == 2) {
+    /* 非 AI 页面（表盘/设置/音乐/配网等）：唤醒不跳 AI 对话页也不跳配网页，
+       只弹端侧语音气泡；KWS 继续监听本地指令词（播放/暂停/音量±/上下首），
+       点气泡才进入云端 AI 对话。不依赖唤醒词返回值映射，两个唤醒词行为一致。 */
 #if CONFIG_STORY_KWS_LEVEL_LOG
-        printf("WATCH_UI: wake word -> local bubble (scr=%p)\n", (void *)act);
+    printf("WATCH_UI: wake word -> local bubble (scr=%p)\n", (void *)act);
 #endif
-        watch_ui_local_bubble_show("我在，请说\n说指令或点我对话", 4000);
-        return;
-    }
-    if(ai_open_pending) return;
-
-#if CONFIG_STORY_KWS_LEVEL_LOG
-    printf("WATCH_UI: wake word -> ai open (scr=%p)\n", (void *)act);
-#endif
-    ai_wake_start = 1;
-    watch_ui_ai_open();
+    watch_ui_local_bubble_show("我在，请说\n说指令或点我对话", 4000);
 }
 
 /**********************

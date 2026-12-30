@@ -47,7 +47,7 @@
 #define QW_B64_BUF_SIZE             (QW_SEND_FRAME_BYTES * 4 / 3 + 8)
 #define QW_TX_BUF_SIZE              (QW_B64_BUF_SIZE + 128)
 #define QW_PCM_CACHE_SIZE           (QW_OUTPUT_RATE * 2)    /* 1s 24k mono PCM16 */
-#define QW_DAC_VOLUME               70
+#define QW_DAC_VOLUME               35
 #define QW_RESPONSE_TIMEOUT_MS      20000
 
 /* ---------------- 状态 ---------------- */

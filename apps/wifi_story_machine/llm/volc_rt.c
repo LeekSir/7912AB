@@ -48,7 +48,7 @@
 #define VR_B64_BUF_SIZE             (VR_SEND_FRAME_BYTES * 4 / 3 + 8)
 #define VR_TX_BUF_SIZE              (VR_B64_BUF_SIZE + 128)
 #define VR_PCM_CACHE_SIZE           (VR_SAMPLE_RATE * 2)    /* 0.5s mono PCM16 */
-#define VR_DAC_VOLUME               70
+#define VR_DAC_VOLUME               35
 #define VR_RESPONSE_TIMEOUT_MS      20000
 
 /* ---------------- 状态 ---------------- */
