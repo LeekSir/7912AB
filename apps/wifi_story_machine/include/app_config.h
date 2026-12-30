@@ -369,7 +369,7 @@
 #define WANSON_ALGORITHM 	3 //华镇算法,测试版只能够正确识别1000次
 #define JLKWS_ALGORITHM 	4 //杰理算法,现阶段仅用于测试效果
 
-/* 语音唤醒：杰理 JLKWS（模型唤醒词：小杰小杰 / 小杰同学）。
+/* 语音唤醒：AISP（思必驰）单麦打断唤醒，当前测试唤醒词：你好小乐。
  * 打开后无需按屏幕，唤醒词触发后自动聆听：
  *   - 说话后静音 1s 自动上传
  *   - 唤醒后 5s 没说话自动结束
@@ -378,9 +378,9 @@
 #define CONFIG_STORY_WAKE_WORD_ENABLE           1
 #if CONFIG_STORY_WAKE_WORD_ENABLE
 /* board_7911B_dui_cfg.h 先定义了 CONFIG_ASR_ALGORITHM=AISP_ALGORITHM，
-   这里显式覆盖为 JLKWS，避免依赖头文件包含顺序。 */
+   这里显式指定 AISP，避免依赖头文件包含顺序。 */
 #undef CONFIG_ASR_ALGORITHM
-#define CONFIG_ASR_ALGORITHM                    JLKWS_ALGORITHM
+#define CONFIG_ASR_ALGORITHM                    AISP_ALGORITHM
 /* KWS 调试日志（10s 峰值/帧率/回调速率、enc open、wake 详情等）：
  * 日常使用关闭，排查唤醒问题时改成 1 重新编译。 */
 #ifndef CONFIG_STORY_KWS_LEVEL_LOG

@@ -55,11 +55,14 @@
 #define TCFG_SD_DET_MODE        SD_CMD_DECT
 
 /* 板上 MIC：MIC0 差分（PA1/PA2）为主 mic；MIC1 差分（PH8/PH9）是功放回采 AEC，
-   没有 MIC2。阶段2 mic 调试先只开 MIC0。 */
+   没有 MIC2。AISP 单麦打断唤醒使用 MIC0 主麦 + MIC1 回采做 AEC 参考。 */
 #undef TCFG_MIC_CHANNEL_MAP
 #undef TCFG_MIC_CHANNEL_NUM
-#define TCFG_MIC_CHANNEL_MAP    LADC_CH_MIC0_P_N
-#define TCFG_MIC_CHANNEL_NUM    1
+#define TCFG_MIC_CHANNEL_MAP    (LADC_CH_MIC0_P_N | LADC_CH_MIC1_P_N)
+#define TCFG_MIC_CHANNEL_NUM    2
+#define CONFIG_AISP_DUAL_MIC_ALGORITHM 0    /* 本板只有 1 个主麦，走单麦打断唤醒 */
+#undef CONFIG_AISP_LINEIN_ADC_CHANNEL
+#define CONFIG_AISP_LINEIN_ADC_CHANNEL 1    /* MIC1(PH8/PH9) 差分回采作 AEC 参考 */
 
 /* 阶段3：NT1137G0020-V2 屏，240x296，JD9853（ST7789 兼容），4L1P SPI
    - 触摸靶测试：面板原生竖屏 240x296，5 个靶环全部可见，触摸 1:1 便于标定

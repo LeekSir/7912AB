@@ -895,7 +895,7 @@ LFLAGS := \
 	../../../../cpu/wl82/liba/libdrc.a \
 	../../../../cpu/wl82/liba/net_server.a \
 	../../../../cpu/wl82/liba/video_rec_server.a \
-	../../../../cpu/wl82/liba/aisIntlib_single_xiaoai.a \
+	../../../../cpu/wl82/liba/aisIntlib_single_xiaole.a \
 	../../../../cpu/wl82/liba/libaisp_single.a \
 	../../../../cpu/wl82/liba/libauth_aisp.a \
 	../../../../cpu/wl82/liba/libauth.a \

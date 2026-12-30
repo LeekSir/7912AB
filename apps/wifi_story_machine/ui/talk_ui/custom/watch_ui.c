@@ -170,7 +170,7 @@ extern const lv_img_dsc_t sunflower_logo_img;  /* custom/sunflower_logo.c：开�
 #define WATCH_SHOT     0
 
 /* 空闲息屏省电：3 分钟无操作（触摸/语音交互）→ 关背光并暂停画面刷新，
-   双击屏幕或语音“小杰”唤醒；单击电源键可切换息屏/唤醒。
+   双击屏幕或语音“你好小乐”唤醒；单击电源键可切换息屏/唤醒。
    超时时间可由编译参数覆盖（便于模拟器验证）。 */
 #define WATCH_IDLE_SCREEN_OFF_ENABLE 1
 #ifndef WATCH_IDLE_SCREEN_OFF_MS
@@ -1286,7 +1286,11 @@ static void kws_ensure_open(void)
     if(app_kws_running && !aisp_is_ready()) {
         /* 刚 open 还在加载模型，先给它 3s */
         if(now - kws_open_tick < 3000) return;
+#if (defined CONFIG_ASR_ALGORITHM) && (CONFIG_ASR_ALGORITHM == AISP_ALGORITHM)
+        if(kws_retry_cnt >= 120) return;    /* AISP 首次需联网授权，给更长的重试窗口 */
+#else
         if(kws_retry_cnt >= 10) return;
+#endif
         if(now - kws_last_try < 1500) return;
         kws_retry_cnt++;
 #if CONFIG_STORY_KWS_LEVEL_LOG
@@ -12643,7 +12647,7 @@ static void build_ai_screen(void)
     ai_wake_hint = lv_label_create(scr_ai);
     lv_obj_set_style_text_font(ai_wake_hint, &lv_font_music_16, 0);
     lv_obj_set_style_text_color(ai_wake_hint, C_SUB, 0);
-    lv_label_set_text(ai_wake_hint, "说“小杰小杰”或轻触说话");
+    lv_label_set_text(ai_wake_hint, "说“你好小乐”或轻触说话");
     lv_obj_align(ai_wake_hint, LV_ALIGN_TOP_MID, 0, 64);
 
     ai_plat_apply();
@@ -13163,7 +13167,7 @@ static void wake_poll_cb(lv_timer_t * t)
         if(on != hint_on) {
             hint_on = on;
             lv_label_set_text(ai_wake_hint,
-                              on ? "说“小杰小杰”或轻触说话"
+                              on ? "说“你好小乐”或轻触说话"
                                  : "唤醒词未就绪，轻触说话");
             lv_obj_set_style_text_color(ai_wake_hint, on ? C_SUB : C_ORANGE, 0);
         }
@@ -13242,7 +13246,7 @@ static void wake_poll_cb(lv_timer_t * t)
  *   息屏省电：3 分钟无操作关背光/停刷新，双击触摸或唤醒词点亮
  **********************/
 /* 息屏期间关掉 LVGL 标脏与背光，不再渲染/推屏省电；KWS 与触摸轮询线程保持运行，
-   保证双击触摸点亮和“小杰”语音唤醒可用。 */
+   保证双击触摸点亮和“你好小乐”语音唤醒可用。 */
 static void screen_invalidate_all(void)
 {
     lv_obj_t * scr = lv_scr_act();

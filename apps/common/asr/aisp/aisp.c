@@ -12,7 +12,9 @@
 
 #if (defined CONFIG_ASR_ALGORITHM) && (CONFIG_ASR_ALGORITHM == AISP_ALGORITHM)
 
-#if defined CONFIG_VIDEO_ENABLE || defined CONFIG_NO_SDRAM_ENABLE
+#if defined CONFIG_AISP_DUAL_MIC_ALGORITHM
+#define AISP_DUAL_MIC_ALGORITHM    CONFIG_AISP_DUAL_MIC_ALGORITHM
+#elif defined CONFIG_VIDEO_ENABLE || defined CONFIG_NO_SDRAM_ENABLE
 #define AISP_DUAL_MIC_ALGORITHM    0   //0选择单mic/1选择双mic算法
 #else
 #define AISP_DUAL_MIC_ALGORITHM    1   //0选择单mic/1选择双mic算法
@@ -107,12 +109,29 @@ static struct {
 
 #define __this (&aisp_server)
 
+void aisp_suspend(void);
+void aisp_resume(void);
+extern void app_wake_word_detected(int ret);
+
+/* 与 jlkws.c 保持同一套供 LVGL 唤醒轮询查询的接口 */
+static volatile u8 aisp_task_dead = 1;
+int aisp_is_ready(void)
+{
+    return __this->auth_flag ? 1 : 0;
+}
+
+int aisp_is_enc_open(void)
+{
+    return (__this->run_flag && __this->mic_enc) ? 1 : 0;
+}
+
 static int wtk_handler(void *pvUsrData, int iIdx, char *pcJson)
 {
     struct key_event key = {0};
     json_object *obj = NULL;
     json_object *keyword = NULL;
     const char *str_keyword = NULL;
+    bool is_wake = 0;
 
     /* printf("Channel %d wakeuped; Details: %s\n", iIdx, pcJson); */
 #if 0
@@ -154,8 +173,17 @@ static int wtk_handler(void *pvUsrData, int iIdx, char *pcJson)
                 key.action = KEY_EVENT_CLICK;
                 key.value = KEY_PHONE;
             } else {
-                key.action = KEY_EVENT_CLICK;
-                key.value = KEY_ENC;
+                /* 唤醒词（你好小乐）或其它词条：交给 LVGL 唤醒流程，
+                   不再发旧 KEY_ENC 收音事件 */
+                is_wake = 1;
+            }
+
+            if (is_wake) {
+                printf("[AISP] wake word: %s\n", str_keyword);
+                aisp_suspend();
+                app_wake_word_detected(2);
+                json_object_put(obj);
+                return 0;
             }
 
             key.type = KEY_EVENT_USER;
@@ -250,6 +278,8 @@ static void aisp_task(void *priv)
     LDEEW_ENGINE_S *pstLfespdEng = NULL;
     u32 memPoolLen = LDEEW_memSize();  //获取算法需要的heap大小
     u32 mic_len, linein_len;
+    void *pcMemPool = NULL;
+    int engine_started = 0;
 
     printf("aisp_main run 0x%x,%s\r\n", (u32)LDEEW_version(), LDEEW_version());
     printf("memPoolLen is:%d\n", memPoolLen);
@@ -262,23 +292,23 @@ static void aisp_task(void *priv)
     extern int app_dui_auth_second(dui_auth_info_t *auth_info, u8 mark);
     if (0 != app_dui_auth_second(&auth_info, 0)) {
         printf("dui auth fail, please contact aispeech!!!\n");
-        return;
+        goto __task_exit;
     }
     puts("app_dui_auth_second ok\n");
 
-    void *pcMemPool = calloc(1, memPoolLen);  //申请内存
+    pcMemPool = calloc(1, memPoolLen);  //申请内存
     if (NULL == pcMemPool) {
-        return;
+        goto __task_exit;
     }
 
-    /* start engine and pass auth cfg*/
-    pstLfespdEng = LDEEW_RUN(pcMemPool, memPoolLen, "words=xiao ai tong xue,da sheng yi dian,xiao sheng yi dian,zan ting bo fang,xia yi shou;thresh=0.60,0.32,0.32,0.33,0.33;", wtk_handler, aec_handler); //唤醒词：小爱同学
-    /* pstLfespdEng = LDEEW_RUN(pcMemPool, memPoolLen, "words=ni hao xiao le,da sheng yi dian,xiao sheng yi dian,zan ting bo fang,xia yi shou;thresh=0.60,0.32,0.32,0.33,0.33;", wtk_handler, aec_handler); //唤醒词：你好小乐 */
+    /* start engine and pass auth cfg：唤醒词 你好小乐 */
+    pstLfespdEng = LDEEW_RUN(pcMemPool, memPoolLen, "words=ni hao xiao le,da sheng yi dian,xiao sheng yi dian,zan ting bo fang,xia yi shou;thresh=0.60,0.32,0.32,0.33,0.33;", wtk_handler, aec_handler);
     if (NULL == pstLfespdEng || pstLfespdEng == (void *)0xffffffff) {
         printf("LDEEW_Start auth fail \n");
-        free(pcMemPool);
-        return;
+        pstLfespdEng = NULL;
+        goto __task_exit;
     }
+    engine_started = 1;
     printf("LDEEW_Start auth OK \n");
 
     __this->auth_flag = 1;
@@ -385,12 +415,17 @@ static void aisp_task(void *priv)
         }
     }
 
-    task_kill("uda_main");
-
-    free(pcMemPool);
-
+__task_exit:
+    if (engine_started) {
+        task_kill("uda_main");
+    }
+    if (pcMemPool) {
+        free(pcMemPool);
+    }
     __this->auth_flag = 0;
     __this->run_flag = 0;
+    aisp_task_dead = 1;
+    __this->pid = 0;
 }
 
 static void enc_server_event_handler(void *priv, int argc, int *argv)
@@ -480,16 +515,38 @@ void *get_asr_read_input_cb(void)
 
 int aisp_open(u16 sample_rate)
 {
+    /* 已有任务在加载/运行（或正在联网授权）：不重复 fork */
+    if (__this->auth_flag || !aisp_task_dead) {
+        return 0;
+    }
+    if (__this->mic_enc) {
+        server_close(__this->mic_enc);
+        __this->mic_enc = NULL;
+    }
+#ifndef CONFIG_AISP_DIFFER_MIC_REPLACE_LINEIN
+    if (__this->linein_enc) {
+        server_close(__this->linein_enc);
+        __this->linein_enc = NULL;
+    }
+#endif
     __this->exit_flag = 0;
+    __this->auth_flag = 0;
+    __this->run_flag = 0;
     __this->mic_enc = server_open("audio_server", "enc");
+    if (!__this->mic_enc) {
+        printf("[AISP] open enc fail\n");
+        return -1;
+    }
 #ifndef CONFIG_AISP_DIFFER_MIC_REPLACE_LINEIN
     __this->linein_enc = server_open("audio_server", "enc");
 #endif
     server_register_event_handler(__this->mic_enc, NULL, enc_server_event_handler);
     cbuf_init(&__this->mic_cbuf, __this->mic_buf, sizeof(__this->mic_buf));
 #ifndef CONFIG_AISP_DIFFER_MIC_REPLACE_LINEIN
-    server_register_event_handler(__this->linein_enc, NULL, enc_server_event_handler);
-    cbuf_init(&__this->linein_cbuf, __this->linein_buf, sizeof(__this->linein_buf));
+    if (__this->linein_enc) {
+        server_register_event_handler(__this->linein_enc, NULL, enc_server_event_handler);
+        cbuf_init(&__this->linein_cbuf, __this->linein_buf, sizeof(__this->linein_buf));
+    }
 #endif
 #ifdef WIFI_PCM_STREAN_SOCKET_ENABLE
     cbuf_init(&__this->aec_cbuf, __this->aec_buf, sizeof(__this->aec_buf));
@@ -502,12 +559,28 @@ int aisp_open(u16 sample_rate)
 
     os_sem_create(&__this->sem, 0);
     __this->sample_rate = sample_rate;
+    aisp_task_dead = 0;
+    __this->pid = 0;
 
+    /* 注意：thread_fork 成功返回 0，线程 pid 通过 &__this->pid 回填；
+       stk_size 单位是 4 字节。不要把返回值写回 pid。 */
+    int ret;
 #if AISP_DUAL_MIC_ALGORITHM
-    return thread_fork("aisp", 3, 3328, 0, &__this->pid, aisp_task, __this);
+    ret = thread_fork("aisp", 3, 3328, 0, &__this->pid, aisp_task, __this);
 #else
-    return thread_fork("aisp", 3, 3840, 0, &__this->pid, aisp_task, __this);
+    ret = thread_fork("aisp", 3, 3840, 0, &__this->pid, aisp_task, __this);
 #endif
+    if (ret < 0) {
+        printf("[AISP] task fork fail %d\n", ret);
+        aisp_task_dead = 1;
+        __this->pid = 0;
+        if (__this->mic_enc) { server_close(__this->mic_enc); __this->mic_enc = NULL; }
+#ifndef CONFIG_AISP_DIFFER_MIC_REPLACE_LINEIN
+        if (__this->linein_enc) { server_close(__this->linein_enc); __this->linein_enc = NULL; }
+#endif
+        return ret;
+    }
+    return ret;
 }
 
 void aisp_suspend(void)
@@ -640,7 +713,13 @@ void aisp_close(void)
     }
 #endif
 
-    thread_kill(&__this->pid, KILL_WAIT);
+    if (__this->pid > 0) {
+        thread_kill(&__this->pid, KILL_WAIT);
+    }
+    __this->pid = 0;
+    __this->auth_flag = 0;
+    __this->run_flag = 0;
+    aisp_task_dead = 1;
 }
 
 extern int wifi_get_mac(u8 *mac_addr);
