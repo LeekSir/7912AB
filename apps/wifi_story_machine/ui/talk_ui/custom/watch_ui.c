@@ -440,6 +440,7 @@ static lv_obj_t *  ai_sub_box;                       /* 底部对话字幕面板
 static lv_obj_t *  ai_sub_user;                      /* 用户识别文本（一行） */
 static lv_obj_t *  ai_sub_reply;                     /* AI 回答文本（两行，流式） */
 static uint32_t    ai_sub_ver;                       /* 已同步的字幕版本号 */
+static int         ai_sub_prog = 1000;               /* 上次显示时的回答播放进度 0..1000 */
 static lv_obj_t *  ai_dot[3];                        /* 思考三点 */
 static lv_timer_t *ai_auto_tmr;                      /* 三态自动推进 */
 static lv_obj_t *  ai_prev;                          /* 唤醒前的页面 */
@@ -12692,6 +12693,18 @@ static int ai_text_has_visible(const char *s)
     return 0;
 }
 
+static int ai_utf8_prefix_bytes(const char *s, int target)
+{
+    int i = 0;
+
+    while (s[i] && i < target) {
+        int n = ai_utf8_len(s + i);
+        if (i + n > target) break;
+        i += n;
+    }
+    return i;
+}
+
 static void ai_subtitle_refresh(void)
 {
     /* LVGL 线程专用静态缓冲，避免占用 8KB LVGL 任务栈 */
@@ -12702,12 +12715,16 @@ static void ai_subtitle_refresh(void)
     static char uline[STORY_VOICE_SUB_USER_MAX + 32];
     static char rline[STORY_VOICE_SUB_REPLY_MAX + 48];
     uint32_t ver;
-    int show_user = 0, show_reply = 0;
+    int prog, show_user = 0, show_reply = 0;
 
     if(!ai_sub_box) return;
     ver = story_voice_subtitle_version();
-    if(ver == ai_sub_ver) return;
+    prog = story_voice_play_progress();
+    if(prog < 0) prog = 0;
+    if(prog > 1000) prog = 1000;
+    if(ver == ai_sub_ver && prog == ai_sub_prog) return;
     ai_sub_ver = ver;
+    ai_sub_prog = prog;
 
     user[0] = 0;
     reply[0] = 0;
@@ -12725,6 +12742,12 @@ static void ai_subtitle_refresh(void)
     }
     if(reply[0]) {
         ai_text_sanitize(reply, san, sizeof(san));
+        if(prog < 1000 && san[0]) {
+            /* 云端转写比 TTS 播报快：按语音播放进度逐步露出文字，做到文字与语音对应 */
+            int total = (int)strlen(san);
+            int cut = ai_utf8_prefix_bytes(san, total * prog / 1000);
+            san[cut] = 0;
+        }
         if(ai_text_has_visible(san)) {
             ai_fit_tail(san, body, sizeof(body), 262 * 2 - 56);  /* 预留“豆包：” */
             snprintf(rline, sizeof(rline), "%s：%s", ai_plat_name(), body);
@@ -12756,23 +12779,6 @@ static void ai_subtitle_refresh(void)
         lv_obj_set_pos(ai_sub_reply, 6, show_user ? 24 : 2);
     } else {
         ai_vis(ai_sub_reply, false);
-    }
-}
-
-/* 连续对话：回答结束/被 打断 后自动进入下一轮收音（无需再点屏幕/唤醒）。
-   若一直无人说话，agent 会在静音超时后取消本轮，poll 收到 READY 再回 AI_IDLE。 */
-static void ai_continue_listen(void)
-{
-    if(!ai_real || ai_state == AI_LISTEN) return;
-
-    ai_listen_beep = 0;
-    ai_set_state(AI_LISTEN);
-    if(ai_state_lbl) label_set_text_if_changed(ai_state_lbl, "连接中...");
-    ai_kws_suspend();
-    if(ai_start_talk_now() == 0) {
-#if CONFIG_STORY_KWS_LEVEL_LOG
-        printf("WATCH_UI: continue listen\n");
-#endif
     }
 }
 
@@ -12823,11 +12829,12 @@ static void ai_voice_poll_cb(lv_timer_t * t)
                 ai_voice_back_to_idle();
             }
         } else if (ai_state == AI_THINK || ai_state == AI_REPLY) {
-            /* 回答结束 / 被用户打断：连续对话，自动进入下一轮收音 */
+            /* 回答结束（或被打断）：回到静止等待，云端连接保留。
+               不做自动连续收音（持续开麦会把环境噪音当成对话），改为一句一唤醒/点屏 */
 #if CONFIG_STORY_KWS_LEVEL_LOG
-            printf("WATCH_UI: answer done -> continue listen\n");
+            printf("WATCH_UI: answer done -> idle\n");
 #endif
-            ai_continue_listen();
+            ai_voice_back_to_idle();
         }
         break;
     case STORY_VOICE_STATE_LISTEN:

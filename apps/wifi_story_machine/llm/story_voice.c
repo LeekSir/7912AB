@@ -152,6 +152,18 @@ static int sv_agent_interrupt(int platform)
     }
 }
 
+static int sv_agent_play_progress(int platform)
+{
+    switch (platform) {
+    case STORY_VOICE_PLATFORM_VOLC:
+        return volc_rt_play_progress();
+    case STORY_VOICE_PLATFORM_QWEN:
+        return qwen_rt_play_progress();
+    default:
+        return 1000;
+    }
+}
+
 /* ---------------- 对话字幕 ---------------- */
 
 static char sv_sub_user[STORY_VOICE_SUB_USER_MAX];
@@ -786,6 +798,14 @@ int story_voice_interrupt(void)
         return -1;
     }
     return sv_agent_interrupt(sv_selected);
+}
+
+int story_voice_play_progress(void)
+{
+    if (!sv_inited || sv_switching || sv_pending >= 0) {
+        return 1000;
+    }
+    return sv_agent_play_progress(sv_selected);
 }
 
 int story_voice_get_state(void)

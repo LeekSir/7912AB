@@ -31,6 +31,7 @@ int volc_rt_stop_talk(void);
 int volc_rt_interrupt(void);
 int volc_rt_get_state(void);
 int volc_rt_is_playing(void);
+int volc_rt_play_progress(void);   /* 回答语音播放进度 0..1000 */
 const char *volc_rt_state_str(void);
 
 #endif /* __VOLC_RT_H__ */

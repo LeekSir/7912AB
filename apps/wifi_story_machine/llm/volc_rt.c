@@ -66,6 +66,8 @@ static volatile int vr_monitor;         /* 1=思考/回答期间麦克风做打�
 static volatile int vr_barge;           /* 1=监听检测到用户说话，run loop 处理打断 */
 static volatile u32 vr_play_peak;       /* 最近一帧播放 PCM 峰值（回声门限参考） */
 static sv_barge_mon_t vr_mon;           /* 打断检测状态（story_voice 共用算法） */
+static volatile u32 vr_audio_total_bytes;   /* 本轮回答已收到的 PCM 字节（mono 16k） */
+static volatile u32 vr_play_start_ms;       /* 本轮回答开始播放的时刻 */
 static u32 vr_idle_pcm_ms;              /* 空闲关解码器前的尾音等待起点 */
 static int vr_rx_audio_pkts;
 static int vr_tx_frames;
@@ -406,13 +408,21 @@ static u32 vr_mic_bytes;
 static u32 vr_mic_cb_cnt;
 static u32 vr_mic_peak;
 
-/* 静音自动收麦：说话后 1s 静音上传；唤醒后 5s 没说话结束；单次最长 10s */
-#define VR_VAD_PEAK                 800
+/* 静音自动收麦（VAD）：需要持续/累积的有效语音才算开口（过滤环境噪音、瞬时响声）；
+   说完后静音 1s 自动提交；唤醒后 5s 没说话取消本轮；单次最长 10s */
+#define VR_VAD_PEAK                 800     /* 语音绝对门限（0~32767） */
+#define VR_VAD_FLOOR_RATIO          3       /* 需超过底噪的 3 倍 */
+#define VR_VAD_MIN_VOICE_MS         250     /* 累积有效语音 >=250ms 才算开口 */
+#define VR_VAD_GAP_MS               200     /* 字间/换气允许的间隙 */
 #define VR_VAD_SILENCE_MS           1000
 #define VR_VAD_NO_SPEECH_MS         5000
 #define VR_VAD_MAX_MS               10000
 static u32 vr_talk_start_ms;
-static u32 vr_last_voice_ms;
+static u32 vr_last_voice_ms;            /* 最近一次有效语音帧时刻 */
+static u32 vr_noise_floor;              /* 平滑环境底噪 */
+static u32 vr_voice_active_ms;          /* 本段语音累计时长 */
+static u32 vr_voice_last_loud_ms;       /* 最近一次响亮帧时刻 */
+static u8  vr_voice_active;             /* 1=处于一段语音中 */
 static u8 vr_voice_seen;
 
 /* 播放中打断（barge-in）检测：自适应回声基底 + 连续帧确认，
@@ -456,13 +466,41 @@ static int vr_mic_fwrite(void *file, void *data, u32 len)
 
     if (vr_state == VOLC_RT_STATE_LISTEN) {
         u32 now = timer_get_ms();
+        u32 vthr;
 
         if (peak > vr_mic_peak) {
             vr_mic_peak = peak;
         }
-        if (peak > VR_VAD_PEAK) {
-            vr_voice_seen = 1;
+        if (!vr_noise_floor) {
+            vr_noise_floor = 150;
+        }
+        /* 自适应语音门限：底噪的 3 倍，且不低于绝对门限 */
+        vthr = vr_noise_floor * VR_VAD_FLOOR_RATIO;
+        if (vthr < VR_VAD_PEAK) {
+            vthr = VR_VAD_PEAK;
+        }
+        if (peak > vthr) {
+            if (!vr_voice_active) {
+                vr_voice_active = 1;
+                vr_voice_active_ms = 0;
+            }
+            vr_voice_active_ms += VR_MIC_FRAME_MS;
+            vr_voice_last_loud_ms = now;
             vr_last_voice_ms = now;
+            if (vr_voice_active_ms >= VR_VAD_MIN_VOICE_MS) {
+                vr_voice_seen = 1;      /* 持续时间够了才确认用户开口 */
+            }
+        } else {
+            /* 安静帧：慢升快降更新底噪；语音字间短暂间隙不打断累计 */
+            if (peak > vr_noise_floor) {
+                vr_noise_floor += (peak - vr_noise_floor) / 32;
+            } else {
+                vr_noise_floor -= (vr_noise_floor - peak) / 8;
+            }
+            if (vr_voice_active && now - vr_voice_last_loud_ms > VR_VAD_GAP_MS) {
+                vr_voice_active = 0;
+                vr_voice_active_ms = 0;
+            }
         }
         if (vr_voice_seen && now - vr_last_voice_ms > VR_VAD_SILENCE_MS) {
             vr_talk_req = -1;
@@ -661,6 +699,10 @@ static void vr_on_audio_delta(const char *text)
     n = vr_b64_decode(p, b64_len, pcm, max);
     if (n > 0 && vr_pcm) {
         if (vr_pcm_write(vr_pcm, pcm, n) == 0) {
+            if (!vr_audio_total_bytes) {
+                vr_play_start_ms = timer_get_ms();
+            }
+            vr_audio_total_bytes += (u32)n;
             vr_state = VOLC_RT_STATE_SPEAKING;
         }
     }
@@ -1007,10 +1049,16 @@ static int vr_begin_listen(void)
     vr_mic_peak = 0;
     vr_talk_start_ms = timer_get_ms();
     vr_last_voice_ms = vr_talk_start_ms;
+    vr_noise_floor = 150;
+    vr_voice_active = 0;
+    vr_voice_active_ms = 0;
+    vr_voice_last_loud_ms = 0;
     vr_voice_seen = 0;
     vr_rx_audio_pkts = 0;
     vr_resp_started = 0;
     vr_ignore_audio = 0;
+    vr_audio_total_bytes = 0;
+    vr_play_start_ms = 0;
     story_voice_subtitle_user_set("");      /* 新一轮用户字幕从空开始 */
     vr_state = VOLC_RT_STATE_LISTEN;
     return 0;
@@ -1091,13 +1139,11 @@ static void vr_run_loop(void)
         } else if (vr_talk_req == -1) {
             vr_talk_req = 0;
             if (vr_state == VOLC_RT_STATE_LISTEN) {
-                /* 保留麦克风编码器做播放期间的打断监听：切到 monitor
-                   （之后帧不再进 cbuf，只做峰值检测），把已采集的语音 flush
-                   出去再 commit；不关编码器，保持“先开麦、后开播放器”的顺序 */
-                vr_monitor = 1;
-                vr_mon_reset();
+                /* 先停编码器（保留 cbuffer）→ flush 剩余 PCM → 再释放，
+                   不能在 vr_mic_close() 之后再 flush，那是 use-after-free */
+                vr_mic_stop();
                 vr_mic_flush();
-                cbuf_clear(&vr_mic_cbuf);
+                vr_mic_free();
                 /* 重新打开 PCM 播放器（必须在 response.audio.delta 之前就绪） */
                 if (!vr_pcm) {
                     vr_pcm = vr_pcm_open();
@@ -1108,6 +1154,13 @@ static void vr_run_loop(void)
                 printf("%s commit (%d frames, %d bytes, fail=%d, mic %d frames/%d bytes, peak %d)\n",
                        VR_TAG, vr_tx_frames, vr_tx_bytes, vr_tx_fail,
                        vr_mic_cb_cnt, vr_mic_bytes, vr_mic_peak);
+                vr_audio_total_bytes = 0;
+                vr_play_start_ms = 0;
+                vr_ignore_audio = 0;
+                vr_state = VOLC_RT_STATE_THINKING;
+                think_start = timer_get_ms();
+                vr_resp_started = 0;
+                vr_rx_audio_pkts = 0;
                 {
                     int commit_ret = vr_ws_send_text("{\"type\":\"input_audio_buffer.commit\"}");
                     /* 火山 agent 必须带 response.modalities，否则不会生成回答 */
@@ -1116,11 +1169,6 @@ static void vr_run_loop(void)
                     printf("%s commit send=%d, response.create send=%d\n",
                            VR_TAG, commit_ret, resp_ret);
                 }
-                vr_state = VOLC_RT_STATE_THINKING;
-                think_start = timer_get_ms();
-                vr_resp_started = 0;
-                vr_rx_audio_pkts = 0;
-                vr_ignore_audio = 0;
                 printf("%s talk end, wait response\n", VR_TAG);
             }
         } else if (vr_talk_req == -2) {
@@ -1158,30 +1206,14 @@ static void vr_run_loop(void)
 
         if (vr_state == VOLC_RT_STATE_LISTEN) {
             vr_mic_pump();
-        } else if (vr_state == VOLC_RT_STATE_THINKING) {
-            /* 思考期间：麦克风保持打开做语音打断监听（此时无播放、无回声）；PCM 按需打开 */
-            if (vr_enc_server && !vr_monitor) {
-                vr_monitor = 1;
-                vr_mon_reset();
-                cbuf_clear(&vr_mic_cbuf);
-                vr_mic_frame_len = 0;
-            }
-            if (!vr_pcm) {
-                vr_pcm = vr_pcm_open();
-            }
-        } else if (vr_state == VOLC_RT_STATE_SPEAKING) {
-            /* 回答播放中：关闭监听麦克风，避免喇叭回声误触发打断（打断用点屏） */
-            if (!vr_pcm) {
-                vr_pcm = vr_pcm_open();
-            }
-            if (vr_enc_server && !vr_beeping) {
-                vr_monitor = 0;
-                vr_mic_close();
-            }
-        } else if (vr_enc_server && !vr_beeping) {
-            /* 空闲（READY 等）：关掉监听麦克风，把 MIC0 让给本地 KWS */
+        } else if (vr_enc_server) {
+            /* 非收音状态：关掉麦克风编码器，按需打开 PCM 播放器
+               （服务端 VAD 可能先起响应把状态改成 THINKING/SPEAKING） */
             vr_monitor = 0;
             vr_mic_close();
+            if (!vr_pcm) {
+                vr_pcm = vr_pcm_open();
+            }
         }
 
         if (vr_state == VOLC_RT_STATE_THINKING) {
@@ -1389,6 +1421,31 @@ int volc_rt_interrupt(void)
 int volc_rt_is_playing(void)
 {
     return vr_beeping || (vr_pcm && cbuf_get_data_size(&vr_pcm->cbuf) > 0);
+}
+
+int volc_rt_play_progress(void)
+{
+    u32 total_ms, played_ms;
+
+    if (vr_state == VOLC_RT_STATE_THINKING) {
+        return 0;       /* 回答还没开始播 */
+    }
+    if (vr_state != VOLC_RT_STATE_SPEAKING &&
+        !(vr_state == VOLC_RT_STATE_READY && vr_pcm)) {
+        return 1000;    /* 未在播放（空闲/已完成/已取消）：直接显示全文 */
+    }
+    if (!vr_audio_total_bytes || !vr_play_start_ms) {
+        return 0;
+    }
+    total_ms = vr_audio_total_bytes * 1000U / (VR_SAMPLE_RATE * 2U);
+    if (!total_ms) {
+        return 1000;
+    }
+    played_ms = timer_get_ms() - vr_play_start_ms;
+    if (played_ms >= total_ms) {
+        return 1000;
+    }
+    return (int)(played_ms * 1000U / total_ms);
 }
 
 int volc_rt_get_state(void)

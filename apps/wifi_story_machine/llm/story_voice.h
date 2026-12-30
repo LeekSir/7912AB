@@ -44,6 +44,9 @@ int story_voice_resume(void);
 int story_voice_get_state(void);
 int story_voice_is_playing(void);
 const char *story_voice_state_str(void);
+/* 当前回答的语音播放进度 0..1000（未在播放/已播完返回 1000；思考中尚未出声返回 0），
+   供字幕按语音节奏逐步显示 */
+int story_voice_play_progress(void);
 
 /* ---- 对话字幕：实时转写文本（AI 页底部实时显示） ----
  * agent 在云端事件回调里写入（websocket recv 线程），UI 在 LVGL 线程轮询读取；

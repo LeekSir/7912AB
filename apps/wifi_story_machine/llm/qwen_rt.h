@@ -24,6 +24,7 @@ int qwen_rt_stop_talk(void);
 int qwen_rt_interrupt(void);
 int qwen_rt_get_state(void);
 int qwen_rt_is_playing(void);
+int qwen_rt_play_progress(void);   /* 回答语音播放进度 0..1000 */
 const char *qwen_rt_state_str(void);
 
 #endif /* __QWEN_RT_H__ */
