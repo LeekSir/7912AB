@@ -424,6 +424,7 @@ static volatile u8 wifi_sta_scan_done_flag;
    不受影响。 */
 #if defined CONFIG_LOW_POWER_ENABLE
 static u8 wifi_lp_sleep_locked;
+static u8 wifi_lp_ota_hold;     /* 1=OTA 下载/检查期间禁止 WiFi 休眠 */
 
 static void wifi_lp_sleep_lock(void)
 {
@@ -436,6 +437,9 @@ static void wifi_lp_sleep_lock(void)
 
 static void wifi_lp_sleep_unlock(void)
 {
+    if (wifi_lp_ota_hold) {
+        return;     /* OTA 期间保持锁住，否则 RF 休眠会导致下载断流失败 */
+    }
     if (wifi_lp_sleep_locked) {
         wifi_lp_sleep_locked = 0;
         low_power_hw_unsleep_unlock();
@@ -443,9 +447,31 @@ static void wifi_lp_sleep_unlock(void)
         log_flush();    /* 解锁后 WiFi 可能马上进 RF sleep/复位，先把日志发出去 */
     }
 }
+
+/* OTA 检查/下载期间禁止 WiFi 进入 PSM/RF 休眠：
+   低功耗分支在 DHCP 成功后会解锁允许休眠，大文件 OTA 过程中休眠/瞬断
+   会导致 HTTPS 中断、下载必失败。 */
+void wifi_lp_sleep_ota_lock(void)
+{
+    wifi_lp_ota_hold = 1;
+    wifi_lp_sleep_lock();
+}
+
+void wifi_lp_sleep_ota_unlock(void)
+{
+    if (!wifi_lp_ota_hold) {
+        return;
+    }
+    wifi_lp_ota_hold = 0;
+    if (wifi_get_sta_connect_state() == WIFI_STA_NETWORK_STACK_DHCP_SUCC) {
+        wifi_lp_sleep_unlock();
+    }
+}
 #else
 #define wifi_lp_sleep_lock()    do {} while (0)
 #define wifi_lp_sleep_unlock()  do {} while (0)
+void wifi_lp_sleep_ota_lock(void) {}
+void wifi_lp_sleep_ota_unlock(void) {}
 #endif
 
 void wifi_sta_scan_done_reset(void)

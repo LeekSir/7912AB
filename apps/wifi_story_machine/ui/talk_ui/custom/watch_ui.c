@@ -77,6 +77,9 @@ extern int  aisp_is_ready(void);
 extern int  aisp_is_enc_open(void);
 extern volatile u8 app_kws_running;
 extern void server_assign_macaddr_pause(int pause);
+/* OTA 期间禁止 WiFi 进入 PSM/RF 休眠（wifi_app_task.c） */
+extern void wifi_lp_sleep_ota_lock(void);
+extern void wifi_lp_sleep_ota_unlock(void);
 /* BLE 配对表清空（btstack.a），恢复出厂设置时清除 BLE 绑定 */
 extern bool ble_list_clear_all(void);
 /* 经典蓝牙远端设备库（btstack.a）：逐条删除 / 回读校验 */
@@ -4383,6 +4386,8 @@ static void ota_set_fail_msg(int code, uint8_t stage)
     case -7: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "本机版本未配置"); break;
     case -8: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "检查更新失败"); break;
     case -9: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "请先检查更新"); break;
+    case -10: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "界面资源区地址异常"); break;
+    case -11: lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "界面资源区地址未对齐"); break;
     default:
         if(stage == 0)
             lv_snprintf(ota_fail_msg, sizeof(ota_fail_msg), "检查更新失败");
@@ -4562,6 +4567,7 @@ static void ota_poll_cb(lv_timer_t * t)
             ota_auto_pending = 0;
             ota_step = OTA_STEP_LATEST;
             ota_state_apply();
+            wifi_lp_sleep_ota_unlock();
         } else if(st == NET_OTA_CHECK_FAIL) {
             ota_checked = 0;
             if(!ota_check_retry) {
@@ -4575,6 +4581,7 @@ static void ota_poll_cb(lv_timer_t * t)
             ota_set_fail_msg(err, 0);
             ota_step = OTA_STEP_FAIL;
             ota_state_apply();
+            wifi_lp_sleep_ota_unlock();
         }
     } else if(ota_step == OTA_STEP_DOWNLOADING) {
         u8 st = NET_OTA_STATE_IDLE;
@@ -4611,11 +4618,13 @@ static void ota_poll_cb(lv_timer_t * t)
             ota_step = OTA_STEP_LATEST;
             net_ota_update_reset();
             ota_state_apply();
+            wifi_lp_sleep_ota_unlock();
         } else if(st == NET_OTA_STATE_FAIL) {
             ota_set_fail_msg(err, 1);
             ota_step = OTA_STEP_FAIL;
             net_ota_update_reset();
             ota_state_apply();
+            wifi_lp_sleep_ota_unlock();
         }
     }
 }
@@ -4628,6 +4637,7 @@ static void ota_poll_cb(lv_timer_t * t)
    - 蓝牙 A2DP 播放（BT 与 WiFi 共射频） */
 static void ota_pause_background(void)
 {
+    wifi_lp_sleep_ota_lock();   /* 下载/检查期间禁止 WiFi PSM 休眠，防止断流 */
     story_voice_stop_talk();
     story_voice_suspend();
     ai_kws_suspend();
@@ -4648,6 +4658,7 @@ static void ota_pause_background(void)
 
 static void ota_resume_background(void)
 {
+    wifi_lp_sleep_ota_unlock();
     server_assign_macaddr_pause(0);
     if(ota_bt_paused) {
         ota_bt_paused = 0;
@@ -4684,6 +4695,7 @@ static void ota_begin_check(void)
         ota_set_fail_msg(ret, 0);
         ota_step = OTA_STEP_FAIL;
         ota_state_apply();
+        wifi_lp_sleep_ota_unlock();
         return;
     }
     ota_server_ver[0] = 0;
@@ -4703,6 +4715,7 @@ static void ota_begin_download(void)
         ota_set_fail_msg(ret, 1);
         ota_step = OTA_STEP_FAIL;
         ota_state_apply();
+        wifi_lp_sleep_ota_unlock();
         return;
     }
     ota_pct_shown = -1;

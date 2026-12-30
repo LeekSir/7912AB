@@ -59,6 +59,7 @@ struct net_ota_ctx {
     u8   app_need_update;       /* 本次需要升级 app */
     u8   ui_need_update;        /* 本次需要升级界面资源 */
     u8   ui_done;
+    u8   ui_deferred;           /* 1=app 升级优先，UI 资源留给新固件启动后补下 */
     u8   pct_base;              /* 当前阶段进度映射起点/跨度 */
     u8   pct_span;
 
@@ -318,11 +319,11 @@ static int net_ota_ui_download(struct net_ota_ctx *o)
         return -3;
     }
     if (net_ota_ui_find_addr(&base_addr) != 0) {
-        return -2;
+        return -10;     /* 界面资源区地址查找失败（与“未联网 -2”区分） */
     }
     if (base_addr & (UI_RES_SECTOR - 1)) {
         printf("[NET_OTA] ui addr unaligned 0x%x\n", base_addr);
-        return -2;
+        return -11;
     }
     s0 = (u8 *)malloc(UI_RES_SECTOR);
     sec = (u8 *)malloc(UI_RES_SECTOR);
@@ -761,7 +762,9 @@ static void net_ota_state_cbk(int type, u32 state, void *priv)
     net_ota_http_close(o);
 
     if (0 == ret_code->stu && 0 == ret_code->err_code) {
-        net_ota_version_set(o->server_ver);
+        if (!o->ui_deferred) {
+            net_ota_version_set(o->server_ver);
+        }
         o->percent = 100;
         o->state = NET_OTA_STATE_DONE;
         printf("[NET_OTA] payload ok, reboot to uboot\n");
@@ -830,15 +833,21 @@ static void net_ota_task(void *priv)
     struct net_ota_ctx *o = &net_ota;
     int ret;
 
+    int ui_deferred = (o->ui_need_update && o->app_need_update) ? 1 : 0;
+
     o->state = NET_OTA_STATE_DOWNLOADING;
     o->percent = 0;
     o->ui_done = 0;
+    o->ui_deferred = (u8)ui_deferred;
 
-    /* 1) 先更新界面资源（UIPACKRES 独立预留区）：写完继续 app 升级或单独重启 */
-    if (o->ui_need_update) {
+    /* 只有“纯 UI 更新”才在网络 OTA 里先写 UIPACKRES；
+       同时有 app 更新时优先保证 app 下载/双备份升级成功，UI 资源交给
+       新固件启动后的 ota_auto_after_upgrade() 补下。旧固件这里先下 UI
+       一旦失败会导致 app 永远升级不了（且错误码会误报网络问题）。 */
+    if (o->ui_need_update && !o->app_need_update) {
         o->pct_base = 0;
-        o->pct_span = o->app_need_update ? 25 : 100;
-        printf("[NET_OTA] ui resource update: %s\n", o->ui_url);
+        o->pct_span = 100;
+        printf("[NET_OTA] ui-only resource update: %s\n", o->ui_url);
         ret = net_ota_ui_download(o);
         if (ret != 0) {
             o->state = NET_OTA_STATE_FAIL;
@@ -849,13 +858,14 @@ static void net_ota_task(void *priv)
         }
         o->ui_need_update = 0;
         o->ui_done = 1;
-        if (!o->app_need_update) {
-            o->state = NET_OTA_STATE_DONE;
-            o->percent = 100;
-            printf("[NET_OTA] ui resource written, reset pending\n");
-            sys_timeout_add_to_task("sys_timer", NULL, net_ota_ui_reboot_cb, 1500);
-            return;
-        }
+        o->state = NET_OTA_STATE_DONE;
+        o->percent = 100;
+        printf("[NET_OTA] ui resource written, reset pending\n");
+        sys_timeout_add_to_task("sys_timer", NULL, net_ota_ui_reboot_cb, 1500);
+        return;
+    }
+    if (ui_deferred) {
+        printf("[NET_OTA] ui deferred: app first, ui after reboot\n");
     }
 
     if (!o->app_need_update) {
@@ -877,8 +887,12 @@ static void net_ota_task(void *priv)
         ret = get_update_data(o->url);
         http_update_set_progress_cb(NULL);
         if (ret == 0) {
-            /* 新固件版本记入 VM：若本次同时更新了 UI 资源，重启后无需再补下 */
-            net_ota_version_set(o->server_ver);
+            /* 新固件版本记入 VM：若本次同时更新了 UI 资源，重启后无需再补下；
+               若 UI 已延后，则保留 check 任务记下的旧版本号，让新固件开机
+               自动识别“刚升级”并补下 UI 资源 */
+            if (!ui_deferred) {
+                net_ota_version_set(o->server_ver);
+            }
             o->state = NET_OTA_STATE_DONE;
             o->percent = 100;
             printf("[NET_OTA] dual-bank image written, reset pending\n");
