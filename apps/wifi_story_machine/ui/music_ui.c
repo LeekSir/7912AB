@@ -336,8 +336,13 @@ static void ui_demo(void *priv)
 int ui_demo_task_init(void)
 {
 #if CONFIG_STORY_UI_LVGL_DEMO
-    /* LVGL 界面不需要旧的 ui_demo 线程（它只轮询旧 UI 消息、引用旧 UI 框架，
-       白白占 flash）；直接启动 LVGL 界面即可 */
+    /* LVGL 界面不需要旧的 ui_demo 消息轮询线程（会白白引用旧 UI 框架占 flash），
+       LCD 由 lv_port_disp 的 user_lcd_init() 自己初始化；但必须保留触摸任务初始化，
+       漏掉 SPT5113C_task_init() 会导致触摸完全无响应（卡在首页动不了） */
+#if TCFG_TOUCH_SPT5113C_ENABLE
+    extern int SPT5113C_task_init(void);
+    SPT5113C_task_init();
+#endif
     extern void lvgl_story_demo_init(void);
     lvgl_story_demo_init();
     return 0;
